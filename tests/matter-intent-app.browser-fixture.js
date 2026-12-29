@@ -1332,8 +1332,26 @@ async function choose(id,{openHistory=true}={}){
     navTab("对话").click();await wait(()=>!workspace(),"artifact workspace unmounted on tab switch");release();held=false;
     navTab("产物").click();await wait(()=>workspace()&&find("官网套餐清单"),"fresh artifact list after tab switch");
     check(!workspace().querySelector(".artifact-opened"),"late exact detail recreated obsolete card");
-    const latest=find("官网套餐清单");latest.querySelector(".artifact-matter").click();
-    await wait(()=>panel()&&detailVisible()&&contents().includes("官网套餐清单"),"artifact links back to exact matter");
+    const latest=find("官网套餐清单"),artifactKey=latest.dataset.artifactKey;
+    const base="/api/employees/"+encodeURIComponent(fixture.botId);
+    const original=await nativeFetch(base+"/artifact-feed?exact="+encodeURIComponent(artifactKey)),source=(await original.json()).card;
+    check(original.ok&&source?.key===artifactKey&&source.nativeKey&&source.current&&source.matter.id===fixture.dotMatter&&source.matter.anchor===fixture.dotRoot,"authenticated exact artifact belongs to the intended original matter");
+    const navigationStart=requests.length,feedPath=base+"/tasks/"+encodeURIComponent(fixture.dotRoot)+"/matter-feed";
+    latest.querySelector(".artifact-matter").click();
+    await wait(()=>panel()&&detailVisible()&&selectedEntry()?.dataset.matterId===fixture.dotMatter&&location.pathname==="/employees/"+encodeURIComponent(fixture.botId)+"/intent/"+encodeURIComponent(fixture.dotRoot)&&panel().querySelector(".matter-heading h2")?.innerText==="官网套餐与额度调查"&&requests.slice(navigationStart).some(r=>r.path===feedPath&&new URLSearchParams(r.query).get("lane")==="timeline"&&r.status===200)&&panel().querySelector(".matter-history"),"artifact links back to exact matter");
+    // The compact overview shows the newest two products, not every timeline
+    // title. The third (originally selected) product must remain reachable.
+    const products=panel().querySelector(".matter-products"),historyDisclosure=panel().querySelector(".matter-history");
+    const sourceRow=()=>[...products.querySelectorAll("li[data-content-key]")].find(e=>e.dataset.contentKey===source.nativeKey);
+    check(!historyDisclosure.open&&!sourceRow(),"compact overview should not expose every older publication or expand the chronology automatically");
+    (await wait(()=>products.querySelector('.section-action[aria-expanded="false"]'),"remaining original matter products control")).click();
+    await wait(()=>sourceRow()?.querySelector("strong")?.innerText==="官网套餐清单"&&sourceRow().getClientRects().length,"exact older product visibly reachable in compact overview");
+    historyDisclosure.querySelector("summary").click();
+    const timelineLink=await wait(()=>historyDisclosure.open&&[...historyDisclosure.querySelectorAll('.feed li[data-kind="step"] .milestone-link')].find(b=>b.getClientRects().length&&b.querySelector(".milestone-title")?.innerText.trim()==="官网套餐清单"),"full original chronology and publication remain accessible");
+    const recordStart=requests.length;timelineLink.click();
+    await wait(()=>panel().querySelector("article.opened h3")?.innerText==="官网套餐清单"&&panel().querySelector("article.opened")?.innerText.includes("修订版：套餐年付四十二元。")&&requests.slice(recordStart).some(r=>r.path===feedPath&&new URLSearchParams(r.query).get("exact")===source.nativeKey&&r.status===200),"original chronology opens the same exact published source");
+    check(!panel().querySelector("article.opened").innerText.includes("初版：套餐年付四十八元。"),"current matter record mixed with obsolete version");
+    panel().querySelector(".return-record").click();await wait(()=>panel().querySelector(".matter-history")?.open,"return to full original chronology");
     panel().querySelector('[aria-label="事项菜单"]').click();await wait(()=>button(panel(),"查看此事项产物"),"actual matter artifact menu");button(panel(),"查看此事项产物").click();
     await wait(()=>workspace()&&find("官网套餐清单")&&workspace().innerText.includes("全部产物"),"focus from same matter");
     const focusReq=requests.filter(r=>r.path.endsWith("/artifact-feed")).at(-1);check(focusReq.query.includes("matter="+fixture.dotMatter),"wrong scoped matter artifact query");
