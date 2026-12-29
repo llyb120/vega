@@ -333,7 +333,8 @@ const sender = computed(() => props.message.author
 const ownAuthorAvatar = computed(() => props.message.author ? lookupAvatar(props.message.author.id, props.message.author.avatar) : "");
 // My own bubbles take the color of the employee I am talking to (the chat view passes it); their replies stay neutral.
 const tint = computed(() => (mine.value && !props.message.error ? props.selfTint : undefined));
-const statusOf = (task) => props.taskStatus?.[task.id] ?? (props.tasks ? "deleted" : task.status);
+const statusOf = (task) => props.taskStatus?.[task.id] ?? (props.tasks ? "unavailable" : task.status);
+const taskLinkUnavailable = status => status === "deleted" || status === "unavailable";
 const displayStatusOf = (task) => {
   const raw = statusOf(task), info = taskInfoOf(task.id);
   return info?.status === raw ? taskDisplayStatus(info) : raw;
@@ -367,7 +368,7 @@ const bubbleStyle = computed(() => {
 });
 const groupPosClass = computed(() => (props.groupPos ? "pos-" + props.groupPos : ""));
 const stepTask = computed(() => typeof props.message.stepOutput === "object" && !props.message.stepOutput?.legacy ? props.message.tasks?.[0] : undefined);
-const canOpenStep = computed(() => !!stepTask.value && statusOf(stepTask.value) !== "deleted");
+const canOpenStep = computed(() => !!stepTask.value && !taskLinkUnavailable(statusOf(stepTask.value)));
 const showStepLink = computed(() => !props.hideStepOutput && !!stepOutput.value && (canOpenStep.value || (stepOutput.value.omitted && !loadedStep.value)));
 const stepLinkLabel = computed(() => stepOutputTitle(stepOutput.value, stepOutput.value?.label || ""));
 const versionLink = computed(() => {
@@ -375,7 +376,7 @@ const versionLink = computed(() => {
   const version = isHistoryVersionCard.value ? activeVersion.value : message.deliveryVersion;
   const taskId = message.tasks?.[0]?.id || message.topicTaskId;
   if (requirementCard.value || archiveRow.value && !props.reportApi || props.hideDeliveryVersions || message.role !== "assistant" || !version?.id || !taskId ||
-      !Number.isSafeInteger(version.number) || version.number < 1 || statusOf({ id: taskId }) === "deleted") return null;
+      !Number.isSafeInteger(version.number) || version.number < 1 || taskLinkUnavailable(statusOf({ id: taskId }))) return null;
   return { taskId, versionId: version.id, number: version.number };
 });
 const quickActions = computed(() => {
@@ -485,7 +486,7 @@ const canLazyLoadExport = computed(() =>
     props.loadTask &&
     linkedTaskId.value &&
     linkedTaskSnapshot.value &&
-    statusOf(linkedTaskSnapshot.value) !== "deleted",
+    !taskLinkUnavailable(statusOf(linkedTaskSnapshot.value)),
   ),
 );
 const archiveTaskId = computed(() =>
@@ -1002,11 +1003,11 @@ onBeforeUnmount(() => {
           :class="[{ 'has-topic': segIdx === 0 && !!topicContext?.color }, segmentPosClass(segIdx, shownBubbleSegments.length)]"
           :style="segIdx === 0 ? bubbleStyle : undefined"
         >
-          <button v-if="segIdx === 0 && showTopicHeader" type="button" class="chat-topic-header" :class="{ 'chat-task-link': promotedTopicTask }" :data-task-id="promotedTopicTask ? topicContext.id : undefined" :disabled="topicDeleted" :title="topicContext.title || topicTitle" :aria-label="(topicDeleted ? '任务已删除：' : '查看任务话题：') + topicTitle" @click="emit('task', topicContext.id)">
+          <button v-if="segIdx === 0 && showTopicHeader" type="button" class="chat-topic-header" :class="{ 'chat-task-link': promotedTopicTask }" :data-task-id="promotedTopicTask ? topicContext.id : undefined" :disabled="taskLinkUnavailable(topicStatus)" :title="topicContext.title || topicTitle" :aria-label="(topicDeleted ? '任务已删除：' : topicStatus === 'unavailable' ? '任务状态待确认：' : '查看任务话题：') + topicTitle" @click="emit('task', topicContext.id)">
             <i class="topic-dot" :style="{ background: topicContext.color }" aria-hidden="true"></i>
             <span class="chat-link-text">{{ topicTitle }}</span>
             <span v-if="topicStatus" :class="['badge', taskTone(topicStatus)]">{{ deliveryLabel(topicContext.id, topicStatus) }}</span>
-            <Icon v-if="!topicDeleted" name="right" :size="13" />
+            <Icon v-if="!taskLinkUnavailable(topicStatus)" name="right" :size="13" />
           </button>
           <MessageText :text="segment" :archive-base="archiveBase" />
         </div>
@@ -1015,11 +1016,11 @@ onBeforeUnmount(() => {
         </div>
       </template>
       <div v-else class="chat-bubble" :class="{ failed: message.error, tinted: !!tint, 'has-topic': !!topicContext?.color && !message.error }" :style="bubbleStyle" :role="message.error ? 'alert' : undefined">
-        <button v-if="showTopicHeader" type="button" class="chat-topic-header" :class="{ 'chat-task-link': promotedTopicTask }" :data-task-id="promotedTopicTask ? topicContext.id : undefined" :disabled="topicDeleted" :title="topicContext.title || topicTitle" :aria-label="(topicDeleted ? '任务已删除：' : '查看任务话题：') + topicTitle" @click="emit('task', topicContext.id)">
+        <button v-if="showTopicHeader" type="button" class="chat-topic-header" :class="{ 'chat-task-link': promotedTopicTask }" :data-task-id="promotedTopicTask ? topicContext.id : undefined" :disabled="taskLinkUnavailable(topicStatus)" :title="topicContext.title || topicTitle" :aria-label="(topicDeleted ? '任务已删除：' : topicStatus === 'unavailable' ? '任务状态待确认：' : '查看任务话题：') + topicTitle" @click="emit('task', topicContext.id)">
           <i class="topic-dot" :style="{ background: topicContext.color }" aria-hidden="true"></i>
           <span class="chat-link-text">{{ topicTitle }}</span>
           <span v-if="topicStatus" :class="['badge', taskTone(topicStatus)]">{{ deliveryLabel(topicContext.id, topicStatus) }}</span>
-          <Icon v-if="!topicDeleted" name="right" :size="13" />
+          <Icon v-if="!taskLinkUnavailable(topicStatus)" name="right" :size="13" />
         </button>
         <div v-if="groupId && message.historicalRead && message.groupEvent === 'reply'" class="chat-receipt" role="note">
           <Icon name="clock" :size="14" />历史任务记录 · 本轮未重新实测
@@ -1127,13 +1128,13 @@ onBeforeUnmount(() => {
             <span class="chat-link-text">步骤产物<template v-if="stepOutput.step"> · 第 {{ stepOutput.step }} 步</template>：{{ stepLinkLabel }}<template v-if="!canOpenStep && stepLoading">（正在读取…）</template></span>
             <Icon name="right" :size="13" />
           </button>
-          <button v-for="task in footerTasks" :key="task.id" type="button" class="chat-bubble-link chat-task-link" :data-task-id="task.id" :disabled="statusOf(task) === 'deleted'" :aria-label="(statusOf(task) === 'deleted' ? '任务已删除：' : '查看任务：') + task.title" @click="emit('task', task.id,{view:'matter'})">
+          <button v-for="task in footerTasks" :key="task.id" type="button" class="chat-bubble-link chat-task-link" :data-task-id="task.id" :disabled="taskLinkUnavailable(statusOf(task))" :aria-label="(statusOf(task) === 'deleted' ? '任务已删除：' : statusOf(task) === 'unavailable' ? '任务状态待确认：' : '查看任务：') + task.title" @click="emit('task', task.id,{view:'matter'})">
             <Icon :name="(task.scheduleTemplateId || task.isScheduleTemplate || resolvedTaskMap.get(task.id)?.scheduleTemplateId || resolvedTaskMap.get(task.id)?.schedule?.repeat) ? 'repeat' : 'tasks'" :size="13" />
             <span v-if="task.runSeq || resolvedTaskMap.get(task.id)?.runSeq" class="chat-chain-tag">定时 #{{ task.runSeq || resolvedTaskMap.get(task.id).runSeq }}</span>
             <span v-else-if="resolvedTaskMap.get(task.id)?.chainSeq" class="chat-chain-tag">#{{ resolvedTaskMap.get(task.id).chainSeq }}<template v-if="resolvedTaskMap.get(task.id)?.edgeKind"> {{ chainEdgeLabel(resolvedTaskMap.get(task.id).edgeKind) }}</template></span>
             <span class="chat-link-text">任务：{{ taskDisplayTitle(resolvedTaskMap.get(task.id) || task) }}</span>
             <span v-if="statusOf(task)" :class="['badge', taskTone(displayStatusOf(task))]">{{ deliveryLabel(task.id, statusOf(task)) }}</span>
-            <Icon v-if="statusOf(task) !== 'deleted'" name="right" :size="13" />
+            <Icon v-if="!taskLinkUnavailable(statusOf(task))" name="right" :size="13" />
           </button>
           <div v-if="quickActions.length" class="chat-quick-actions">
             <button v-for="(action, idx) in quickActions" :key="idx" type="button" :class="['chat-quick-action', action.tone === 'primary' ? 'primary' : '']" :disabled="quickActionUsed" @click="triggerQuickAction(action)">

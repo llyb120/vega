@@ -214,6 +214,29 @@ test("DM topicMessages collects kickoff, progress, deliveries, echoes, chains, a
   }
 });
 
+test("DM task-state evidence distinguishes deletion from filtered, unresolved and foreign links", async () => {
+  const { engine, employee, close } = await fixture();
+  try {
+    const add = async (e: typeof employee, title: string) => String((await e.execute("", {action:"add",kind:"todo",text:title})).value.id);
+    const live = await add(employee,"正在处理的定时子任务"), retired = await add(employee,"敏感归档名不可回显");
+    const other = await engine.employee.for((await engine.employee.create({name:"另一个独立 Bot"},"other")).id);
+    const foreign = await add(other,"其他 BOT 的任务");
+    for (const [e,id] of [[employee,retired],[other,foreign]] as const) {
+      await e.updateTask(id,t=>{t.status="done";t.finishedAt=Date.now();});
+      await e.control({action:"remove",id});
+    }
+    const before = await employee.findTask(live); assert(before);
+    const owner = await employee.taskInfoMap([live,retired,foreign,"missing"],true);
+    assert.equal(owner.taskStatus[live],before.status);
+    assert.equal(owner.taskStatus[retired],"deleted", "a real same-bot tombstone");
+    assert.equal(owner.taskStatus[foreign],undefined);
+    assert.equal(owner.taskStatus.missing,undefined);
+    assert.equal(owner.taskMeta[retired],undefined,"no archived title or payload");
+    const viewer=await employee.taskInfoMap([retired,foreign],false);
+    assert.deepEqual(viewer,{taskStatus:{},taskMeta:{}},"no private tombstone oracle");
+  } finally { await close(); }
+});
+
 test("DM topicMessages restores legacy kickoff when chatSource moved and attaches topicTaskId on error replies", async () => {
   const { store, engine, employee, chat, close } = await fixture();
   try {
@@ -297,7 +320,7 @@ test("EmployeeChat.vue, WorkPanel.vue, and App.vue compile cleanly as Vue Vapor 
   assert.ok(route.includes('query.has("topicTaskId")'));
   assert.ok(route.includes("employee.topicMessages(rawTopicTaskId, session.id)"));
   assert.ok(route.includes("...(rawTopicTaskId ? [rawTopicTaskId] : [])"));
-  assert.ok(route.includes("employee.taskInfoMap(referencedTaskIds)"));
+  assert.ok(route.includes("employee.taskInfoMap(referencedTaskIds, access.mine)"));
   assert.ok(route.includes("taskMeta,"));
   assert.ok(route.includes("topicTaskId ?? null"));
 

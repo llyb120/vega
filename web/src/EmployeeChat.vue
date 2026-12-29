@@ -304,10 +304,11 @@ const visible = computed(() => inTopic.value
   : employeeChatMessages(messages.value));
 const serverTaskStatus = ref({});
 const serverTaskMeta = ref({});
+let taskFactSession = "";
 const taskStatus = computed(() => {
   const merged = { ...serverTaskStatus.value };
   for (const task of props.tasks || []) {
-    if (task?.id && task.status) merged[task.id] = task.status;
+    if (task?.id && task.status && merged[task.id] !== "deleted") merged[task.id] = task.status;
   }
   return merged;
 });
@@ -572,15 +573,76 @@ function mergeServerTaskStatus(map) {
   if (!map || typeof map !== "object") return;
   const entries = Object.entries(map);
   if (!entries.length) return;
-  serverTaskStatus.value = { ...serverTaskStatus.value, ...map };
+  const next = { ...serverTaskStatus.value };
+  let meta;
+  for (const [id,status] of entries) {
+    if (next[id] !== "deleted") next[id] = status;
+    if (status === "deleted" && serverTaskMeta.value[id]) {
+      meta ||= { ...serverTaskMeta.value }; delete meta[id];
+    }
+  }
+  if (meta) serverTaskMeta.value = meta;
+  serverTaskStatus.value = next;
 }
 
+function clearTaskFacts() {
+  taskFactSession = ""; serverTaskStatus.value = {}; serverTaskMeta.value = {};
+}
+function acceptTaskPage(page) {
+  const session = page?.session?.id;
+  if (!session || disposed || tailDenied) return;
+  if (taskFactSession !== session) { clearTaskFacts(); taskFactSession = session; }
+  mergeServerTaskStatus(page.taskStatus);
+  mergeServerTaskMeta(page.taskMeta);
+}
 function mergeServerTaskMeta(map) {
   if (!map || typeof map !== "object") return;
-  const entries = Object.entries(map);
+  const entries = Object.entries(map).filter(([id]) => serverTaskStatus.value[id] !== "deleted");
   if (!entries.length) return;
-  serverTaskMeta.value = { ...serverTaskMeta.value, ...map };
+  serverTaskMeta.value = { ...serverTaskMeta.value, ...Object.fromEntries(entries) };
 }
+
+// Employee detail is a projection, not a deletion feed: a finished periodic
+// run leaves it normally. If a *known* row vanishes while chat stays mounted,
+// recheck that chat's exact message window, without replacing scroll/history.
+watch(() => props.tasks, async (list, previous) => {
+  if (!Array.isArray(list) || !Array.isArray(previous) || !boundDialogSession || taskFactSession !== boundDialogSession || tailDenied) return;
+  const remaining = new Set(list.map(t => t.id));
+  const lost = new Set(previous.map(t => t.id).filter(id => !remaining.has(id)));
+  if (!lost.size) return;
+  const targets = [];
+  for (const row of [...visible.value].reverse()) {
+    if (!Number.isSafeInteger(row.seq) || row.seq < 1 || row.seq >= Number.MAX_SAFE_INTEGER) continue;
+    const ids = [row.topicTaskId, ...(row.tasks || []).map(t => t.id)].filter(id => lost.delete(id));
+    if (ids.length) targets.push({seq:row.seq,ids});
+    if (!lost.size) break;
+  }
+  if (!targets.length) return;
+  const statuses = {...serverTaskStatus.value}, meta = {...serverTaskMeta.value};
+  for (const {ids} of targets) for (const id of ids) {
+    if (statuses[id] !== "deleted") delete statuses[id];
+    delete meta[id];
+  }
+  serverTaskStatus.value = statuses; serverTaskMeta.value = meta;
+  const generation = dialogGeneration, session = boundDialogSession;
+  const current = () => !disposed && !tailDenied && generation === dialogGeneration && boundDialogSession === session && taskFactSession === session;
+  for (let i = 0; i < targets.length && current();) {
+    const high = targets[i].seq, ids = new Set(); let low = high;
+    while (i < targets.length && high - targets[i].seq < TOPIC_PAGE_SIZE) {
+      low = targets[i].seq;
+      for (const id of targets[i++].ids) ids.add(id);
+    }
+    try {
+      const page = await props.api(`/employees/${props.employeeId}/chat?before=${high+1}&limit=${high-low+1}&stepSummaries=1`);
+      if (!current() || page?.session?.id !== session) return;
+      mergeServerTaskStatus(Object.fromEntries(Object.entries(page?.taskStatus || {}).filter(([id]) => ids.has(id))));
+      mergeServerTaskMeta(Object.fromEntries(Object.entries(page?.taskMeta || {}).filter(([id]) => ids.has(id))));
+    } catch (e) {
+      if (current() && [401,403].includes(e?.status)) denyChatAccess(e);
+      return; // not found / offline never implies deleted
+    }
+  }
+});
 
 const selectedTopicTitle = computed(() => {
   const tid = selectedTopic.value?.taskId;
@@ -597,8 +659,8 @@ function buildTopicContext(message) {
   const meta = serverTaskMeta.value[taskId] || live;
   const linked = message.tasks?.find((task) => task.id === taskId);
   const title = taskDisplayTitle(meta || linked || "");
-  const status = taskStatus.value[taskId] ?? meta?.status ?? (props.tasks ? "deleted" : linked?.status);
-  return { id: taskId, title, status, color: taskAccentColor(taskId) };
+  const status = taskStatus.value[taskId] ?? meta?.status ?? "unavailable";
+  return { id: taskId, title: status === "deleted" ? "" : title, status, color: taskAccentColor(taskId) };
 }
 
 const TOPIC_PAGE_SIZE = 60;
@@ -667,6 +729,7 @@ function confirmChatSession(session, source = "main", reset = false) {
     dialogGeneration++;
     // Scope local caches and late GETs to the authorized conversation, not
     // its numeric seq: a replacement DM may already have a higher seq.
+    if (taskFactSession !== session) clearTaskFacts();
     topicCache.clear();
     olderReferences.value = [];
     clearArchive();
@@ -745,12 +808,11 @@ async function loadTopic(taskId, { resetScroll = true, forceFull = false, apply,
       res = await props.api(topicChatPath(taskId, `limit=${TOPIC_PAGE_SIZE}`));
       if (!isCurrent()) return;
     }
-    mergeServerTaskStatus(res?.taskStatus);
-    mergeServerTaskMeta(res?.taskMeta);
     const session = res?.session?.id || "";
     if (session) {
       confirmChatSession(session, "topic");
       generation = dialogGeneration;
+      acceptTaskPage(res);
     }
     const incoming = res?.messages || [];
     const merged = usedIncremental
@@ -857,12 +919,11 @@ async function refreshTopic(apply, syncRunning = true, signal) {
       res = await props.api(topicChatPath(taskId, `limit=${TOPIC_PAGE_SIZE}`));
       if (!isCurrent()) return;
     }
-    mergeServerTaskStatus(res?.taskStatus);
-    mergeServerTaskMeta(res?.taskMeta);
     const session = res?.session?.id || "";
     if (session) {
       confirmChatSession(session, "topic");
       generation = dialogGeneration;
+      acceptTaskPage(res);
     }
     const incoming = res?.messages || [];
     const merged = usedIncremental
@@ -969,24 +1030,22 @@ function exitTopic() {
 }
 
 const history = createChatHistory({
-  api: async (path, ...args) => {
-    try {
-      const res = await props.api(path + "&stepSummaries=1", ...args);
-      mergeServerTaskStatus(res?.taskStatus);
-      mergeServerTaskMeta(res?.taskMeta);
-      if (typeof res?.taskTag === "string") activeTag.value = res.taskTag;
-      return res;
-    } catch (e) {
-      if ([401, 403, 404].includes(e.status) && !args[2]?.signal?.aborted) denyChatAccess(e);
-      throw e;
-    }
+  api: (path, ...args) => props.api(path + "&stepSummaries=1", ...args),
+  // Only consume metadata after the history generation, session and cursor accepted the page.
+  onVerifiedPage: page => {
+    acceptTaskPage(page);
+    if (typeof page?.taskTag === "string") activeTag.value = page.taskTag;
   },
+  onReset: clearTaskFacts,
+  onDenied: denyChatAccess,
   path: () => `/employees/${props.employeeId}/chat`,
   messages,
   running,
   hasMore,
   moodWeather,
   cache: createChatCache(props.userId, props.employeeId),
+  needsTaskMeta: rows => rows.some(m => (m.topicTaskId && !taskStatus.value[m.topicTaskId]) ||
+    m.tasks?.some(t => t?.id && !taskStatus.value[t.id])),
 });
 
 const retryTail = retryRead(() => void refresh(), () => props.active && !disposed && !document.hidden);
@@ -1209,8 +1268,7 @@ async function jumpTo(seq, fromTopic = false) {
     try {
       const page = await props.api(`/employees/${props.employeeId}/chat?before=${seq + 1}&limit=1&stepSummaries=1`);
       if (!currentQuote() || !session || page?.session?.id !== session) return;
-      mergeServerTaskStatus(page?.taskStatus);
-      mergeServerTaskMeta(page?.taskMeta);
+      acceptTaskPage(page);
       const source = page?.messages?.find((row) => row.seq === seq);
       if (source) {
         olderReferences.value = mergeMessages(olderReferences.value, [source]);
@@ -1319,8 +1377,7 @@ async function loadOlder(liveOnly = false) {
         }
         return;
       }
-      mergeServerTaskStatus(res?.taskStatus);
-      mergeServerTaskMeta(res?.taskMeta);
+      acceptTaskPage(res);
       await applyOlderPage(() => {
         if (disposed || tailDenied || generation !== dialogGeneration || topicState.value.session !== session) return;
         const merged = mergeMessages(res?.messages || [], topicState.value.messages);
