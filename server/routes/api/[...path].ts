@@ -5,7 +5,7 @@ import {personalAttentionScope} from "../../core/matter-attention";
 import { HistoryCatalog,validCatalogId,validHistoryCursor, validMatterActivityCursor,validDirectoryCursor } from "../../core/historical-matters";
 import {rsiTurnDecision,RSI_NATURAL_DECISION,type RsiNaturalStoredDecision} from "../../core/rsi-natural-control";
 import {readRsiMatterGrant,hasRsiMatterEdge,bindStoppedRsiRegrant} from "../../core/rsi-matter";
-import {listRegisteredMatters,readBotArtifactFeed,readMatterFeed,matterDirectoryProgress,workspaceUpdateTabs,workspaceUpdateState,workspaceUpdateReceipt,pendingWorkspaceUpdate,presentedWorkspaceUpdateReceipt,acknowledgeWorkspaceUpdate,type WorkspaceUpdateTab} from "../../core/matter-outcomes";
+import {listRegisteredMatters,readBotArtifactFeed,readMatterFeed,currentMatterDecisionKey,matterDirectoryProgress,workspaceUpdateTabs,workspaceUpdateState,workspaceUpdateReceipt,pendingWorkspaceUpdate,presentedWorkspaceUpdateReceipt,acknowledgeWorkspaceUpdate,type WorkspaceUpdateTab} from "../../core/matter-outcomes";
 import { performanceTaskFence, readTaskPerformance } from "../../core/task-performance";
 import {tabScope} from "../../core/server-tab-pool";
 import {saveServerTabCapacity,serverTabCapacityStatus} from "../../core/server-tab-capacity-config";
@@ -1781,18 +1781,24 @@ export default defineEventHandler(async (event) => {
         setHeader(event,"Cache-Control","no-store");
         const lane=query.get("lane")||"outcomes", limit=query.has("limit")?Number(query.get("limit")):20;
         check((lane==="outcomes"||lane==="intents"||lane==="timeline")&&Number.isSafeInteger(limit)&&limit>=1&&limit<=50&&
-          [...query.keys()].every(k=>["limit","lane","before","exact"].includes(k)&&query.getAll(k).length===1)&&!(query.has("exact")&&query.has("before")),400,"Invalid matter query");
+          [...query.keys()].every(k=>["limit","lane","before","exact","decisionTask"].includes(k)&&query.getAll(k).length===1)&&[query.has("exact"),query.has("before"),query.has("decisionTask")].filter(Boolean).length<=1&&(!query.has("decisionTask")||lane==="timeline"&&(query.get("decisionTask")?.length||0)<=128),400,"Invalid matter query");
         const id=decodeURIComponent(path[3]),anchor=await employee.findTask(id);check(anchor,404,"事项不存在");
         const dialog=access.mine?profile.chatSession:share?.members.find(m=>m.userId===user.id)?.session;
         const grant=lane==="timeline"?await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,dialog):undefined;
+        let exact=query.get("exact")??undefined;
+        if(query.has("decisionTask")){
+          const pending=await employee.findTask(query.get("decisionTask")||"");
+          exact=anchor.matterId&&pending?await currentMatterDecisionKey(store,employee.employeeId,base.ownerId,anchor.matterId,pending):undefined;
+          check(exact,404,"原问题不在当前事项");
+        }
         let result;
         try{result=await readMatterFeed(store,employee.employeeId,base.ownerId,anchor,{
           user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile),share,grant
-        },lane as "outcomes"|"intents"|"timeline",limit,query.get("before")??undefined,query.get("exact")??undefined);}catch(err){
+        },lane as "outcomes"|"intents"|"timeline",limit,query.get("before")??undefined,exact);}catch(err){
           if(err instanceof Error&&/^Invalid (event reference|matter cursor)$/.test(err.message))check(false,400,"Invalid matter cursor");
           throw err;
         }
-        const updateReceipt=lane==="timeline"&&result&&"cards" in result&&!query.has("exact")?await workspaceUpdateReceipt(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile),share,grant},"intent",result.cards.filter(c=>c.kind!=="intent"||c.current).map(c=>({matter:result!.matterId,key:c.key}))):undefined;
+        const updateReceipt=lane==="timeline"&&result&&"cards" in result&&!exact?await workspaceUpdateReceipt(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile),share,grant},"intent",result.cards.filter(c=>c.kind!=="intent"||c.current).map(c=>({matter:result!.matterId,key:c.key}))):undefined;
         const liveUser=await auth.user(user.id),liveProfile=await employee.profile(),liveAnchor=await employee.findTask(id);
         const liveShare=await getShare(store,liveProfile),live=liveUser&&botAccess(liveProfile,liveShare,liveUser);
         const liveDialog=live?.mine?liveProfile.chatSession:liveShare?.members.find(m=>m.userId===user.id)?.session;
@@ -1806,7 +1812,7 @@ export default defineEventHandler(async (event) => {
             liveAnchor.matterId===result.matterId&&(await registeredMatter(store,employee.employeeId,base.ownerId,liveAnchor))?.id===result.matterId&&
             (anchor.rsi?.kind==="plan"?live.mine&&user.id===base.ownerId&&(await readRsiMatterGrant(store,employee.employeeId,base.ownerId,liveAnchor))?.matter.id===result.matterId:
               !liveAnchor.rsi&&!await hasRsiMatterEdge(store,id))),404,"事项不可用");
-        if(lane==="timeline"&&!query.has("exact")){
+        if(lane==="timeline"&&!exact){
           const ref={matterId:result.matterId,anchorTaskId:id};
           const ordinaryReply=!!(!historical&&live.writable&&await bindMatterReply(store,employee.employeeId,base.ownerId,user.id,liveDialog||"",ref));
           const cadenceBinding=!historical&&live.mine&&live.writable&&anchor.rsi?.kind==="plan"?
@@ -2264,6 +2270,30 @@ export default defineEventHandler(async (event) => {
         if (a.action === "fire") check(false, 400, "职责配置已移除");
         if (["resume", "redispatch", "annotate"].includes(String(a.action || "")) && !isReportSave(a)) {
           await engine.tokenBudget.assertCanInvoke();
+        }
+        // Only accept the original answer/approve wire shapes; this surface is not
+        // a generic task command. Repeat audience, grant, edge and prompt checks in
+        // the same task writer as the mutation (including the second concurrent click).
+        if(Object.hasOwn(a,"matterDecision")){
+          const d=a.matterDecision;
+          check(access.writable,403,"事项只读");
+          check(d&&typeof d.matter==="string"&&typeof d.anchor==="string"&&typeof d.event==="string"&&/^\d{16}:\d{16}$/.test(d.event)&&
+            typeof d.binding==="string"&&/^[a-f0-9]{64}$/.test(d.binding)&&typeof a.id==="string"&&
+            (a.action==="answer"&&typeof a.text==="string"&&typeof a.expectedPrompt==="string"||a.action==="approve"&&typeof a.approved==="boolean")&&
+            Object.keys(a).every(k=>["matterDecision","id","action",...(a.action==="answer"?["text","expectedPrompt","assistChoice"]:["approved"])].includes(k)),400,"无效事项决定");
+          const guard=async(task:Task)=>{
+            const p=await employee.profile(),u=await auth.user(user.id),sh=await getShare(store,p),accessNow=u&&botAccess(p,sh,u);
+            const anchor=await employee.findTask(d.anchor);
+            check(u&&!u.disabled&&accessNow?.visible&&accessNow.writable&&p.ownerId===base.ownerId&&!employee.deleting&&
+              task.id===a.id&&task.matterId===d.matter&&anchor&&anchor.matterId===d.matter,409,"原问题或权限已变化，请刷新事项");
+            const view={user:u.id,mine:accessNow.mine,writable:accessNow.writable,alignment:false,share:sh},feed=await readMatterFeed(store,employee.employeeId,p.ownerId,anchor,view,"timeline",1,undefined,d.event);
+            const card=feed&&"card" in feed?feed.card:undefined,action=card&&"decision" in card?card.decision:undefined;
+            check(feed?.matterId===d.matter&&card&&"task" in card&&card.task===task.id&&action&&action.binding===d.binding&&
+              (action.mode==="answer"?a.action==="answer"&&task.status==="waiting":a.action==="approve"&&task.status==="approval"),409,"原问题或权限已变化，请刷新事项");
+            if(a.action==="answer"&&task.waitingAssist?.allowCustom===false&&!a.assistChoice)
+              check(task.waitingAssist.quickActions?.some(x=>x.reply===a.text),400,"请选择原问题中的选项");
+          };
+          return await employee.control(a,undefined,true,undefined,{source:"ui_control",actorId:user.id,actorName:user.username,authorizeMatterDecision:guard});
         }
         return await employee.control(a, undefined, true, undefined, {
           source: "ui_control", actorId: user.id, actorName: user.username,

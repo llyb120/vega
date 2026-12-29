@@ -224,9 +224,38 @@ test("personal matter reminders are not subscriptions: unresolved ownership are 
  await employee.updateTask(memberFollow,t=>{delete t.chatSource;});
  assert.deepEqual(await memberRequests(),bothMember);
 
+ headers=ownerHeaders;
+ await t.test("original choices work directly from their exact matter event, once, with live audience and prompt fences",async()=>{
+  const editable=await add(owner,oDialog,"选择交付格式","waiting","图表还是文字？");
+  const path=base+"/tasks/"+editable.id+"/matter-feed?lane=timeline";
+  const paint=async()=>(await request(path)).cards.find((c:any)=>c.kind==="decision");
+  const options=[{label:"图表",value:"chart"},{label:"文字",value:"text"}];
+  await employee.updateTask(editable.id,x=>{x.waitingAssist={options,allowCustom:false,capturedAt:4242};});
+  const first=await paint();assert(first.decision,"show original controls on timeline");
+  assert.deepEqual(first.decision.task.waitingAssist.options,options);
+  assert.equal((await request(path+"&exact="+first.key)).card.decision.binding,first.decision.binding);
+  const make=(c:any)=>({id:editable.id,action:"answer",text:"图表",
+    expectedPrompt:`attention:${c.decision.task.attentionSeq}:4242`,assistChoice:{taskId:editable.id,
+      prompt:`attention:${c.decision.task.attentionSeq}:4242`,refs:[{index:0,key:"chart"}]},
+    matterDecision:{anchor:editable.id,matter:editable.matterId,event:c.key,binding:c.decision.binding}});
+  const act=base+"/control",firstPayload=make(first);
+  await request(act,firstPayload,403,viewerHeaders);await request(act,firstPayload,409,aliceHeaders);
+  await employee.updateTask(editable.id,x=>{x.waitingAssist!.options=[...options,{label:"表格",value:"table"}];});
+  const changed=await paint();assert.notEqual(changed.decision.binding,first.decision.binding);
+  await request(act,firstPayload,409);
+  const current=make(changed);await request(act,{...current,matterDecision:{...current.matterDecision,anchor:aliceTask.id}},409);
+  const codes=await Promise.all([1,2].map(async()=>{const r=await fetch(origin+"/api"+act,{method:"POST",headers,body:JSON.stringify(current)});await r.text();return r.status;}));
+  assert.deepEqual(codes.sort(),[200,409]);assert.equal(await paint(),undefined);
+  assert.equal((await employee.findTask(editable.id))?.lastAssistChoice?.options[0]?.key,"chart");
+ });
+ headers=aliceHeaders;
  // Current use permission alone is insufficient after the member's exact
  // dialog has been replaced; both the original source and inherited grant
  // must fail closed. The fixture performs only a synthetic host grant update.
+ const approveFeed=base+"/tasks/"+memberMulti.id+"/matter-feed?lane=timeline&decisionTask="+memberFollow;
+ const existingApproval=(await request(approveFeed)).card;
+ assert.equal(existingApproval.decision.mode,"approval");
+ const approvePayload={id:memberFollow,action:"approve",approved:true,matterDecision:{matter:memberMulti.matterId,anchor:memberMulti.id,event:existingApproval.key,binding:existingApproval.decision.binding}};
  const {BOT_SHARE}=await import("../server/core/bot-sharing");
  const sharing=(await store.object<any>(BOT_SHARE,bot.id))!;
  const sharedActor=sharing.members.find((m:any)=>m.userId===alice.id);assert.equal(sharedActor.session,aDialog.id);
@@ -244,6 +273,8 @@ test("personal matter reminders are not subscriptions: unresolved ownership are 
  headers=aliceHeaders;assert.equal(await sidebar(),undefined);await request(base+"/matter-attention",undefined,404);await request(catalog,undefined,404);await postMark(previousGrant,false,404);
  headers=ownerHeaders;await request(base+"/sharing",{userId:alice.id,access:"use"});
  headers=aliceHeaders;assert.deepEqual(await memberRequests(),bothMember);assert(!row(await get(),memberMulti.matterId).attention.marked);
+ await request(base+"/control",approvePayload,409,aliceHeaders);
+ assert.equal((await employee.findTask(memberFollow))?.status,"approval","a revoked and regranted audience cannot answer an earlier approval");
  await postMark(previousGrant,true,409);
 
  // A previously authorized member GET whose pending scan was captured

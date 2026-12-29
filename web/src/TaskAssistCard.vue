@@ -29,6 +29,7 @@ const props = defineProps({
   compact: Boolean,
   questionShown: Boolean,
   bindQuestion: Boolean,
+  directChoice: Boolean,
 });
 
 const emit = defineEmits(["submit", "open-browser", "open-settings", "credential-submitted"]);
@@ -152,6 +153,8 @@ function toggleOption(index) {
       : [...selectedOptions.value, index];
   } else {
     selectedOptions.value = selectedOptions.value[0] === index ? [] : [index];
+    if (props.directChoice && selectedOptions.value.length && !options.value[index]?.needsDetail &&
+        options.value[index]?.tone!=="danger" && !fields.value.length) submitStructured();
   }
 }
 
@@ -269,7 +272,7 @@ onBeforeUnmount(() => {
       <h3><Icon :name="headerIcon" :size="16" /><span>{{ title }}</span></h3>
       <div class="assist-badges">
         <span v-if="isCredentialKind" class="badge ok">加密存密码本</span>
-        <span v-if="options.length" class="badge">{{ assist?.multiSelect ? '可多选' : '单选' }}</span>
+        <span v-if="options.length" class="badge">{{ assist?.multiSelect ? '可多选' : directChoice && !fields.length && options.every(o=>!o.needsDetail&&o.tone!=='danger') ? '点选即回复' : '单选' }}</span>
         <span v-if="kind === 'qr_login' || images.some((i) => i.volatile)" class="badge warn-pill">有时效</span>
         <span v-if="browser" class="badge">关联网页</span>
       </div>

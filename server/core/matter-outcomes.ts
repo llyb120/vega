@@ -2,6 +2,8 @@
 // a title, execution chain, or presumed one-to-one chat-message association.
 import { createHash } from "node:crypto";
 import { RSI_MATTER_GRANT, RSI_MATTER_WORK, hasRsiMatterEdge, readRsiMatterGrant, rsiPresentationOrigin, rsiMatterPublication, validRsiGrant, validRsiMatterWork, type RsiMatterGrant, type RsiMatterWork } from "./rsi-matter";
+import {legacyDraftContinuation} from "./legacy-draft-continuation";
+import {partialTaskAssist, type TaskAssist} from "../../shared/task-assist";
 import type { Store } from "./store";
 import type { Task } from "./employee";
 import {effectiveIntent as intent,intentId,validIntent,intentDetail} from "./matter-intent-projection";
@@ -10,7 +12,7 @@ import {HistoryCatalog, projectedIntentKeyPattern,projectedArchiveKeyPattern} fr
 import {historyPublicationGrant,taskTagFields,type BotShare} from "./bot-sharing";
 import {containsSensitiveEnvelope} from "./review-evidence-store";
 import {modelHistoryMessage} from "./retired-task-history";
-import { fitsTask, memberKey, scopeKey, registeredMatter, type MatterRecord, type MatterMember } from "./matters";
+import { taskMatterScope, fitsTask, memberKey, scopeKey, registeredMatter, type MatterRecord, type MatterMember } from "./matters";
 import { deliveryOwnerBinding, retiredContext, RETIRED_TASK_HISTORY } from "./retired-task-history";
 import { isFinalDeliveryVersionStatus } from "../../shared/delivery-version-history";
 import {exactTaskPreview} from "./previews";
@@ -49,6 +51,36 @@ async function audienceWater(store:Store,matter:string,view:ReadView){
 function decision(t:Task) {
  const question=text(t.status==="waiting"?t.waiting:t.status==="approval"?t.approval:"");
  return question&&legal(t.attentionSeq)?{question,src:digest([t.status,t.attentionSeq,t.revision??0,question])}:undefined;
+}
+type InlineDecision={binding:string;mode:"answer"|"approval";task:{id:string;status:string;attentionSeq?:number;waiting?:string;waitingAssist?:TaskAssist}};
+/** Only presentation fields for this actor's current ordinary question. Credentials,
+ * explicit partial acceptance and special file/browser flows stay at their native controls. */
+async function inlineDecision(store:Store,employee:string,owner:string,t:Task, q:NonNullable<ReturnType<typeof decision>>, edge:unknown[], grant:string):Promise<InlineDecision|undefined>{
+ const a=t.waitingAssist;
+ if(t.unverifiedDraftVersion||t.partialOfferVersion||partialTaskAssist(t)||t.pendingGitDivergence&&t.status!=="approval")return;
+ if(t.status==="waiting"&&(t.pendingActionApproval || a&&(
+   a.kind && !["choice","form","general"].includes(a.kind)||a.credential||a.browser||a.images?.length||a.settingsRoute||a.externalUrl||
+   a.fields?.some(f=>f.type==="code") || containsSensitiveEnvelope(JSON.stringify(a)))))return;
+ const task:InlineDecision["task"]={id:t.id,status:t.status,attentionSeq:t.attentionSeq};
+ if(t.status==="waiting"){
+  task.waiting=q.question;
+  if(a)task.waitingAssist={kind:a.kind,title:a.title,hint:a.hint,multiSelect:a.multiSelect,allowCustom:a.allowCustom,capturedAt:a.capturedAt,reviewDraft:a.reviewDraft,
+    ...(a.options&&{options:a.options.map(({id,label,value,description,recommended,tone,needsDetail})=>({id,label,value,description,recommended,tone,needsDetail}))}),
+    ...(a.fields&&{fields:a.fields.map(({key,label,type,placeholder,description,required,options,defaultValue})=>({key,label,type,placeholder,description,required,options,defaultValue}))}),
+    ...(a.quickActions&&{quickActions:a.quickActions.map(({label,reply,tone})=>({label,reply,tone}))})};
+ }
+ if(t.closeoutDraft){
+  // Only the rare persisted old host closeout needs the full plan. Do not
+  // pull execution plans or recovery receipts for ordinary decision lists.
+  const entry=(await store.employeeTasksByIds([t.id])).get(t.id),full=entry?.task as Task|undefined;
+  const rescue=entry?.employee===employee&&full&&full.matterId===t.matterId&&decision(full)?.src===q.src
+    ?await legacyDraftContinuation(store,employee,owner,full):undefined;
+  if(rescue)task.waitingAssist=rescue.assist;
+ }
+ // Never trust the presentation payload as a capability. This proof is reconstructed
+ // from the actual edge, active actor grant and exact original operation in the writer.
+ return {mode:t.status==="approval"?"approval":"answer",task,binding:digest(["matter-decision-v1",edge,grant,q.src,task,
+   t.pendingActionApproval??null,t.pendingGitDivergence??null,t.reviewHold??null,t.closeoutDraft??null])};
 }
 type Step=Record<string,any>;
 const stepId=historicalStepId;
@@ -200,7 +232,7 @@ export async function indexMatterReport(store:Store,e:string,owner:string,t:Task
 }
 
 export type ReadView={user:string;mine:boolean;writable:boolean;alignment:boolean;share?:BotShare;grant?:string};
-type Card={key:string;at:number;kind:Kind|"history_edge"|"archive_report"|"archive_step";title:string;tag?:string;text?:string;detail?:string;older?:string;newer?:string;previous?:{key:string;at:number;title:string;text?:string};task?:string;sourceTask?:string;stepSource?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;previewUnavailable?:true;urls?:{name:string;url:string}[]};
+type Card={decision?:InlineDecision;key:string;at:number;kind:Kind|"history_edge"|"archive_report"|"archive_step";title:string;tag?:string;text?:string;detail?:string;older?:string;newer?:string;previous?:{key:string;at:number;title:string;text?:string};task?:string;sourceTask?:string;stepSource?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;previewUnavailable?:true;urls?:{name:string;url:string}[]};
 function publicCard(card:Card){
  if(card.kind!=="intent")return card;
  const {task:_,...safe}=card;return safe;
@@ -312,10 +344,13 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
     const current=intentId(active)===r.src;
     out.push({...base,older:undefined,current,task:t.id,title:v.goal,text:v.acceptance,...(full&&{detail:intentDetail(v)})});
    }else{
-    if(!view.writable||record.scope.actorId!==view.user||record.scope.kind==="dm"&&
-       !await historyPublicationGrant(store,employee,record.scope.ownerId,view.user,record.scope.dialogId))continue;
-    const q=decision(t);if(!q||q.src!==r.src)continue;
-    out.push({...base,older:undefined,title:"需要你决定",text:q.question,...(view.writable&&{task:t.id})});
+    if(!view.writable||record.scope.actorId!==view.user)continue;
+    const scoped=await taskMatterScope(store,employee,record.scope.ownerId,t,t.chatSource?.session||(record.scope.kind==="dm"?record.scope.dialogId:undefined));
+    if(!scoped||scopeKey(scoped)!==scopeKey(record.scope))continue;
+    const currentGrant=await historyPublicationGrant(store,employee,record.scope.ownerId,view.user,record.scope.kind==="dm"?record.scope.dialogId:undefined);
+    const q=decision(t);if(!currentGrant||!q||q.src!==r.src)continue;
+    const action=timeline?await inlineDecision(store,employee,record.scope.ownerId,t,q,[employee,record.id,id,r.member,r.binding??null,scopeKey(record.scope),view.user],currentGrant):undefined;
+    out.push({...base,older:undefined,title:"需要你决定",text:q.question,task:t.id,...(action&&{decision:action})});
    }
   }
  }
@@ -986,6 +1021,15 @@ async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecor
   else delete c.older;
  }
  return {matterId,title:name,lane:"timeline",cards:cards.map(publicCard),hasMore:more,...(more&&{before:scope(ceiling,legacyCeiling,archiveCeiling,cutoff)+"."+ceiling+"."+legacyCeiling+"."+archiveCeiling+"."+cutoff+"."+tail})};
+}
+/** Point lookup for a current decision outside the visible timeline page. Its
+ * source index is not authorization; the normal exact feed projection still runs. */
+export async function currentMatterDecisionKey(store:Store,e:string,owner:string,matterId:string,t:Task){
+ const q=decision(t),record=q&&await registeredMatter(store,e,owner,t);
+ if(!q||!record||record.id!==matterId||!ordinary(t))return;
+ const member=await store.object<MatterMember>(memberKind(e,record.id),memberKey(t));
+ if(!member||member.taskId!==t.id||member.scopeKey!==scopeKey(record.scope))return;
+ return await store.object<string>(kindFor(record,"outcomes")+":source",digest([e,record.id,t.id,member.binding??null,"decision",q.src]));
 }
 export async function readMatterFeed(store:Store,e:string,owner:string,t:Task,view:ReadView,lane:Lane,limit:number,before?:string,exact?:string){
  const rsi=t.rsi?.kind==="plan"&&view.mine&&view.user===owner?await readRsiMatterGrant(store,e,owner,t):undefined;

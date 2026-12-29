@@ -1027,7 +1027,7 @@ export class Store {
     if(kinds.includes("rsi"))fields.push("text","chatSource","scheduleStats","nextCheckAt");
     if(kinds.some(k=>k!=="step"&&k!=="rsi"&&k!=="rsi-owner"&&k!=="intent-current"))fields.push("deliveryVersions","revision");
     if(kinds.includes("intent"))fields.push("requirementHistory","supplementPending");
-    if(kinds.includes("decision"))fields.push("waiting","approval","attentionSeq");
+    if(kinds.includes("decision"))fields.push("chatSource","waiting","approval","attentionSeq","waitingAssist","pendingActionApproval","pendingGitDivergence","partialDelivery","partialReviewRequired","partialOfferVersion","unverifiedDraftVersion","closeoutDraft","reviewHold");
     const projected=fields.map(f=>"'"+f+"',JSON_EXTRACT(data,'$."+f+"')");
     if(kinds.includes("intent-current")){
       const last=this.db.dialect==="sqlite"?"[#-1]":"[last]";

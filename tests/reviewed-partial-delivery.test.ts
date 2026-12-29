@@ -453,6 +453,26 @@ test("recovery: simulated calls never consume or become a report, fresh work bre
   assert.equal(retry.completion,"");
 });
 
+test("an unfinished runnable step continues in the same session instead of requesting draft sign-off, with bounded retries", async t=>{
+  const f=await fixture(false); t.after(f.cleanup);
+  const draft="已核对基线，以下是截至目前的调研草稿。".repeat(26);
+  await f.emp.update(s=>{const job=f.emp.task(s,f.id);job.planRevision=job.revision||0;job.plan=[
+    {content:"核对基线",status:"completed"},{content:"在原范围内实现并运行本地测试",dependsOn:[1],status:"pending"}];});
+  f.emp.runtime.run=async session=>{await f.store.append(session,{role:"assistant",model:"p/t",text:draft,calls:[]});};
+  const turn=async()=>{await f.emp.update(s=>{f.emp.task(s,f.id).status="running";});f.emp.busy.set(f.id,{computer:false,session:f.session.id});
+    await f.emp.run(await f.task());return f.task();};
+  let job=await turn();
+  assert.equal(job.id,f.id);assert.equal(job.workSession,f.session.id);assert.equal(job.status,"queued");
+  assert.equal(job.bodyNudges,undefined,"do not suggest closing an unfinished plan");
+  assert.match(job.answer||"",/在原范围内实现并运行本地测试/);
+  assert.equal(job.waitingAssist,undefined);assert(!job.delivered);
+  for(let n=1;n<=3;n++){ job=await turn();assert.equal(job.status,"recovering");assert.equal(job.recovery?.faultAttempts,n);assert(!job.waitingAssist); }
+  job=await turn();assert.equal(job.status,"waiting");assert(job.recovery?.exhausted);
+  assert.match(job.waiting||"",/在原范围内实现并运行本地测试/);assert(!job.closeoutDraft&&!job.delivered);
+  assert(!(job.waitingAssist?.quickActions||[]).some(a=>a.label===REVIEW_EXISTING));
+  assert((await f.store.sharedMessages(f.session.id)).rows.some(r=>r.role==="assistant"&&r.text===draft));
+});
+
 test("recovery: faults without real progress are bounded and metadata is not evidence", async t=>{
   const f=await fixture(false);
   t.after(f.cleanup);
