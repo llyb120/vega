@@ -45,7 +45,14 @@ const within=s=>q(".matter-workspace "+s),rows=()=>all(".matter-workspace .unifi
  report.querySelector(".milestone-link").click();await wait(()=>within("article.opened")?.innerText.includes(f.v2),"current V2 direct preview");
  check(!within("article.opened").innerText.includes("首版原图.png"),"V2 cannot inherit V1 media");
  within(".return-record").click();
- (await wait(()=>within('li[data-kind="report"] .older-version'),"one compact history entry")).click();
+ await wait(()=>within('li[data-kind="revision"] .milestone-link'),"compact historical publication after returning");
+ const events=rows(),previous=events.find(r=>r.dataset.kind==="revision"),note=events.find(r=>r.dataset.kind==="clarification");
+ check(previous&&note&&events.findIndex(r=>r.dataset.kind==="report")<events.indexOf(note)&&events.indexOf(note)<events.indexOf(previous),"old publication stays before the correction in time");
+ check(note.innerText.includes("这里改用港币")&&!note.innerText.includes("UTF-16")&&!note.innerText.includes("仅更正"),"human correction precedes protocol details");
+ check(events.every(r=>r.querySelectorAll(".event-label time").length===1&&Date.parse(r.querySelector("time").dateTime)===Number(r.dataset.at)),"all rows share a single timestamp presentation");
+ check(events.filter(r=>r.dataset.kind==="intent").every(r=>/历史意图 V[12]/.test(r.innerText)),"historical intent versions are identifiable");
+ check(!within(".shots-trigger")&&within(".timeline-date")&&within(".detail-scroll").scrollWidth<=within(".detail-scroll").clientWidth+1,"single narrow timeline without screenshot controls or horizontal overflow");
+ previous.querySelector(".milestone-link").click();
  await wait(()=>within("article.opened")?.innerText.includes(f.v1)&&within("article.opened")?.innerText.includes("首版原图.png"),"V1 own original attachment");
  const originalImage=all(".matter-workspace article.opened .original-file").find(el=>el.innerText.includes("首版原图.png"));
  check(originalImage&&button(originalImage,"预览图片"),"V1 exact original image preview");
