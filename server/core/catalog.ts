@@ -1,6 +1,7 @@
 import { observeLimits, applyObservedLimits, type LimitObservation } from "../../shared/directory-limits";
 import { modelOutput, outputTokens } from "../../shared/output-limit";
 import { catalogLabels, observedName } from "../../shared/model-names";
+import { ecoBase } from "./eco-efforts";
 import { convertCatalog, enrichSavedModelsCapabilities, alignOpendesignEco, directoryCapacity } from "./model-capabilities";
 import { estimateCost, modelPriceIndex } from "./model-prices";
 import type { RequestUsage } from "./request-usage";
@@ -20,7 +21,7 @@ import {
 import { catalogContextModels, modelContext, validateContextRules } from "../../shared/context-rules";
 import {
   dedupeProviderModels,
-  listEffectiveVariantKeys,
+  applyEffortCapability, chooseEffortCapability, listEffectiveVariantKeys,
   mergeCatalogModels,
   resolveEffectiveModelVariants,
 } from "../../shared/reasoning-efforts";
@@ -275,11 +276,14 @@ export class Catalog {
     const now = Date.now();
     // Check 60s in-memory cache first before touching persistent DB storage.
     const cached = this.cache.get(identity);
-    if (!force && cached && now - cached.at < MODEL_MEM_TTL_MS) return cached;
+    // Re-read old Eco rows once: older caches discarded explicit negative declarations.
+    // Keep the connection identity and all its retained capacity observations intact.
+    const usable = (entry: CatalogEntry) => p.api === "codebuddy" || Object.entries(entry.models || {}).every(([id,m])=>!ecoBase(id) || m.effortCapability?.sku === id);
+    if (!force && cached && now - cached.at < MODEL_MEM_TTL_MS && usable(cached)) return cached;
     const isDynamic = scope?.scope !== "user" && p.api === "codebuddy";
     if (!force) {
       const saved = await this.store.object<CatalogEntry>("model-cache", identity);
-      if (saved && now - Number(saved.at || 0) < MODEL_DISK_TTL_MS) {
+      if (saved && now - Number(saved.at || 0) < MODEL_DISK_TTL_MS && usable(saved)) {
         this.cache.set(identity, saved);
         if (isDynamic && now - Number(saved.at || 0) >= MODEL_MEM_TTL_MS) {
           this.triggerBackgroundRefresh(p, identity, scope);
@@ -536,10 +540,15 @@ export class Catalog {
       // Lack of a field (including a models.dev-only fallback during a gateway outage)
       // is not permission to raise a known ceiling. Only the same scoped cache identity
       // can lend its previous ceiling; an explicit new ceiling replaces it.
-      if (Object.values(models).some(row => !row.channelLimits?.context || !row.channelLimits?.output)) {
+      if (Object.values(models).some(row => !row.channelLimits?.context || !row.channelLimits?.output || row.effortCapability && row.effortCapability.source !== "channel")) {
         const previous = this.cache.get(identity) || await this.store.object<CatalogEntry>("model-cache", identity);
         for (const [id,row] of Object.entries(models)) {
-          const prior = previous && Object.hasOwn(previous.models,id) && previous.models[id].channelLimits;
+          const prev = previous && Object.hasOwn(previous.models,id) ? previous.models[id] : undefined;
+          if (row.effortCapability && prev?.effortCapability) {
+            const cap = chooseEffortCapability(row.effortCapability,prev.effortCapability);
+            if (cap !== row.effortCapability) applyEffortCapability(row,cap);
+          }
+          const prior = prev?.channelLimits;
           if (!prior) continue;
           const channel = { ...row.channelLimits }, retained: ("context"|"output")[] = [];
           for (const field of ["context","output"] as const) {

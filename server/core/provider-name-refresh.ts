@@ -1,3 +1,4 @@
+import { forgetEffortCapability } from "../../shared/reasoning-efforts";
 import { applyObservedLimits, type LimitObservation } from "../../shared/directory-limits";
 import { isDeepStrictEqual } from "node:util";
 import { type Catalog, type ProviderCatalogScope } from "./catalog";
@@ -87,6 +88,7 @@ export async function discoverAndRefreshProviderNames(
   const discoveryProvider = same ? reference : { ...submitted, models: Object.fromEntries(
     Object.entries(modelEntries(submitted.models)).map(([modelId, row]) => {
       const clean = structuredClone(row);
+      forgetEffortCapability(clean);
       for (const key of ["directoryLimits", "channelLimits", "providerOutputCap", "providerContextCap", "catalogOutput", "outputBudget"]) delete clean[key];
       for (const field of ["context", "output"]) if (clean[field + "Source"] === "catalog") {
         if (clean.limit) delete clean.limit[field];

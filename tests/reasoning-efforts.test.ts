@@ -355,6 +355,9 @@ test("ProviderSettings UI helpers toggle presets, add/remove custom efforts, see
     copy: structuredClone,
     run: async (fn: any) => fn(),
     emit: (type: string, msg: string) => { if (type === "error") errors.push(msg); },
+    // The component scopes observations to its connection and ignores late form results.
+    observedFormKey: "", editEpoch: 0, disposed: false,
+    selected: {value:"provider-6"}, autoRoute: {value:false},
     id: { value: "provider-6" },
     name: { value: "Provider 6" },
     preset: { value: "openai-compatible" },
@@ -396,6 +399,7 @@ test("ProviderSettings UI helpers toggle presets, add/remove custom efforts, see
   };
 
   for (const fnName of [
+    "directoryFormKey",
     "flatten",
     "provider",
     "discover",
@@ -416,6 +420,7 @@ test("ProviderSettings UI helpers toggle presets, add/remove custom efforts, see
     scope[fnName] = extractProviderFn(fnName, scope);
   }
 
+  scope.observedFormKey = scope.directoryFormKey();
   // 1. Before configuration on DeepSeek-V4.1-Flash-1017: preview explains built-in Epic only
   assert.match(scope.effortsPreview("DeepSeek-V4.1-Flash-1017", scope.modelMap.value["DeepSeek-V4.1-Flash-1017"]), /Epic（内置默认/);
 

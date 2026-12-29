@@ -108,6 +108,116 @@ export function effortsToVariants(
   return out;
 }
 
+/** Exact endpoint evidence is a ceiling, not an editable default. Weak observations
+ * may fill gaps but cannot undo a stronger observed restriction for the same SKU. */
+export type EffortCapability = {
+  sku: string;
+  source: "channel" | "catalog" | "family" | "unknown" | "conflict" | "unlisted-route";
+  values: string[];
+  disabled?: boolean;
+  /** Per-config veto, never copied as capability from a sibling/alias. */
+  manualOff?: "reasoning" | "effort";
+};
+export function configuredEffortBlock(row: Record<string,any>) : EffortCapability["manualOff"] {
+  const prior = row.effortCapability as EffortCapability | undefined;
+  // A negative created by discovery is not a user preference. A changed checkbox
+  // on a row that was previously positive is; switching it back releases only the veto.
+  if (row.reasoning === false && (!prior || prior.manualOff === "reasoning" || prior.values?.length && !prior.disabled))
+    return "reasoning";
+  if (row.options?.supportsReasoningEffort === false && (!prior || prior.manualOff === "effort" ||
+      !prior.manualOff && prior.values?.length && !prior.disabled))
+    return "effort";
+  return undefined;
+}
+export function chooseEffortCapability(fresh: EffortCapability, previous?: EffortCapability): EffortCapability {
+  if (fresh.source === "channel" || !previous || previous.sku !== fresh.sku) return fresh;
+  if (previous.source === "channel") {
+    if (fresh.source === "conflict") return {...previous,values:[]};
+    // A lean/outage refresh cannot widen a known channel capability. A newly
+    // observed exact-directory restriction may narrow it until the channel speaks again.
+    if (fresh.source === "catalog") return { ...previous,
+      values: previous.values.filter(v => fresh.values.includes(v)),
+      ...(fresh.disabled ? {disabled:true} : {}) };
+    return previous;
+  }
+  if (fresh.source === "conflict") return fresh;
+  if (previous.source === "conflict" && fresh.source === "unknown") return previous;
+  if (previous.source === "catalog" && (fresh.source === "family" || fresh.source === "unknown")) return previous;
+  return fresh;
+}
+export function privateModelRoute(row?: Record<string,any>) {
+  return Boolean(row && [row,row.options].some(o => o && (o.baseURL || o.baseUrl || o.apiKey || Object.keys(o.headers || {}).length)));
+}
+/** Changing the actual connection also changes the identity of these observations.
+ * Preserve user-entered effort names/override and unrelated per-model options. */
+export function forgetEffortCapability(model: Record<string,any>) {
+  if (!model.effortCapability) return;
+  const manualOff = configuredEffortBlock(model);
+  delete model.effortCapability;
+  delete model.variants;
+  delete model.reasoning;
+  if (model.options) {
+    model.options = { ...model.options };
+    delete model.options.supportsReasoningEffort;
+    delete model.options.supportsThinkingToggle;
+    delete model.options.requiresReasoningContentOnAssistantMessages;
+  }
+  if (manualOff === "reasoning") model.reasoning = false;
+  if (manualOff === "effort") model.options = {...model.options,supportsReasoningEffort:false};
+}
+export function applyEffortCapability(model: Record<string, any>, cap: EffortCapability, manualOff?: EffortCapability["manualOff"]) {
+  const values = cap.disabled ? [] : normalizeReasoningEfforts(cap.values)
+    .filter(value => model.options?.supportsThinkingToggle !== false || !["none","off"].includes(value));
+  model.effortCapability = {...cap,values};
+  if (manualOff) model.effortCapability.manualOff = manualOff;
+  else delete model.effortCapability.manualOff;
+  if (manualOff) {
+    delete model.variants;
+    if (manualOff === "reasoning") model.reasoning = false;
+    model.options = {...model.options,supportsReasoningEffort:false};
+    return;
+  }
+  if (cap.source === "unknown") { delete model.variants; return; }
+  const options = { ...model.options, supportsReasoningEffort: values.length > 0 };
+  if (options.reasoningEffort && !values.includes(options.reasoningEffort)) delete options.reasoningEffort;
+  if (options.reasoning_effort && !values.includes(options.reasoning_effort)) delete options.reasoning_effort;
+  model.options = options;
+  if (values.length) { model.reasoning = true; model.variants = effortsToVariants(values); }
+  else { delete model.variants; if (cap.disabled) model.reasoning = false; }
+}
+// In scoped Eco rows the wire tier must satisfy BOTH the real SKU's evidence
+// and the local model's explicit policy. Legacy/unrelated models remain unchanged.
+function protocolEffort(key: unknown) {
+  const value = normalizeEffortToken(key);
+  return value === "niu-m" ? "max" : value;
+}
+function observedEffortPermitted(model: Record<string,any> | null | undefined, key: string) {
+  const cap = model?.effortCapability as EffortCapability | undefined;
+  if (!cap) return true;
+  const value = protocolEffort(key);
+  if (!value || cap.manualOff || cap.disabled) return false;
+  if (cap.source === "unknown") {
+    // No evidence is not a denial of a deliberately configured custom model.
+    // Provider-wide defaults and names alone must not invent an effort.
+    const options = model?.options;
+    const explicit = [...normalizeReasoningEfforts(model?.reasoningEfforts),
+      options?.reasoningEffort, options?.reasoning_effort, options?.reasoning?.effort];
+    return explicit.some(e => protocolEffort(e) === value);
+  }
+  return Array.isArray(cap.values) && cap.values.some(e => protocolEffort(e) === value);
+}
+export function effortPermitted(model: Record<string,any> | null | undefined, key:string) {
+  if (!observedEffortPermitted(model,key)) return false;
+  return !model?.effortCapability || !model.reasoningEffortOverride ||
+    normalizeReasoningEfforts(model.reasoningEfforts).some(e => protocolEffort(e) === protocolEffort(key));
+}
+export function supportsImplicitEpic(model: Record<string,any>|null|undefined, id?:string|null) {
+  const cap = model?.effortCapability as EffortCapability | undefined;
+  return !model?.reasoningEffortOverride && isDeepseekFlashModel(id) && (!cap ||
+    cap.source !== "unknown" && effortPermitted(model,"niu-m") &&
+    model?.reasoning !== false && model?.options?.supportsReasoningEffort !== false);
+}
+
 export type EffectiveVariantsSource =
   | "catalog"
   | "manual_fallback"
@@ -162,7 +272,7 @@ function normalizeCatalogVariantsMap(
 export function resolveEffectiveModelVariants(
   model: Record<string, any> | null | undefined,
 ): ResolvedModelVariants {
-  const rawCatalogVariants = isPlainRecord(model?.variants) ? model.variants : {};
+  const rawCatalogVariants = Object.fromEntries(Object.entries(isPlainRecord(model?.variants) ? model.variants : {}).filter(([key]) => observedEffortPermitted(model,key)));
   const normalizedCatalog = normalizeCatalogVariantsMap(rawCatalogVariants);
   const catalogVariants = normalizedCatalog.variants;
   const catalogEfforts = normalizedCatalog.efforts;
@@ -172,7 +282,7 @@ export function resolveEffectiveModelVariants(
 
   if (override) {
     return {
-      variants: effortsToVariants(manualEfforts),
+      variants: effortsToVariants(manualEfforts.filter(key => effortPermitted(model,key))),
       source: "manual_override",
       override: true,
       hasCatalogVariants,
@@ -192,7 +302,7 @@ export function resolveEffectiveModelVariants(
   }
   if (manualEfforts.length > 0) {
     return {
-      variants: effortsToVariants(manualEfforts),
+      variants: effortsToVariants(manualEfforts.filter(key => effortPermitted(model,key))),
       source: "manual_fallback",
       override: false,
       hasCatalogVariants: false,
@@ -217,7 +327,7 @@ export function listEffectiveVariantKeys(
 ): string[] {
   const resolved = resolveEffectiveModelVariants(model);
   const keys = [...Object.keys(resolved.variants)];
-  if (!resolved.override && isDeepseekFlashModel(modelId) && !keys.includes("niu-m")) {
+  if (supportsImplicitEpic(model, modelId) && !keys.includes("niu-m")) {
     keys.push("niu-m");
   }
   return keys;
@@ -228,6 +338,7 @@ function mergeSingleCatalogAndSavedModel(
   saved: Record<string, any>,
   source: "raw" | "discovery",
   label: unknown,
+  key: string,
 ): Record<string, any> {
   const dynHasVariants = isPlainRecord(dyn.variants) && Object.keys(dyn.variants).length > 0;
   const savedHasVariants = isPlainRecord(saved.variants) && Object.keys(saved.variants).length > 0;
@@ -274,6 +385,24 @@ function mergeSingleCatalogAndSavedModel(
   if (dynHasVariants && (source === "discovery" || !savedHasVariants || saved.contextSource === "catalog")) {
     merged.variants = dyn.variants;
   }
+  const actualId = String(saved.localModel || dyn.localModel || key);
+  const remapped = !!dyn.effortCapability && dyn.effortCapability.sku !== actualId;
+  if (remapped || dyn.effortCapability && privateModelRoute(saved)) {
+    // The provider's default /models did not probe the per-model route.
+    forgetEffortCapability(merged);
+    const own = {...saved};
+    if (own.effortCapability && (privateModelRoute(saved) || own.effortCapability.sku !== actualId))
+      forgetEffortCapability(own);
+    // Don't copy protocol flags or default effort from the discovery key to a different requested SKU.
+    for (const k of ["options","variants","reasoning","effortCapability"]) {
+      if (Object.hasOwn(own,k)) merged[k]=own[k]; else delete merged[k];
+    }
+    if (remapped && !own.effortCapability && !privateModelRoute(saved)) delete merged.variants;
+  } else if (dyn.effortCapability) {
+    const observed = chooseEffortCapability(dyn.effortCapability,saved.effortCapability);
+    // A manual restriction on a previously unobserved model is never lifted by its sibling.
+    applyEffortCapability(merged, observed, configuredEffortBlock(saved));
+  }
   // Discovery already merged any local alias; never treat that alias as the directory label.
   return syncCatalogName(merged, saved, label);
 }
@@ -306,7 +435,7 @@ export function mergeCatalogModels(
     const ciSavedKey = savedByLower.get(catKey.toLowerCase());
     // Token limits and ceilings are bound to an exact routable ID. A case sibling
     // can be a different SKU; do not transfer its observation to the stored ID.
-    if (ciSavedKey && dyn?.directoryLimits === undefined && dyn?.channelLimits === undefined &&
+    if (ciSavedKey && dyn?.directoryLimits === undefined && dyn?.channelLimits === undefined && dyn?.effortCapability === undefined &&
         !Object.prototype.hasOwnProperty.call(catalogModels, ciSavedKey)) {
       if (isPlainRecord(dyn) && !matchedCatalogBySaved.has(ciSavedKey)) {
         matchedCatalogBySaved.set(ciSavedKey, dyn);
@@ -318,7 +447,7 @@ export function mergeCatalogModels(
   for (const [savedKey, saved] of Object.entries(savedModels)) {
     const dyn = matchedCatalogBySaved.get(savedKey);
     if (dyn && isPlainRecord(saved)) {
-      out[savedKey] = mergeSingleCatalogAndSavedModel(dyn, saved, source, label(savedKey, dyn));
+      out[savedKey] = mergeSingleCatalogAndSavedModel(dyn, saved, source, label(savedKey, dyn), savedKey);
     } else {
       out[savedKey] = saved;
     }
@@ -402,6 +531,12 @@ function backfillDuplicateModelFields(
     Boolean(winner.limit?.context || winner.contextWindow);
   if (winHasManualContext && winner.contextSource === undefined) {
     delete next.contextSource;
+  }
+  // A snapshot or a prefixed duplicate cannot lift an exact restriction or change the route.
+  if (winner.effortCapability || loser.effortCapability) {
+    for (const key of ["api","localModel","baseURL","apiKey","headers","options","reasoning","variants","effortCapability","reasoningEfforts","reasoningEffortOverride"]) {
+      if (Object.hasOwn(winner,key)) next[key]=winner[key]; else delete next[key];
+    }
   }
   // Snapshot-specific caps and manual settings belong only to their exact ID.
   for (const key of ["limit", "maxOutputTokens", "contextWindow", "providerContextCap", "contextSource", "directoryLimits", "channelLimits", "providerOutputCap", "outputSource", "outputBudget", "catalogOutput"])

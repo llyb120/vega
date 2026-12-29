@@ -5,6 +5,7 @@ import { catalogContextModels, modelContext, parseContextTokens, serializeContex
 import {
   REASONING_EFFORT_PRESETS,
   effortLabel,
+  forgetEffortCapability,
   mergeCatalogModels,
   listEffectiveVariantKeys,
   normalizeEffortToken,
@@ -222,6 +223,7 @@ function flatten(models, prefix = "") {
         "options",
         "limit",
         "variants",
+        "effortCapability",
         "reasoningEfforts",
         "reasoningEffortOverride",
         "modalities",
@@ -389,6 +391,7 @@ function provider() {
     // Do not carry observations from one connection to another. A normal settings
     // save on this connection keeps the last actual ceiling visible after reopening.
     if (observedFormKey !== directoryFormKey()) {
+      forgetEffortCapability(m);
       delete m.providerOutputCap; delete m.providerContextCap; delete m.channelLimits;
       if (m.directoryLimits) {
         delete m.directoryLimits;
@@ -440,6 +443,7 @@ async function discover() {
     if (connectionChanged) {
       // Rows omitted by the new endpoint must not display observations from the previous one.
       for (const row of Object.values(saved)) {
+        forgetEffortCapability(row);
         delete row.providerOutputCap; delete row.providerContextCap; delete row.channelLimits;
         if (row.directoryLimits) {
           delete row.directoryLimits;

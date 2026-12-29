@@ -1,10 +1,10 @@
 import { applyObservedLimits, type DirectoryLimits } from "../../shared/directory-limits";
 import { outputTokens } from "../../shared/output-limit";
-import { keepOwnNameSource } from "../../shared/model-names";
 import builtinModelCapabilities from "../../shared/builtin-model-capabilities.json";
-import { stripDateSnapshotSuffix } from "../../shared/reasoning-efforts";
+import { applyEffortCapability, chooseEffortCapability, configuredEffortBlock, forgetEffortCapability, privateModelRoute, stripDateSnapshotSuffix } from "../../shared/reasoning-efforts";
 import { resolveEffectiveProtocol } from "../../shared/user-config";
-import { assert, object, type Obj } from "./util";
+import { ecoBase, ecoEffortResolver } from "./eco-efforts";
+import type { Obj } from "./util";
 
 type BuiltinModelCapability = {
   limit?: { context?: number; output?: number };
@@ -154,6 +154,7 @@ export function enrichBuiltinModelCapabilities(
     }
 
     const reasoningBlocked =
+      model.effortCapability ||
       opts?.skipReasoningIds?.has(id) ||
       model.reasoning === false ||
       model.options?.supportsReasoningEffort === false;
@@ -540,6 +541,8 @@ export function convertCatalog(
   const out: Obj = {};
   const lookup = catalogLookup(catalog);
   const skipReasoningIds = new Set<string>();
+  // Build per-discovery indexes lazily (no added catalogue scans when no Eco SKU is present).
+  let ecoResolver: ReturnType<typeof ecoEffortResolver> | undefined;
   for (const entry of entries) {
     const id = entry.id;
     if (!id || id.startsWith("jev-")) continue;
@@ -590,7 +593,12 @@ export function convertCatalog(
       if (supported.length > 1)
         model.modalities = { input: supported };
     }
-    const reasoningInfo =
+    const eco = ecoBase(id) ? (ecoResolver ??= ecoEffortResolver(
+      Object.fromEntries(entries.map(row => [row.id,row])),
+      limitsProvider === preset ? known : catalog?.[limitsProvider]?.models || {},
+      catalog, AUTHOR_PROVIDER_ALIASES, findOwnerCatalogModel,false,labs,preset==="openrouter"))(id,entry) : undefined;
+    // General display metadata may come from a reseller. Never use it to grant an Eco effort.
+    const reasoningInfo = eco ? undefined :
       info ||
       catalogModel(
         catalog,
@@ -598,7 +606,8 @@ export function convertCatalog(
       );
     if (reasoningInfo?.interleaved?.field === "reasoning_content")
       model.options = { requiresReasoningContentOnAssistantMessages: true };
-    const caps = entry.reasoning_options || reasoningInfo?.reasoning_options;
+    const caps = entry.reasoning_options || (eco && eco.cap.values.length
+      ? [{type:"effort",values:eco.cap.values}] : reasoningInfo?.reasoning_options);
     const router =
       preset === "openrouter" && typeof entry.reasoning === "object"
         ? entry.reasoning
@@ -640,13 +649,26 @@ export function convertCatalog(
       )
         model.variants = variants;
     }
+    if (eco) {
+      if (eco.interleaved) model.options = {...model.options,requiresReasoningContentOnAssistantMessages:true};
+      const blockedByProtocol = model.options?.supportsReasoningEffort === false && eco.cap.values.length;
+      applyEffortCapability(model, blockedByProtocol ? {...eco.cap, values:[]} : eco.cap);
+    } else if (entry.reasoning === false || entry.options?.supportsReasoningEffort === false ||
+        Array.isArray(entry.reasoning_options) && (stripCatalogVariantSuffix(id) !== id || !Object.keys(variants).length)) {
+      // A lean non-reasoning writer can also have stale persisted variants. Keep its explicit
+      // rejection without changing the legacy absent 'reasoning' shape for a plain model.
+      applyEffortCapability(model,{sku:id,source:"channel",values:entry.reasoning === false ||
+        entry.options?.supportsReasoningEffort === false ? [] : Object.keys(variants),
+        ...(entry.reasoning===false?{disabled:true}:{})});
+      if (entry.reasoning === false && stripCatalogVariantSuffix(id) === id) delete model.reasoning;
+    }
     out[id] = model;
   }
   for (const [id, m] of Object.entries(out)) {
     const base = out[stripCatalogVariantSuffix(id)];
     if (!base || base === m) continue;
     for (const key of ["modalities", "reasoning", "options", "variants"])
-      if (!(key in m) && key in base) m[key] = structuredClone(base[key]);
+      if ((key === "modalities" || !m.effortCapability) && !(key in m) && key in base) m[key] = structuredClone(base[key]);
   }
   if (preset === "opendesign") alignOpendesignEco(out);
   return enrichBuiltinModelCapabilities(out, { skipReasoningIds });
@@ -658,42 +680,22 @@ export function convertCatalog(
  */
 export function alignOpendesignEco(models: Obj): Obj {
   if (!models || typeof models !== "object") return models;
-  const baseKey =
-    Object.keys(models).find((k) => k.toLowerCase() === "deepseek-v4.1-flash") ||
-    Object.keys(models).find(
-      (k) => stripDateSnapshotSuffix(k)?.toLowerCase() === "deepseek-v4.1-flash",
-    );
-  const base = baseKey ? models[baseKey] : undefined;
-  if (!base || typeof base !== "object") return models;
-  for (const key of Object.keys(models)) {
-    const isEco =
-      key.toLowerCase() === "deepseek-v4.1-flash-eco" ||
-      stripDateSnapshotSuffix(key)?.toLowerCase() === "deepseek-v4.1-flash-eco";
-    if (!isEco) continue;
-    const current = models[key];
-    if (!current || typeof current !== "object") continue;
+  const base = "deepseek-v4.1-flash";
+  const keys = Object.keys(models);
+  for (const key of keys) {
+    if (ecoBase(key)?.toLowerCase() !== base) continue;
+    const current = models[key]; if (!current || typeof current !== "object") continue;
+    const rolling = stripDateSnapshotSuffix(key);
+    const compatible = (candidate: string) => keys.find(k => k.toLowerCase() === candidate.toLowerCase());
+    const dated = keys.filter(k => stripDateSnapshotSuffix(k)?.toLowerCase() === base);
+    const closest = (rolling && compatible(base+key.slice(rolling.length))) || compatible(base) || (dated.length===1 && dated[0]);
+    if (!closest) continue;
+    // Legacy display compatibility only; do not spread the base row, protocol, private options or limits.
     const existingName = typeof current.name === "string" ? current.name.trim() : "";
-    const keepName =
-      existingName && (current.nameSource === "manual" || !!current.catalogName || existingName.toLowerCase() !== key.toLowerCase())
-        ? existingName
-        : "DeepSeek V4.1 Flash Eco";
-    models[key] = keepOwnNameSource({
-      ...structuredClone(base),
-      ...current,
-      name: keepName,
-      modalities: current.modalities ?? (base.modalities ? structuredClone(base.modalities) : undefined),
-      reasoning: current.reasoning ?? base.reasoning,
-      variants:
-        current.variants && Object.keys(current.variants).length
-          ? current.variants
-          : base.variants
-            ? structuredClone(base.variants)
-            : undefined,
-      options: { ...(base.options ? structuredClone(base.options) : {}), ...(current.options || {}) },
-      ...(current.limit ? { limit: { ...current.limit } } : {}),
-    }, current);
-    for (const field of ["limit", "contextWindow", "maxOutputTokens", "contextSource", "providerContextCap", "providerOutputCap", "channelLimits", "directoryLimits", "outputBudget", "catalogOutput", "outputSource"])
-      if (!Object.hasOwn(current, field)) delete models[key][field];
+    if (!existingName || (current.nameSource !== "manual" && !current.catalogName && existingName.toLowerCase() === key.toLowerCase()))
+      current.name = "DeepSeek V4.1 Flash Eco";
+    if (!current.modalities && models[closest].modalities && current.effortCapability?.source !== "conflict")
+      current.modalities = structuredClone(models[closest].modalities);
   }
   return models;
 }
@@ -715,12 +717,51 @@ export function enrichSavedModelsCapabilities(
   if (!models || typeof models !== "object" || providerApi === "codebuddy") return models;
   const known = catalog?.[preset]?.models || {};
   const lookup = catalogLookup(catalog);
+  let ecoResolver: ReturnType<typeof ecoEffortResolver> | undefined;
+  // Capture the provider's own records before enriching other models from the general catalog.
+  // A base populated by a different reseller later in this loop isn't endpoint evidence.
+  const original = Object.entries(models).some(([id,m])=>ecoBase(String(m?.localModel || id))) ? Object.fromEntries(
+    Object.entries(models).map(([id,row])=>[id,{...row}])) : {};
   for (const [key, model] of Object.entries(models) as [string, Obj][]) {
     if (!model || typeof model !== "object" || Array.isArray(model)) continue;
     const lookupId = String(model.localModel || key);
+    if (model.effortCapability && model.effortCapability.sku !== lookupId) forgetEffortCapability(model);
     const baseId = stripCatalogVariantSuffix(lookupId);
     if (providerDirectoryComplete && catalog && !model.directoryLimits) {
       applyObservedLimits(model, model, { directoryLimits: directoryCapacity(limitsProvider === preset ? known : catalog?.[limitsProvider]?.models || {}, limitsProvider, lookupId, {}, labs) });
+    }
+    if (lookupId !== key && !privateModelRoute(model)) {
+      const actual = Object.hasOwn(models,lookupId) ? models[lookupId] : undefined;
+      if (actual?.effortCapability?.sku === lookupId && !privateModelRoute(actual) &&
+          (!actual.localModel || actual.localModel === lookupId)) {
+        const old = model.effortCapability?.sku === lookupId ? model.effortCapability : undefined;
+        applyEffortCapability(model,chooseEffortCapability(actual.effortCapability,old),configuredEffortBlock(model));
+        continue;
+      }
+      if ((ecoBase(key) || ecoBase(lookupId)) && !actual) {
+        // The configured row redirects to an unlisted SKU, not the similarly named Eco entry.
+        // Do not synthesize an alternate date's capabilities for that hidden route.
+        applyEffortCapability(model,{sku:lookupId,source:"unlisted-route",values:[]});
+        continue;
+      }
+    }
+    if (ecoBase(lookupId)) {
+      const manual = configuredEffortBlock(model);
+      if (model.effortCapability && manual !== model.effortCapability.manualOff) {
+        applyEffortCapability(model,model.effortCapability,manual);
+      } else if (!model.effortCapability) {
+        // User switches constrain this display row, not the endpoint's underlying
+        // facts. Keeping separate observations also makes a later explicit re-enable work.
+        const physicalRow = manual ? {...model, options:{...model.options}} : model;
+        if (manual === "reasoning") delete physicalRow.reasoning;
+        if (manual) delete physicalRow.options.supportsReasoningEffort;
+        const resolved = (ecoResolver ??= ecoEffortResolver(original,
+          limitsProvider === preset ? known : catalog?.[limitsProvider]?.models || {},
+          catalog,AUTHOR_PROVIDER_ALIASES,findOwnerCatalogModel,true,labs,preset==="openrouter"))(lookupId, physicalRow)!;
+        if (resolved.interleaved) model.options = {...model.options,requiresReasoningContentOnAssistantMessages:true};
+        applyEffortCapability(model,resolved.cap,manual);
+      }
+      continue;
     }
     const hasVariants =
       model.variants && typeof model.variants === "object" && Object.keys(model.variants).length > 0;
