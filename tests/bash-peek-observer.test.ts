@@ -182,3 +182,32 @@ test("clock-only log prefixes do not wake an idle worker; a changed counter/erro
   assert.match(actual,/15:03:42.000Z\] ERROR: resource busy/);assert.equal(h.isProgress?.(),true);
   assert.deepEqual(h.outcomes?.(),[]);h.acknowledge?.();
 });
+
+test("remote cursor does not regress and late cancelled progress cannot publish into the original session",async t=>{
+  const keep=setTimeout(()=>{},4500);t.after(()=>clearTimeout(keep));
+  const args:(number|undefined)[]=[];
+  let late!:(r:any)=>void, inflight!:()=>void;
+  const armed=new Promise<void>(r=>inflight=r);let n=0;
+  const j=createBashJob({session:"cursor-owner",waitable:true,timeoutSecs:12,kill(){},pollRemote:async(_secs,_sig,after)=>{
+    args.push(after); switch(++n) {
+      case 1:return {running:true,output:"old snapshot",outputCursor:2};
+      case 2:inflight();return await new Promise(r=>late=r);
+      default:return {running:false,output:"current output\nactual-finish",exitCode:7};
+    }
+  }});
+  appendBashOutput(j,"current output\n");j.remoteOutputCursor=3;
+  const explicit=await pollBash("cursor-owner",j.id,0);
+  assert.equal(explicit.status,"running");assert.doesNotMatch(explicit.text,/old snapshot/);assert.equal(j.remoteOutputCursor,3);
+  if(explicit.status!=="running")throw Error("expected pending native job");
+  acknowledgeBashPeek(j.session,explicit.peek!);
+  const cancel=new AbortController(), observed=backgroundBashActivity(j.session,true)!;
+  const wait=observed.wait(cancel.signal);await armed;cancel.abort();
+  assert.equal(await wait,undefined);
+  late({running:true,output:"cancelled snapshot not delivered",outputCursor:99,cursorWatched:true});
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(j.remoteOutputCursor,3);assert.equal(backgroundBashActivity("other-owner",true),undefined);
+  const terminal=backgroundBashActivity(j.session,true)!, result=await terminal.wait(new AbortController().signal);
+  assert.match(result||"",/actual-finish/);assert.doesNotMatch(result||"",/cancelled snapshot/);assert.equal(terminal.isProgress?.(),false);
+  assert.deepEqual(terminal.outcomes?.().map(x=>x.exit),[7]);terminal.acknowledge?.();
+  assert.deepEqual(args,[undefined,3,3]);assert.equal(bashJob(j.id),undefined);
+});

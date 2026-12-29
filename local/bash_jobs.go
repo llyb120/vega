@@ -481,8 +481,7 @@ func (s *bashJobStore) promoteToBackground(
 		s.mu.Unlock()
 	}()
 
-	text, truncated := output.Snapshot()
-	return map[string]any{"jobId": id, "running": true, "output": text, "truncated": truncated, "error": ""}
+	return runningTail(job)
 }
 
 func (s *bashJobStore) poll(req execPollReq, parent context.Context) map[string]any {
@@ -490,6 +489,9 @@ func (s *bashJobStore) poll(req execPollReq, parent context.Context) map[string]
 }
 
 func (s *bashJobStore) pollWithWait(jobID string, wait int, allowZero bool, parent context.Context) map[string]any {
+	return s.pollWithOutput(jobID, wait, allowZero, parent, nil)
+}
+func (s *bashJobStore) pollWithOutput(jobID string, wait int, allowZero bool, parent context.Context, after *uint64) map[string]any {
 	job := s.lookup(jobID)
 	if job == nil {
 		return failure("没有后台任务 " + jobID + "：可能已结束并被清理")
@@ -511,12 +513,39 @@ func (s *bashJobStore) pollWithWait(jobID string, wait int, allowZero bool, pare
 	}
 	timer := time.NewTimer(time.Duration(wait) * time.Second)
 	defer timer.Stop()
+	var changed <-chan struct{}
+	if after != nil {
+		// Compare and arm under the same output lock. Missing cursor preserves legacy semantics.
+		ready, watch := job.output.watchAfter(*after)
+		changed = watch
+		if ready {
+			ch := make(chan struct{})
+			close(ch)
+			changed = ch
+		}
+	}
 	select {
 	case <-job.done:
 		return copyJobResult(job)
 	case <-parent.Done():
-		return runningTail(job)
 	case <-timer.C:
+	case <-changed:
+		// Coalesce written bursts at the source, not by sleeping between network calls.
+		// Terminal/cancellation/deadline always interrupt the coalescing window.
+		coalesce := time.NewTimer(250 * time.Millisecond)
+		defer coalesce.Stop()
+		select {
+		case <-job.done:
+			return copyJobResult(job)
+		case <-parent.Done():
+		case <-timer.C:
+		case <-coalesce.C:
+		}
+	}
+	select {
+	case <-job.done:
+		return copyJobResult(job)
+	default:
 		return runningTail(job)
 	}
 }
@@ -573,8 +602,8 @@ func (s *bashJobStore) kill(id string) map[string]any {
 }
 
 func runningTail(job *bashJob) map[string]any {
-	text, truncated := job.output.Snapshot()
-	return map[string]any{"running": true, "jobId": job.id, "output": text, "truncated": truncated, "error": ""}
+	text, truncated, cursor := job.output.snapshotWithCursor()
+	return map[string]any{"running": true, "jobId": job.id, "output": text, "truncated": truncated, "outputCursor": cursor, "error": ""}
 }
 
 // Package-level helpers operate on defaultBashJobs for standalone callers and unit tests.

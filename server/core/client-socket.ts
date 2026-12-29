@@ -311,6 +311,7 @@ export class ClientSockets {
           backgroundBash: value.backgroundBash === true,
           bashIdempotentPoll: value.bashIdempotentPoll === true,
           adaptiveYield: value.adaptiveYield === true,
+          ...(typeof value.bashOutputCursorV1 === "boolean" && { bashOutputCursorV1: value.bashOutputCursorV1 }),
         };
         const agent = this.hub.active(grant.userId, grant.clientId)!;
         accepted = true;

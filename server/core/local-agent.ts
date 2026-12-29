@@ -40,6 +40,8 @@ export type AgentCapabilities = {
   backgroundBash: boolean;
   bashIdempotentPoll: boolean;
   adaptiveYield: boolean;
+  /** Negotiated, host-only output-change notifications. */
+  bashOutputCursorV1?: true;
 };
 
 export type LocalAgentHeartbeatUpdates = {
@@ -115,6 +117,7 @@ function extractCapabilities(a: Obj): AgentCapabilities {
     backgroundBash: a.backgroundBash === true,
     bashIdempotentPoll: a.bashIdempotentPoll === true,
     adaptiveYield: a.adaptiveYield === true,
+    ...(a.bashOutputCursorV1 === true && {bashOutputCursorV1:true as const}),
   };
 }
 
@@ -134,6 +137,7 @@ export function validateClient(a: Obj) {
   assert(a.backgroundBash === undefined || typeof a.backgroundBash === "boolean", "Invalid backgroundBash");
   assert(a.bashIdempotentPoll === undefined || typeof a.bashIdempotentPoll === "boolean", "Invalid bashIdempotentPoll");
   assert(a.adaptiveYield === undefined || typeof a.adaptiveYield === "boolean", "Invalid adaptiveYield");
+  assert(a.bashOutputCursorV1 === undefined || typeof a.bashOutputCursorV1 === "boolean", "Invalid bashOutputCursorV1");
   return clientId;
 }
 
@@ -255,6 +259,8 @@ export class LocalAgents {
       if (typeof a.backgroundBash === "boolean") agent.capabilities.backgroundBash = a.backgroundBash;
       if (typeof a.bashIdempotentPoll === "boolean") agent.capabilities.bashIdempotentPoll = a.bashIdempotentPoll;
       if (typeof a.adaptiveYield === "boolean") agent.capabilities.adaptiveYield = a.adaptiveYield;
+      if(a.bashOutputCursorV1===true) agent.capabilities.bashOutputCursorV1=true;
+      else if(a.bashOutputCursorV1===false) delete agent.capabilities.bashOutputCursorV1;
       agent.backgroundBash = agent.capabilities.backgroundBash;
     }
     agent.supplement = a.supplement || "";
@@ -479,7 +485,7 @@ export async function localShell(
     clientInstance: agent.instance,
     kill: () => localShellKill(hub, liveAgent(), remoteJobId, AbortSignal.timeout(15000)),
     killDetailed: () => localShellKillDetailed(hub, liveAgent(), remoteJobId, AbortSignal.timeout(15000)),
-    pollRemote: (waitSecs, pollSignal) => localShellPoll(hub, liveAgent(), remoteJobId, waitSecs, pollSignal || signal),
+    pollRemote: (waitSecs, pollSignal, afterCursor) => localShellPoll(hub, liveAgent(), remoteJobId, waitSecs, pollSignal || signal, afterCursor),
   });
   remoteJobId = job.remoteJobId;
 
@@ -544,6 +550,7 @@ export async function localShell(
     }
     retainRemoteBashExecution(job);
     appendBashOutput(job, String(r.output || ""), !!r.truncated);
+    if(caps.bashOutputCursorV1 && Number.isSafeInteger(r.outputCursor) && r.outputCursor>=0) job.remoteOutputCursor=r.outputCursor;
     const message = backgroundBashMessage(job.id, timeout, detach, bashOutputTail(job, 4000), background && !detach);
     return {
       ...(job.waitable && {bashPeek:captureBashPeek(job)}),
@@ -566,13 +573,17 @@ export async function localShell(
     error: Number(r.exitCode) !== 0 || !!r.error,
   };
 }
-export async function localShellPoll(hub: LocalAgents, agent: Agent, jobId: string, wait: number, signal: AbortSignal) {
+export async function localShellPoll(hub: LocalAgents, agent: Agent, jobId: string, wait: number, signal: AbortSignal, afterCursor?:number) {
   // Legacy clients map `wait < 1` to 30s; clamp 0 -> 1 on legacy clients while passing 0 for instant peek on new clients.
   const effectiveWait = wait <= 0
     ? (agent.capabilities?.bashIdempotentPoll ? 0 : 1)
     : wait;
-  const r = await hub.request(agent, "exec_poll", { jobId, wait: effectiveWait }, signal);
-  return { running: !!r.running, output: r.output as string | undefined, truncated: !!r.truncated, exitCode: r.exitCode as number | undefined, error: r.error ? String(r.error) : undefined };
+  const watch=effectiveWait>0 && agent.capabilities?.bashOutputCursorV1===true && Number.isSafeInteger(afterCursor) && afterCursor!>=0;
+  const r=await hub.request(agent,"exec_poll",{jobId,wait:effectiveWait,...(watch && {afterOutputCursor:afterCursor})},signal);
+  return {running:!!r.running,output:r.output as string|undefined,truncated:!!r.truncated,exitCode:r.exitCode as number|undefined,error:r.error?String(r.error):undefined,
+    ...(agent.capabilities?.bashOutputCursorV1 && Number.isSafeInteger(r.outputCursor) && r.outputCursor>=0 && {outputCursor:r.outputCursor as number}),
+    ...(watch && {cursorWatched:true})};
+
 }
 export async function localShellKillDetailed(hub: LocalAgents, agent: Agent, jobId: string, signal: AbortSignal): Promise<LocalShellKillResult> {
   const result = await hub.request(agent, "exec_kill", { jobId }, signal);

@@ -278,7 +278,7 @@ func (a *Agent) connectBackend(ctx context.Context, saved ServerCredential, conn
 	rules := append([]string{}, connection.jobs.relayRules...)
 	connection.jobs.mu.Unlock()
 	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	if conn.WriteJSON(map[string]any{"type": "hello", "instance": connection.instance, "clientId": clientID, "supplement": supplement, "browser": browser, "loginState": true, "sshKeys": true, "relay": rules, "relayOn": true, "name": name, "cwd": cwd, "platform": runtime.GOOS, "arch": runtime.GOARCH, "version": clientVersion, "autoUpdate": true, "resume": true, "backgroundBash": true, "bashIdempotentPoll": true, "adaptiveYield": true}) != nil {
+	if conn.WriteJSON(map[string]any{"type": "hello", "instance": connection.instance, "clientId": clientID, "supplement": supplement, "browser": browser, "loginState": true, "sshKeys": true, "relay": rules, "relayOn": true, "name": name, "cwd": cwd, "platform": runtime.GOOS, "arch": runtime.GOARCH, "version": clientVersion, "autoUpdate": true, "resume": true, "backgroundBash": true, "bashIdempotentPoll": true, "adaptiveYield": true, "bashOutputCursorV1": true}) != nil {
 		a.connectionStatus(connection, connectionStatus{Code: "backend_network"})
 		return true, false
 	}
