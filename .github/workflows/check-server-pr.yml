@@ -118,6 +118,7 @@ jobs:
           tests/bot-active-intent-http.test.ts
           tests/intent-annotations.test.ts
           tests/matter-http.test.ts
+          tests/matter-one-timeline.test.ts
           tests/matter-attention-http.test.ts
           tests/matter-legacy-draft-http.test.ts
           tests/historical-matters.test.ts
@@ -289,6 +290,7 @@ jobs:
           # Separate real fixture Auth lifecycles; do not exceed the shared login quota.
           # Native capture, then owner mobile/desktop and shared read-only views against real H3.
           node --import tsx --test --test-concurrency=1 --test-timeout=180000 tests/matter-browser-shots.test.ts
+          node --import tsx --test --test-concurrency=1 --test-timeout=180000 tests/matter-one-timeline.test.ts
           VEGA_MATTER_SCENARIOS=active-order,active-order-readonly,active-order-directory,matter-revisions,matter-revisions-readonly,chat-matter-link,rsi-record-fallback,rsi-native-regrant,rsi-native-regrant-readonly,unified-shell,unified-shell-readonly,revision-reference,intention-markdown,nav-cold-readonly,artifact-versions node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
           node --import tsx --test --test-concurrency=1 --test-timeout=120000 tests/rsi-matter-status-browser.test.ts
           VEGA_MATTER_SCENARIOS=rsi-natural-control node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts

@@ -119,7 +119,13 @@ function activityAfter(value:string|undefined){
 }
 export const validMatterActivityCursor=(value:string)=>{try{activityAfter(value);return true;}catch{return false;}};
 const boundedNote=(v:unknown)=>typeof v==="string"?Array.from(v.replace(/\s+/g," ").trim()).slice(0,260).join(""):undefined;
-export type MatterActivity={task:string;title:string;status:string;at?:number;when:"finished"|"progress"|"created";partial?:boolean;tag?:string;noteKind?:"progress";note?:string};
+export type MatterActivity={task:string;title:string;status:string;at?:number;when:"finished"|"progress"|"created";partial?:boolean;tag?:string;noteKind?:"progress";note?:string;recordCount?:number};
+// A current execution status is a read-only point on the matter timeline,
+// distinct from an immutable publication. The internal version is used only
+// to coalesce the exact terminal report, never as a report read capability.
+export type TimelineActivity={key:string;activity:MatterActivity};
+export const projectedActivityKeyPattern=/^\d{16}:\d{16}:p:[a-f0-9]{64}$/;
+
 
 // A directory phase is distinct from an original-record cursor. The stamp
 // is computed only from the currently authorized active matters; it is not
@@ -715,7 +721,7 @@ export class HistoryCatalog {
   if(!ceiling)return empty;
   const scope=await this.legacyTimelineScope(id);if(!scope)return empty;
   const {at}=scope;let where=scope.where+" AND seq<=?",args=[...scope.args,ceiling];
-  if(before){const a=Number(before.slice(0,16)),seq=Number(before.slice(17,33));where+=" AND ("+at+"<? OR ("+at+"=? AND seq"+(before[34]==="r"?"<=":"<")+"?))";args.push(a,a,seq);}
+  if(before){const a=Number(before.slice(0,16)),seq=Number(before.slice(17,33));where+=" AND ("+at+"<? OR ("+at+"=? AND seq"+(["p","r"].includes(before[34])?"<=":"<")+"?))";args.push(a,a,seq);}
   const rows=await this.hydrate(await this.store.all("SELECT id,employee,created,seq,"+at+" AS intent_at,"+shape(this.store,true)+" AS doc FROM employee_tasks WHERE employee=? "+where+" ORDER BY intent_at DESC,seq DESC LIMIT ?",this.v.employee,...args,size));
   const cards:ProjectedIntent[]=[];let frontier="";
   for(const row of rows){
@@ -896,10 +902,7 @@ export class HistoryCatalog {
   * metadata of the selected matter, ordered by recorded activity globally.
   * The cursor covers scanned rows even when retired or unrelated legacy
   * candidates were rejected; an empty filtered page can still have more. */
- async activity(id:string,before?:string,exactTask?:string){
-  const anchor=await this.task(id),entry=anchor&&await this.item(anchor);
-  if(!anchor||!entry||entry.anchor!==id)return;
-  const project=(t:Shape,r:{activity_at?:number}):MatterActivity|undefined=>{
+ private activityProjection(t:Shape,r:{activity_at?:number}):MatterActivity|undefined{
    // A dedicated RSI plan is a delegation, not a completed execution;
    // scans/quiet checks never masquerade as new work.
    if(dedicated(t)&&t.rsiKind!=="work"||t.rsiKind==="scan"||t.silent&&t.status==="done")return;
@@ -916,7 +919,10 @@ export class HistoryCatalog {
    const note=mayReadNote&&(boundedNote(t.lastProgressText)||boundedNote(t.queueReason));
    return {task:t.id,title:cut(title(t)),status,...(at&&{at}),when,
     ...(isPartialDelivery(t)&&{partial:true}),...taskTagFields(t,this.v.share),...(note&&{note,noteKind:"progress" as const})};
-  };
+ }
+ private async activitySource(id:string,exactTasks?:string[]){
+  const anchor=await this.task(id),entry=anchor&&await this.item(anchor);
+  if(!anchor||!entry||entry.anchor!==id)return;
   const sqlite=this.store.db.dialect==="sqlite",scalar=(column:string,path:string)=>sqlite?"JSON_EXTRACT("+column+",'"+path+"')":"JSON_UNQUOTE(JSON_EXTRACT("+column+",'"+path+"'))";
   const num=(path:string)=>"CAST("+scalar("data",path)+" AS "+(sqlite?"INTEGER":"SIGNED")+")";
   const status=scalar("data","$.status"),terminal="("+status+" IN ('done','completed','failed','stopped','cancelled','sealed','deleted'))";
@@ -924,7 +930,7 @@ export class HistoryCatalog {
   const atSql="CASE WHEN "+terminal+" AND "+num("$.finishedAt")+">0 THEN "+num("$.finishedAt")+" WHEN "+num("$.progress"+last+".at")+">0 THEN "+num("$.progress"+last+".at")+" ELSE created END";
   const activeSql="CASE WHEN "+terminal+" THEN 0 ELSE 1 END";
   let where="",args:any[]=[];
-  if(exactTask){where="AND id=?";args=[exactTask];}
+  if(exactTasks?.length){where="AND id IN ("+exactTasks.map(()=>"?").join(",")+")";args=[...exactTasks];}
   else if(!isNative(entry.id)){
    where=anchor.chainId?"AND chain_id=?":"AND id=?";args=[anchor.chainId||id];
   }else{
@@ -944,20 +950,97 @@ export class HistoryCatalog {
    }
    where+=")";
   }
+  return {entry,base:"SELECT id,employee,created,seq,"+shape(this.store,false,true)+" AS doc,"+activeSql+" AS activity_active,"+atSql+" AS activity_at FROM employee_tasks WHERE employee=? "+where,args};
+ }
+ private async timelineActivityRecord(row:any,entry:Item):Promise<TimelineActivity|undefined>{
+  const seq=Number(row.seq),at=Number(row.activity_at),t=this.cache.get(row.id);
+  if(!t||!validTime(at)||!Number.isSafeInteger(seq)||seq<0||(await this.item(t))?.id!==entry.id)return;
+  const activity=this.activityProjection(t,row);if(!activity)return;
+  return {key:order(at)+":"+order(seq)+":p:"+eventDigest(t.id),activity};
+ }
+ /** The greatest authorized activity creation sequence, not a BOT-wide task
+  * count. An unrelated/private record must not move another user's cursor. */
+ async activityTimelineCeiling(id:string,cutoff:number){
+  const src=await this.activitySource(id);if(!src)return 0;
+  let cursor:number|undefined;
+  for(;;){
+   const rows=await this.hydrate(await this.store.all("SELECT * FROM ("+src.base+") AS activity WHERE activity_at<=?"+(cursor===undefined?"":" AND seq<?")+" ORDER BY seq DESC LIMIT 32",this.v.employee,...src.args,cutoff,...(cursor===undefined?[]:[cursor])));
+   for(const row of rows)if(await this.timelineActivityRecord(row,src.entry))return Number(row.seq);
+   if(rows.length<32)return 0;cursor=Number(rows.at(-1)!.seq);
+  }
+ }
+ /** Order by actual timestamp, never by active status. A bounded seek shares
+  * the same order-key space and frontier as publication and intent pages. */
+ async activityTimelinePage(id:string,ceiling:number,cutoff:number,before:string,size:number){
+  const empty={cards:[] as TimelineActivity[],frontier:"",more:false};
+  if(!ceiling)return empty;
+  const src=await this.activitySource(id);if(!src)return empty;
+  let bounds=" WHERE activity_at<=? AND seq<=?",args:any[]=[cutoff,ceiling];
+  if(before){const at=Number(before.slice(0,16)),seq=Number(before.slice(17,33));
+   // Native keys end after the sequence; suffixes are ordered a,h,p,r.
+   // Only r sorts after an activity with the same timestamp and sequence.
+   bounds+=" AND (activity_at<? OR (activity_at=? AND seq"+(before[34]==="r"?"<=":"<")+"?))";args.push(at,at,seq);}
+  const rows=await this.hydrate(await this.store.all("SELECT * FROM ("+src.base+") AS activity"+bounds+" ORDER BY activity_at DESC,seq DESC LIMIT ?",this.v.employee,...src.args,...args,size));
+  const cards:TimelineActivity[]=[];let frontier="";
+  for(const row of rows){
+   const card=await this.timelineActivityRecord(row,src.entry);
+   // Rejected ranges advance with no identity derived from private content.
+   frontier=card?.key??order(Number(row.activity_at))+":"+order(Number(row.seq))+":p:"+"0".repeat(64);
+   if(card)cards.push(card);
+  }
+  return {cards,frontier,more:rows.length===size};
+ }
+ /** Exact same visible status for a batch of already authorized publications;
+  * the item() resolver is still the membership and recipient gate. */
+ async activityTimelineTasks(id:string,tasks:string[]){
+  if(!tasks.length)return [];
+  const src=await this.activitySource(id,[...new Set(tasks)]);if(!src)return [];
+  const rows=await this.hydrate(await this.store.all(src.base,this.v.employee,...src.args));
+  const cards:TimelineActivity[]=[];
+  for(const row of rows){const card=await this.timelineActivityRecord(row,src.entry);if(card)cards.push(card);}
+  return cards;
+ }
+ /** Only the prefix a reader has actually crossed, plus executions whose
+  * published result was crossed first. The latter can have an older activity
+  * timestamp. Indexed original matter membership and live reader proof are
+  * the same as for ordinary activity pages. Never scan the unread backlog
+  * merely to seal the first page. */
+ async activityTimelinePrefix(id:string,ceiling:number,cutoff:number,tail:string,reportStream:string,reportCeiling:number){
+  const src=ceiling?await this.activitySource(id):undefined,cards:TimelineActivity[]=[];if(!src)return cards;
+  const sqlite=this.store.db.dialect==="sqlite",scalar=(path:string)=>sqlite?"JSON_EXTRACT(data,'"+path+"')":"JSON_UNQUOTE(JSON_EXTRACT(data,'"+path+"'))";
+  const at=Number(tail.slice(0,16)),seq=Number(tail.slice(17,33));
+  // An equal native key sorts before suffix p. A suffix a/h likewise
+  // precedes p; only r sorts after it.
+  let range="(activity_at>? OR (activity_at=? AND seq"+(tail[34]==="r"?">":">=")+"?)",args:any[]=[at,at,seq];
+  if(reportStream){
+   range+=" OR id IN (SELECT "+scalar("$.task")+" FROM objects WHERE kind=? AND id>=? AND "+scalar("$.kind")+"='report' AND CAST("+scalar("$.seq")+" AS "+(sqlite?"INTEGER":"SIGNED")+")<=?"+(this.v.mine?"":" AND JSON_EXTRACT(data,'$.rsiGrant') IS NULL")+")";
+   args.push(reportStream,tail,reportCeiling);
+  }
+  range+=")";
+  let cursor:number|undefined;
+  for(;;){
+   const rows=await this.hydrate(await this.store.all("SELECT * FROM ("+src.base+") AS activity WHERE activity_at<=? AND seq<=? AND "+range+(cursor===undefined?"":" AND seq<?")+" ORDER BY seq DESC LIMIT 64",this.v.employee,...src.args,cutoff,ceiling,...args,...(cursor===undefined?[]:[cursor])));
+   for(const row of rows){const c=await this.timelineActivityRecord(row,src.entry);if(c)cards.push(c);}
+   if(rows.length<64)break;cursor=Number(rows.at(-1)!.seq);
+  }
+  return cards;
+ }
+ async activity(id:string,before?:string,exactTask?:string){
+  const src=await this.activitySource(id,exactTask?[exactTask]:undefined);if(!src)return;
   const records:MatterActivity[]=[];let cursor=before,more=false;
   for(let i=0;i<3;i++){
    const bounds=activityAfter(cursor);
-   const base="SELECT id,employee,created,seq,"+shape(this.store,false,true)+" AS doc,"+activeSql+" AS activity_active,"+atSql+" AS activity_at FROM employee_tasks WHERE employee=? "+where;
-   const rows=await this.hydrate(await this.store.all("SELECT * FROM ("+base+") AS activity"+(bounds.length?" WHERE (activity_active<? OR (activity_active=? AND (activity_at<? OR (activity_at=? AND seq<?))))":"")+" ORDER BY activity_active DESC,activity_at DESC,seq DESC LIMIT ?",this.v.employee,...args,...(bounds.length?[bounds[0],bounds[0],bounds[1],bounds[1],bounds[2]]:[]),20));
+   const base=src.base;
+   const rows=await this.hydrate(await this.store.all("SELECT * FROM ("+base+") AS activity"+(bounds.length?" WHERE (activity_active<? OR (activity_active=? AND (activity_at<? OR (activity_at=? AND seq<?))))":"")+" ORDER BY activity_active DESC,activity_at DESC,seq DESC LIMIT ?",this.v.employee,...src.args,...(bounds.length?[bounds[0],bounds[0],bounds[1],bounds[1],bounds[2]]:[]),20));
    for(let k=0;k<rows.length;k++){
     const r=rows[k],t=this.cache.get(r.id),m=t&&await this.item(t);
-    if(t&&m?.id===entry.id){const value=project(t,r);if(value)records.push(value);}
+    if(t&&m?.id===src.entry.id){const value=this.activityProjection(t,r);if(value)records.push(value);}
     cursor=r.activity_active+":"+r.activity_at+":"+r.seq;more=k+1<rows.length||rows.length===20;if(records.length===15)break;
    }
    if(rows.length<20&&records.length!==15)more=false;
    if(exactTask||!more||records.length===15)break;
   }
-  return {id:entry.id,records,...(!exactTask&&more&&{before:cursor})};
+  return {id:src.entry.id,records,...(!exactTask&&more&&{before:cursor})};
  }
  async records(id:string,before?:string,intents=false,includeOriginalVersion=true){
   const anchor=await this.task(id),entry=anchor&&await this.item(anchor);
