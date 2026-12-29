@@ -83,6 +83,19 @@ const props = defineProps({
   visibleBubbleCount: { type: Number, default: 0 },
 });
 const emit = defineEmits(["quote", "jump", "task", "retry", "remember", "author", "mention", "refill", "quick-action"]);
+const naturalChoiceBusy=ref(false),naturalChoiceDone=ref(false),naturalChoiceError=ref("");
+const naturalChoice=computed(()=>!props.groupId&&props.reportApi&&props.message?.rsiNaturalChoice?.owner===props.viewerId?props.message.rsiNaturalChoice:null);
+watch(()=>naturalChoice.value?.id,()=>{naturalChoiceBusy.value=false;naturalChoiceDone.value=false;naturalChoiceError.value="";});
+async function answerNaturalChoice(option){
+ const choice=naturalChoice.value,employee=props.employeeId;
+ if(!choice||choice.resolved||naturalChoiceBusy.value||naturalChoiceDone.value||!employee)return;
+ naturalChoiceBusy.value=true;naturalChoiceError.value="";
+ try{
+  await props.reportApi("/employees/"+encodeURIComponent(employee)+"/rsi-control-choice","POST",{decision:choice.id,option:option.token});
+  if(naturalChoice.value?.id===choice.id&&props.employeeId===employee)naturalChoiceDone.value=true;
+ }catch(e){if(naturalChoice.value?.id===choice.id)naturalChoiceError.value=e?.message||"选择已变化，请重新说明。";}
+ finally{if(naturalChoice.value?.id===choice.id)naturalChoiceBusy.value=false;}
+}
 // In a group, long-pressing an employee's avatar @mentions it in the composer (mentionAuthor); a tap still opens it.
 const pressable = computed(() => props.mentionAuthor && sender.value.kind === "employee");
 const cardEl = ref(null);
@@ -395,6 +408,7 @@ const bubbleSegments = computed(() => {
     stepOutput.value ||
     hasBubbleLinks.value ||
     choiceTask.value ||
+    naturalChoice.value ||
     canReviewDraft.value ||
     offered.value ||
     archiveRow.value?.tasks?.length ||
@@ -1079,6 +1093,13 @@ onBeforeUnmount(() => {
             :disabled="quickActionUsed" @click="triggerQuickAction({ command: option.key, quote: source })">
             <strong>{{ option.key }}. {{ option.label }}</strong>
           </button>
+        </div>
+        <div v-if="naturalChoice" class="chat-decisions" role="group" aria-label="选择要调整的持续委托">
+          <template v-if="!naturalChoice.resolved&&!naturalChoiceDone">
+            <button v-for="option in naturalChoice.options" :key="option.token" type="button" class="chat-decision" :disabled="naturalChoiceBusy" @click="answerNaturalChoice(option)">{{option.label}}</button>
+          </template>
+          <span v-else class="chat-review-state">该选择已处理或失效。</span>
+          <p v-if="naturalChoiceError" role="alert" class="chat-export-error">{{naturalChoiceError}}</p>
         </div>
         <TaskAssistCard v-if="choiceTask" :key="message.taskNoticeId" :task="choiceTask" compact question-shown bind-question :archive-base="archiveBase"
           :busy="answering" @submit="answerChoice" @open-settings="emit('task', choiceTask.id,{view:'detail'})" />

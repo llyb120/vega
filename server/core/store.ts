@@ -223,6 +223,8 @@ export type Message = {
   tagCommand?: string;
   /** Only the matching live choice may be answered from this notice. */
   decisionSeq?: number;
+  /** Host-created, one-use selection of an explicitly requested RSI control. */
+  rsiNaturalChoice?: import("./rsi-natural-control").RsiNaturalChoice;
   /** Immutable snapshot offered to a human; not an execution or approval grant. */
   interimVersion?: string;
   deliveryVersion?: import("../../shared/delivery-version-history").DeliveryVersionRef;

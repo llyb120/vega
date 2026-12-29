@@ -36,6 +36,7 @@ import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
 import { amendmentTurn, nativeResumeTurn, selectedMatterBlocksDispatch, latestUserInput, ambiguousRequest, dmDestination, continuesSelectedTopic, continuesPreviousConversation, specificallyContinues, resourceContinuation, dmActorId, dmSourceSeq, inPrivateDialog, originalDmRequest, keepIndependent, detachLinkedMatter, privateFrame, relatedTasks, separateDmTasks } from "./task-routing";
+import {rsiTurnDecision} from "./rsi-natural-control";
 import { explicitRsiRequest, rsiDirection, contextualRsiCadence, rsiCadenceChange } from "./rsi";
 import { explicitScheduleEvent } from "./work-intake";
 import { declinesNewTask, discussionOnly, requestText } from "./group-dispatch";
@@ -3218,6 +3219,21 @@ export class Tools {
     }
     return files;
   }
+  /** A natural control is a host action, never an instruction forwarded to
+   * a model to stop, resume or create a different grant. */
+  async acceptRsiNaturalControl(seq:number){
+    const source=await latestUserInput(this.engine.store,this.session.id,!!await retiredContext(this.engine.store,this.session.id));
+    if(!this.session.employeeId||!this.session.ownerId||this.session.groupId||this.session.taskId||this.session.phaseRole||this.session.relayComputer||this.session.readOnly||
+      !source||source.seq!==seq||source.role!=="user")return;
+    const parsed=rsiTurnDecision(source.text||"");
+    if(parsed.kind==="ordinary")return;
+    if(this.session.botUserId||source.actorId!==this.session.ownerId)return parsed.kind==="control"&&parsed.bare?undefined:{text:"只有 BOT 归属者可以调整持续委托。本次没有变更。"};
+    const employee=await this.engine.employeeFor(this.session);
+    const preview=await employee.previewRsiNaturalControl(source,source.actorId!,this.session.id);
+    if(!preview)return parsed.kind==="control"&&parsed.bare?undefined:{text:"未能确定有效的原持续委托，本次没有变更。"};
+    return await employee.executeRsiNaturalControl(source.actorId!,this.session.id,seq,preview)||{text:"原委托或当前授权已变化，没有调整持续委托。"};
+  }
+
   /** Owner-authored timing changes are deterministic, including while RSI
    * is paused. A model cannot manufacture the source or change its scope. */
   async acceptRsiCadence(seq:number){

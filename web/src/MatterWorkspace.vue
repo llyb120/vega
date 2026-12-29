@@ -542,9 +542,9 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
      <div class="reply-section" v-if="replyAvailable">
       <div v-if="replyNotice" class="reply-notice" role="status">{{replyNotice}} <button class="ghost" type="button" @click="emit('open-chat')">查看对话</button></div>
       <div v-for="r in pendingReplies" :key="r.clientMessageId" class="reply-status" role="status"><span>{{r.sendStatus==='failed'?(r.sendError||'未送达'): '正在发送…'}}</span><button v-if="r.sendStatus==='failed'" type="button" class="ghost" @click="outbox.retry(r)">重试</button><button v-if="r.sendStatus==='failed'" type="button" class="ghost" @click="outbox.remove(r)">移除</button></div>
-      <p v-if="rsiCadence" class="reply-notice">可调整持续跟进周期，原委托和当前工作保持不变。</p>
+      <p v-if="rsiCadence" class="reply-notice">可调整持续跟进周期，原委托和当前工作保持不变。也可直接说暂停、恢复或停止。</p>
       <p v-else-if="rsiRegrant" class="reply-notice">旧委托已停止。如需继续，请明确新的持续跟进要求。</p>
-      <form class="matter-reply" @submit.prevent="sendMatterReply"><textarea v-model="draft" rows="1" aria-label="回复此事项" :placeholder="rsiCadence?'调整周期，例如复扫周期改为45分钟…':rsiRegrant?'重新委托此事项…':'回复此事项…'"></textarea><button type="submit" :disabled="!draft.trim()" aria-label="发送事项回复"><Icon name="send" :size="20"/></button></form>
+      <form class="matter-reply" @submit.prevent="sendMatterReply"><textarea v-model="draft" rows="1" aria-label="回复此事项" :placeholder="rsiCadence?'调整周期、暂停或恢复…':rsiRegrant?'重新委托此事项…':'回复此事项…'"></textarea><button type="submit" :disabled="!draft.trim()" aria-label="发送事项回复"><Icon name="send" :size="20"/></button></form>
      </div>
      <p v-else-if="rsiHistory&&!readOnly" class="reply-notice">持续委托记录；调整委托请在对话中说明。<button type="button" class="ghost" @click="emit('open-chat')">返回对话</button></p>
      <p v-else class="reply-notice">{{readOnly?'此事项仅供查看。':busy?'正在确认可回复范围…':'无法确认此事项属于当前对话，仍可查看原记录。'}}</p>

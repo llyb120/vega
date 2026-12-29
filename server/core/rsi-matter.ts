@@ -5,6 +5,7 @@ import { RETIRED_TASK_HISTORY,modelHistoryMessage } from "./retired-task-history
 import {historyPublicationGrant} from "./bot-sharing";
 import type {Store} from "./store";
 import type {Task} from "./employee";
+import {rsiTurnDecision,rsiNaturalSource,rsiNaturalTurnKey,RSI_NATURAL_TURN,type RsiNaturalReceipt} from "./rsi-natural-control";
 import {currentRsiPlan,sameExplicitRsiScope,cleanRsiCadenceSource,rsiCadenceChange,type Rsi,type RsiCadenceRevision} from "./rsi";
 import {currentMatterReply,ensureTaskMatter,registeredMatter,memberKey,scopeKey,type MatterRecord,type MatterMember,type MatterReplyRef,type MatterReplyBinding} from "./matters";
 
@@ -69,7 +70,7 @@ export async function validRsiCadenceRevision(store:Store,employee:string,owner:
 // Preserve only the original control identity, no user text or worker data.
 const RSI_OWNER_STOP="rsi-owner-stop";
 type RsiOwnerStop={employee:string;owner:string;plan:string;matter:string;grantBinding:string;authority:string;
- at:number;source:"ui_control"|"ui_schedule"|"model_chat";actorId:string;sessionId?:string};
+ at:number;source:"ui_control"|"ui_schedule"|"model_chat"|"chat_intake";actorId:string;sessionId?:string;natural?:{seq:number;source:string}};
 function validStopControl(stop:{at?:number;source?:string;actorId?:string;sessionId?:string},owner:string,dialog:string){
  return typeof stop.at==="number"&&Number.isSafeInteger(stop.at)&&stop.at>0&&stop.actorId===owner&&
   (stop.source==="ui_control"||stop.source==="ui_schedule"||stop.source==="model_chat"&&stop.sessionId===dialog);
@@ -78,8 +79,20 @@ async function ownerStopReceipt(store:Store,employee:string,owner:string,plan:Ta
  if(plan.status!=="stopped"||plan.rsi?.source!=="chat"||plan.rsi.kind!=="plan"||plan.rsi.handoff||!plan.chatSource)return;
  const dialog=plan.chatSource.session;
  const saved=await store.object<RsiOwnerStop>(RSI_OWNER_STOP,plan.id);
- if(saved!==undefined)return !!saved&&typeof saved==="object"&&saved.employee===employee&&saved.owner===owner&&saved.plan===plan.id&&saved.matter===grant.matter&&
-  saved.grantBinding===grant.binding&&saved.authority===grant.authority&&validStopControl(saved,owner,dialog)?saved:undefined;
+ if(saved!==undefined){
+  if(!saved||typeof saved!=="object"||saved.employee!==employee||saved.owner!==owner||saved.plan!==plan.id||saved.matter!==grant.matter||
+    saved.grantBinding!==grant.binding||saved.authority!==grant.authority)return;
+  if(saved.source!=="chat_intake")return validStopControl(saved,owner,dialog)?saved:undefined;
+  // A natural stop is not a generic chat-intake audit entry. Only the
+  // exact immutable, already consumed owner turn can prove this stop.
+  const n=saved.natural;
+  if(!n||saved.actorId!==owner||saved.sessionId!==dialog||plan.rsi.control?.at!==saved.at||plan.rsi.control?.action!=="stop")return;
+  const message=await modelHistoryMessage(store,dialog,n.seq);
+  const turn=await store.object<RsiNaturalReceipt>(RSI_NATURAL_TURN,rsiNaturalTurnKey(employee,owner,dialog,n.seq));
+  const parsed=message&&rsiTurnDecision(message.text||"");
+  return message?.actorId===owner&&parsed?.kind==="control"&&parsed.action==="stop"&&rsiNaturalSource(message)===n.source&&
+    turn?.acted&&turn.planId===plan.id&&turn.action==="stop"&&turn.source===n.source?saved:undefined;
+ }
  // Legacy grants may have the real owner-stop receipt only in the bounded
  // schedule audit. Adopt it only during a writer transaction that already
  // validated this exact stopped grant. An automatic fence never qualifies.
@@ -94,10 +107,19 @@ async function ownerStopReceipt(store:Store,employee:string,owner:string,plan:Ta
 }
 /** Called only by the authenticated explicit stop writer or the new grant
  * writer inside the same Store transaction, never by a GET. */
-export async function freezeRsiOwnerStop(store:Store,employee:string,owner:string,plan:Task){
+export async function freezeRsiOwnerStop(store:Store,employee:string,owner:string,plan:Task,natural?:{session:string;seq:number}){
  if(plan.status!=="stopped"||plan.rsi?.kind!=="plan"||plan.rsi.source!=="chat"||plan.rsi.handoff)return;
  const grant=await readRsiMatterGrant(store,employee,owner,plan);
- if(grant)return ownerStopReceipt(store,employee,owner,plan,grant.grant,true);
+ if(!grant)return;
+ if(!natural)return ownerStopReceipt(store,employee,owner,plan,grant.grant,true);
+ // Called only by the already-fenced natural control writer, never by a
+ // schedule audit or a GET. Its consumption receipt commits atomically.
+ if(natural.session!==plan.chatSource?.session||plan.rsi.control?.action!=="stop"||await store.object(RSI_OWNER_STOP,plan.id))return;
+ const source=await modelHistoryMessage(store,natural.session,natural.seq),parsed=source&&rsiTurnDecision(source.text||"");
+ if(!source||source.actorId!==owner||parsed?.kind!=="control"||parsed.action!=="stop")return;
+ const saved:RsiOwnerStop={employee,owner,plan:plan.id,matter:grant.grant.matter,grantBinding:grant.grant.binding,authority:grant.grant.authority,
+  at:plan.rsi.control.at,source:"chat_intake",actorId:owner,sessionId:natural.session,natural:{seq:natural.seq,source:rsiNaturalSource(source)}};
+ await store.save(RSI_OWNER_STOP,plan.id,saved);return saved;
 }
 /** Resolve the old, genuinely published owner grant and its private matter.
  * This is a *new* explicit grant route only for a stopped native chat plan;
@@ -117,7 +139,7 @@ export async function bindStoppedRsiRegrant(store:Store,employee:string,owner:st
  if(!bound||!access||bound.grant.handoff||bound.matter.id!==ref.matterId||bound.matter.scope.kind!=="dm"||
    bound.matter.scope.dialogId!==dialog||bound.matter.scope.actorId!==owner||(bound.matter.anchorTaskId||bound.matter.rootTaskId)!==plan.id)return;
  const stop=await ownerStopReceipt(store,employee,owner,plan,bound.grant);if(!stop)return;
- const proof=createHash("sha256").update(JSON.stringify(["stopped-rsi-regrant",employee,owner,dialog,plan.id,ref.matterId,bound.grant.binding,bound.grant.authority,stop.at,stop.source,stop.actorId,stop.sessionId??null,access])).digest("hex");
+ const proof=createHash("sha256").update(JSON.stringify(["stopped-rsi-regrant",employee,owner,dialog,plan.id,ref.matterId,bound.grant.binding,bound.grant.authority,stop.at,stop.source,stop.actorId,stop.sessionId??null,access,...(stop.natural?[stop.natural]:[])])).digest("hex");
  return {matterId:ref.matterId,anchorTaskId:plan.id,proof,purpose:"rsi_regrant"};
 }
 export async function currentStoppedRsiRegrant(store:Store,employee:string,owner:string|undefined,actor:string,dialog:string,binding:MatterReplyBinding,text?:string){
