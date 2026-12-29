@@ -1117,6 +1117,13 @@ export function waitBashReady(session: string, signal?: AbortSignal, interrupted
   return waitAnyBashReady(session, signal, interrupted);
 }
 
+/** Observe only. The ordinary receipt path retains sole ownership of acknowledgement. */
+export async function successfulBashDependency(job: BashJob, signal: AbortSignal) {
+  await waitForTerminal(job, signal);
+  signal.throwIfAborted();
+  return jobOutcome(job).exit === 0;
+}
+
 function waitForTerminal(job: BashJob, signal?: AbortSignal, interrupted?: () => boolean): Promise<void> {
   if (terminal(job) || signal?.aborted || interrupted?.()) return Promise.resolve();
   return new Promise<void>((resolve) => {

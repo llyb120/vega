@@ -65,11 +65,12 @@ import { UiSnapshotManager } from "./ui-snapshot-sandbox";
 import { buildCoverageSummary } from "./coverage";
 import { BrowserCheckPool, type BrowserChecks, openPhaseCoverage, type PhaseCoverage, buildPhaseContextBrief, formatHotDeliveryContext, phaseRootId, recordPhaseInBrief, resolveContextRefs, TASK_BRIEF_KIND, type TaskBriefPhaseBudgetStats } from "./phase-context";
 import { isMutatingGitCommand, isReadOnlyShellProbe, parseShellSegmentsForWriteCheck } from "./shell-policy";
-import { SERVER_BOOT_ID, bashYieldSecs, backgroundBashBatchResult, backgroundBashResult, bashExecutionSessions, bashJob, bashRunning, bashWorkspaceIdle, cancelSessionBash, hasActiveRemoteJobsForClient, hasPendingBash, pendingBash, pendingBashAll, setBashSessionActiveCheck, finishedBashBatch, waitBashReady } from "./bash-jobs";
+import { SERVER_BOOT_ID, bashYieldSecs, backgroundBashBatchResult, backgroundBashResult, bashExecutionSessions, bashJob, bashRunning, bashWorkspaceIdle, cancelSessionBash, hasActiveRemoteJobsForClient, hasPendingBash, pendingBash, pendingBashAll, setBashSessionActiveCheck, finishedBashBatch, waitBashReady, successfulBashDependency } from "./bash-jobs";
 import { BACKGROUND_ADAPTIVE_GRACE_MS, BACKGROUND_GRACE_MS, backgroundResultText, raceBackgroundResults, type BackgroundResult, type TaskSuspension } from "./background-result";
 import { EventEmitter } from "node:events";
 import { rm, stat } from "node:fs/promises";
 import { keyDir } from "./key-files";
+import { shellLocation } from "./coding-receipt-scope";
 import { basename, dirname, extname, resolve } from "node:path";
 import { isTaskControlEcho, type Store, type Session, type Message, type Call, type EmptyKind, type MessageDiagnostics } from "./store";
 import type { Config, EffectiveConfig, Model } from "./config";
@@ -285,6 +286,9 @@ const WORKSPACE_LOCK_TOOLS = new Set(["write", "edit", "bash", "bash_poll"]);
  */
 export class BatchYieldCoordinator {
   private shrunk = false;
+  private readonly protectedCalls = new Set<Call>();
+  protect(call: Call) { this.protectedCalls.add(call); }
+  forCall(call: Call) { return this.protectedCalls.has(call) ? undefined : this; }
   private shrinkCallbacks = new Set<(graceMs: number) => void>();
   constructor(
     readonly batchSize: number,
@@ -4959,17 +4963,15 @@ export class Engine {
         if (coordinator) coordinator.seq = savedReply.seq!;
         const isPhase = (c: Call) => offered.has(c.name) && (c.name === "code_agent" || c.name === "browser_agent" || c.name === "ui_polish_agent") && !Object.hasOwn(c.arguments, "__invalidJson");
         const phaseIndices = calls.map((c, i) => (isPhase(c) ? i : -1)).filter((i) => i >= 0);
-        const workspacePhase = phaseIndices.find((i) => calls[i].name === "code_agent" || calls[i].name === "ui_polish_agent");
-        if (workspacePhase !== undefined && hasPendingBash(key)) {
-          const pendingId = pendingBash(key);
-          const phaseName = calls[workspacePhase].name;
-          for (const c of calls) {
-            await this.outcome(key, c, {
-              value: { error: `当前主控还有未完成或未交付的后台命令（job_id=${pendingId}），不能一边跑后台命令一边启动 ${phaseName}；请先结束本拍等待后台结果交付，或用 bash_poll(job_id=${pendingId}, kill=true) 终止后再委派。` },
-              error: true,
-            }, emit, redact, true, undefined, session);
+        // A conflicting specialist can be deferred without discarding unrelated reads.
+        const pendingId = pendingBash(key);
+        if (pendingId != null) for (const i of phaseIndices) {
+          const c = calls[i];
+          if (c.name !== "browser_agent") {
+            deferredByPlan ??= new Map();
+            deferredByPlan.set(c, { error: true, value: { executed: false,
+              error: `主控后台命令（job_id=${pendingId}）尚未交付，本项 ${c.name} 未启动。取回命令结果后再判断是否委派。` } });
           }
-          continue;
         }
         const phaseMeta = new Map<number, NonNullable<Message["agentPhase"]>>();
         for (const i of phaseIndices) {
@@ -5111,7 +5113,18 @@ export class Engine {
             settled.add(i);
             const { secret, background, diagnostics, vegaControl: _control, awaitCoordinator: _awaitCoordinator, ...publicResult } = outcome;
             emit("tool_end", { call: calls[i], outcome: publicResult });
-          }, runPhase, worker, abortPhases, guardTaskHistory, deferredByPlan);
+          }, runPhase, worker, abortPhases, guardTaskHistory, deferredByPlan, async (i, outcome) => {
+            // Only public read-only observations may outlive the wire turn.
+            assert(!outcome.secret && !outcome.privateResultRef, "私有结果不能后台交付");
+            const row = await this.prepareOutcome(key, calls[i], outcome, redact, undefined, session);
+            row.asyncObservation = { batch: savedReply.seq!, index: i + 1 };
+            const stored = await this.store.transaction(async () => {
+              if ((await retiredContext(this.store, key))?.generation !== historyGeneration)
+                row.retiredContextReceipt = true;
+              return this.store.append(key, row);
+            });
+            emit("message_end", stored);
+          });
         } finally { cleanupPhase?.(); }
         if (control.signal.aborted && !steered) throw control.signal.reason || Error("Cancelled");
         let memoryNotice = "";
@@ -5484,7 +5497,10 @@ export class Engine {
         // model request sees it immediately, instead of ending and hoping a relaunch wins the race.
         sliceTurns++;
         if (stop && !state.steer.length) return;
-        if (awaitExpertEvent || (waitForPhase && !outcomes.some(o => o.error))) await coordinator!.wait(state, control.signal);
+        // A completed query can drive the next decision even when an unrelated
+        // delegate didn't request continueWork. Bookkeeping alone cannot.
+        if (awaitExpertEvent || (waitForPhase && !hasActionableResult(calls, outcomes)))
+          await coordinator!.wait(state, control.signal);
         // Yield Point 1: Cooperative turn-boundary time-slicing (zero overhead when uncontended; skips physical-desktop computer tasks).
         if (
           scheduled &&
@@ -6732,6 +6748,7 @@ export class Engine {
       ...((session?.taskId || session?.phaseRole) && call.name === "bash" && !o.error && !o.codingGate && !o.historicalRead &&
           !o.value?.running && !o.value?.killed && Number.isSafeInteger(o.value?.exitCode) && { protocolCommandExit:o.value.exitCode }),
       ...(o.codingGate && { codingGate: true }),
+      ...(o.asyncPending && { asyncPending: o.asyncPending }),
       ...(o.codingAdvice && { codingAdvice: planArchive ? {...o.codingAdvice, planArchive} : o.codingAdvice }),
       ...(o.historicalRead && { historicalRead: true as const }),
       ...(o.coverageRecorded ? { coverageRecorded: true } : {}),
@@ -7102,6 +7119,7 @@ export class Engine {
     abortPhases?: (error: unknown) => void,
     guardTaskHistory?: () => Promise<void>,
     deferredByPlan?: ReadonlyMap<Call, Outcome>,
+    commitObservation?: (index: number, outcome: Outcome) => Promise<void>,
   ): Promise<Outcome[]> {
     if(tools.dmRouteBatchError){
       const error=tools.dmRouteBatchError;
@@ -7144,15 +7162,11 @@ export class Engine {
         return results;
       }
     }
-    if (tools.coordinator) {
-      const { coordinator } = tools;
-      const writes = coordinator.workspaceBusy || calls.some(c => coordinator.conflicts(c, "workspace"));
-      if ((writes && calls.some(c => WORKSPACE_LOCK_TOOLS.has(c.name) || c.name === "mcp")) ||
-          ((coordinator.desktopBusy || calls.some(c => coordinator.conflicts(c, "desktop"))) &&
-          calls.some(c => APPUSE_TOOLS.has(c.name)))) {
-        return calls.map(() => ({ value: { error: "共享写入或桌面操作冲突，请等待相关专家返回。独立查询可继续。" }, error: true }));
-      }
-    }
+    const coordinator = tools.coordinator;
+    const writer = coordinator && (coordinator.workspaceBusy ||
+      calls.some(c => !deferredByPlan?.has(c) && offered.has(c.name) && coordinator.conflicts(c, "workspace")));
+    const desktop = coordinator && (coordinator.desktopBusy ||
+      calls.some(c => !deferredByPlan?.has(c) && offered.has(c.name) && coordinator.conflicts(c, "desktop")));
     const isCloseoutBatch =
       calls.length > 1 &&
       calls.at(-1)?.name === "task_complete" &&
@@ -7170,11 +7184,11 @@ export class Engine {
         text: `${standalone.name} must be called alone; this batch was not executed`,
         error: true,
       } : denied(c.name));
-    const slotPool = new AbortableSlotQueue(8);
+    const slotPool = coordinator?.toolSlots ?? new AbortableSlotQueue(8);
     const acquire = () => slotPool.acquire(tools.signal);
     const release = () => slotPool.release();
     tools.batchCalls = calls;
-    const batchYield = !tools.session.asyncCoordinator && calls.length > 1 ? new BatchYieldCoordinator(calls.length) : undefined;
+    const batchYield = (!tools.session.asyncCoordinator || coordinator) && calls.length > 1 ? new BatchYieldCoordinator(calls.length) : undefined;
     tools.batchYield = batchYield;
     const conflictOpts: ConflictOptions = {
       localAgent: !!tools.session.localAgent,
@@ -7187,6 +7201,36 @@ export class Engine {
     };
     const runtimeBatch=tools.tabStageLease?.forSession(tools.session)?.batch(calls.length);
     const done: Promise<void>[] = [];
+    const priorReads = [...(coordinator?.pendingReads ?? [])];
+    const canStream = !!coordinator && !!commitObservation && !runtimeBatch && calls.length > 1 && !standalone &&
+      calls.every(c => ["read", "polaris", "mcp", "workspace_probe", "bash", "bash_poll", "write", "edit",
+        "delegate", "send_message", "task_brief", "task_progress"].includes(c.name));
+    const movable = calls.map(c => canStream && offered.has(c.name) && backgroundRead(c, conflictOpts));
+    const shellSteps = calls.map(c => projectStep(c, tools.session, conflictOpts));
+    const detached = new Set<number>();
+    // A pending shell feeding an automatic write cannot be resumed as a
+    // read-only chain. Keep its normal foreground window even if a peer is fast.
+    if (coordinator && batchYield) for (let i = calls.length - 1; i >= 0; i--) {
+      if (movable[i]) continue;
+      const c = calls[i];
+      for (let j = 0; j < i; j++)
+        if (requiresProjectStep(shellSteps[j], shellSteps[i])) batchYield.protect(calls[j]);
+      if (!c.arguments?._after) continue;
+      try {
+        for (const d of dependencies(c.arguments._after, i)) {
+          // Propagate the foreground requirement through intermediate reads.
+          // Otherwise a remote job could wait for the next poll while a write
+          // prevents the parent from starting that event loop.
+          movable[d] = false;
+          batchYield.protect(calls[d]);
+        }
+      } catch { /* Report malformed edges only on the issuing call below. */ }
+    }
+    const readSignal = coordinator?.signal ? AbortSignal.any([tools.signal, coordinator.signal]) : tools.signal;
+    const report = (i: number, outcome: Outcome) => {
+      if (detached.has(i)) return;
+      onSettled?.(i, outcome);
+    };
     const activeIds = new Set<string>();
     let budgetTrippedError: unknown;
     let remainingWorkspaceCalls = 0;
@@ -7200,11 +7244,15 @@ export class Engine {
         (async () => {
           try {
             // Keep original indexes for _after, result IDs and workspace cleanup.
-            const held = deferredByPlan?.get(c);
+            const conflictsWithExpert = (writer && (["bash", "write", "edit"].includes(c.name) ||
+              (c.name === "mcp" && classifyMcp(c, conflictOpts).localMutating))) ||
+              (desktop && APPUSE_TOOLS.has(c.name));
+            const held = deferredByPlan?.get(c) ?? (offered.has(c.name) && conflictsWithExpert
+              ? notExecuted("共享写入或桌面操作冲突，本项未执行，等待相关专家返回。独立查询可继续。") : undefined);
             if (held) {
               output[i] = held;
               batchYield?.notifyFastSiblingSettled();
-              onSettled?.(i, held);
+              report(i, held);
               return;
             }
             const deps = new Set(dependencies(c.arguments?._after, i));
@@ -7218,44 +7266,66 @@ export class Engine {
                   deps.add(j);
               }
             }
-            for (const d of deps) {
+            // Preserve resource order independently from success dependencies.
+            // A failed write cannot be used as the base for a second edit.
+            const ordered: number[] = [];
+            for (let j = 0; j < i; j++) {
+              const prior = calls[j];
+              if (requiresProjectStep(shellSteps[j], shellSteps[i])) {
+                deps.add(j);
+              } else if (await conflicts(tools.session.cwd, prior, c, conflictOpts)) {
+                if (["write", "edit"].includes(prior.name) && ["write", "edit"].includes(c.name))
+                  deps.add(j);
+                else ordered.push(j);
+              }
+            }
+            await Promise.all([...deps].map(async d => {
               assert(
                 !CHROME_TOOLS.has(calls[d].name) && !UI_POLISH_TOOLS.has(calls[d].name) && !APPUSE_TOOLS.has(calls[d].name) && !["mcp", "consult", "delegate", "send_message", "code_agent", "browser_agent", "ui_polish_agent"].includes(calls[d].name),
                 "UI/MCP/agent results require model review; not an automatic prerequisite",
               );
               await done[d];
               assert(
-                !output[d].error && !output[d].stop,
-                "Skipped: prerequisite failed or suspended",
+                !prerequisiteFailed(output[d]),
+                `Skipped: prerequisite failed or suspended (call #${d + 1}); only retry this branch`,
               );
               // Prerequisite moved to background (non-detach, waitable): never execute dependent steps against incomplete work.
-              if (output[d].value?.running === true && !output[d].value?.detached) {
+              if (output[d].value?.running === true) {
                 const depJobId = output[d].value.jobId;
                 const depJob = typeof depJobId === "number" ? bashJob(depJobId) : undefined;
-                if (!depJob || depJob.waitable) {
-                  const msg = `Skipped: prerequisite call #${d + 1} moved to background (job_id=${depJobId ?? "?"}) and is still running. Wait for automatic background result delivery before running dependent steps (do not poll in a loop).`;
-                  output[i] = {
-                    value: {
-                      skipped: true,
-                      reason: "prerequisite_backgrounded",
-                      prerequisiteCall: d + 1,
-                      ...(depJobId !== undefined ? { jobId: depJobId } : {}),
-                      message: msg,
-                    },
-                    text: msg,
-                    error: true,
-                  };
-                  onSettled?.(i, output[i]);
+                if (movable[i] && depJob?.waitable && depJob.session === tools.session.id) {
+                  assert(await successfulBashDependency(depJob, readSignal), `Skipped: prerequisite failed (call #${d + 1})`);
                   return;
                 }
+                if (output[d].value.detached || depJob && !depJob.waitable)
+                  throw Error(`Skipped: prerequisite #${d + 1} is a detached service; check readiness first`);
+                const msg = `Skipped: prerequisite call #${d + 1} moved to background (job_id=${depJobId ?? "?"}) and is still running. Wait for automatic background result delivery before running dependent steps (do not poll in a loop).`;
+                throw new PendingPrerequisite({
+                  value: {
+                    skipped: true,
+                    reason: "prerequisite_backgrounded",
+                    prerequisiteCall: d + 1,
+                    ...(depJobId !== undefined ? { jobId: depJobId } : {}),
+                    message: msg,
+                  },
+                  text: msg,
+                  error: true,
+                });
               }
+            }));
+            for (const j of ordered) {
+              await done[j];
+              assert(!output[j]?.value?.running, `共享资源仍由第 ${j + 1} 项使用，等待完成后重试本项`);
             }
-            for (let j = 0; j < i; j++)
-              if (await conflicts(tools.session.cwd, calls[j], c, conflictOpts))
-                await done[j];
+            for (const prior of priorReads) {
+              if (c.name === "task_complete" || c.name === "task_progress" || c.name === "task_brief") continue;
+              if (coordinator?.pendingReads.has(prior) && await conflicts(tools.session.cwd, prior, c, conflictOpts))
+                throw Error("相关查询仍在执行，本项未执行。收到后台回执后再判断是否继续。");
+            }
             // 确知的共享资源按出现顺序执行；其余并行，上限 8；业务依赖由模型用 _after 声明。
             // bash_poll 立即返回，不占用并发槽；阶段工具使用自身调度容量池。
             tools.signal.throwIfAborted();
+            if (movable[i]) readSignal.throwIfAborted();
             if(runtimeBatch) await runtimeBatch.start(i,tools.signal);
             let hasSlot=false;
             if(needsSlot(c.name)){await acquire();hasSlot=true;}
@@ -7285,13 +7355,14 @@ export class Engine {
               }
               try {
                 if (guardTaskHistory) await guardTaskHistory();
+                if (movable[i]) readSignal.throwIfAborted();
                 tools.signal.throwIfAborted();
                 output[i] = isPhaseCall ? await runPhase!(c, i) : offered.has(c.name) ? await tools.execute(c, model,runtimeWait) : denied(c.name);
               } finally {
                 activeIds.delete(c.id);
               }
               if (!output[i]?.value?.running) batchYield?.notifyFastSiblingSettled();
-              onSettled?.(i, output[i]);
+              report(i, output[i]);
             } finally {
               if(hasSlot)release();
             }
@@ -7301,7 +7372,7 @@ export class Engine {
               abortPhases?.(e);
             }
             const msg = String(e?.message || e);
-            output[i] = { value: { error: msg }, text: msg, error: true };
+            output[i] = e instanceof PendingPrerequisite ? e.outcome : notExecuted(msg);
             batchYield?.notifyFastSiblingSettled();
           } finally {
             runtimeBatch?.finish(i);
@@ -7316,7 +7387,37 @@ export class Engine {
       );
     }
     try {
-      await Promise.all(done);
+      const all = Promise.all(done);
+      if (coordinator && commitObservation && movable.some(Boolean)) {
+        // Finish all side effects in this turn. Coalesce fast sibling reads,
+        // then yield just the unfinished read chains to the session event loop.
+        await Promise.all(done.filter((_, i) => !movable[i]));
+        await Promise.race(done);
+        if (!budgetTrippedError && !tools.signal.aborted && !output.some(o => o?.stop) &&
+            calls.some((_, i) => movable[i] && !output[i])) {
+          let timer: NodeJS.Timeout | undefined;
+          try {
+            await Promise.race([all, new Promise<void>(resolve => { timer = setTimeout(resolve, 250); })]);
+          } finally { clearTimeout(timer); }
+          if (!budgetTrippedError && !tools.signal.aborted) {
+            const snapshot = output.slice();
+            for (const [i, c] of calls.entries()) {
+              if (!movable[i] || output[i]) continue;
+              detached.add(i);
+              const asyncPending = { batch: coordinator.seq, index: i + 1 };
+              snapshot[i] = { asyncPending, value: { ok: false, running: true, status: "running", ...asyncPending,
+                next: "本项由宿主继续调度，完成后自动交回。先推进其他分支，不要重复调用。" } };
+              coordinator.trackRead(c, done[i], async () => {
+                if (budgetTrippedError) throw budgetTrippedError;
+                await commitObservation(i, output[i]);
+                return output[i];
+              });
+            }
+            if (detached.size) return snapshot;
+          }
+        }
+      }
+      await all;
     } finally {
       delete tools.batchYield;
       await runtimeBatch?.finishBatch(tools.signal);
@@ -7441,6 +7542,62 @@ type ConflictOptions = {
   mcp?: MCP;
   fileKeyCache?: Map<string, Promise<string | null>>;
 };
+
+// Only infer common prerequisite edges in a known directory. Other commands
+// may be independent even on the same machine, and still accept explicit _after.
+function projectStep(c: Call, session: Session, opts: ConflictOptions) {
+  if (c.name !== "bash" || typeof c.arguments.command !== "string" || !session.cwd) return;
+  const endpoint = callExecutionScope(c, opts);
+  const windows = endpoint !== "cloud" && opts.localPlatform === "windows";
+  const {dir, inner} = shellLocation(c.arguments.command, {side:endpoint, cwd:session.cwd, windows});
+  const git = /^\s*git\s+(fetch|switch|checkout|pull|merge|add|commit|push)\b/.exec(inner);
+  const step = git?.[1] ?? (/^\s*(?:npm|pnpm|yarn|bun)\s+(?:ci|install)\b/.test(inner) ? "install" :
+    isBatchCheck(inner) ? "check" : undefined);
+  return step && {endpoint, dir: windows ? dir.toLowerCase() : dir, step};
+}
+
+function requiresProjectStep(a: ReturnType<typeof projectStep>, b: ReturnType<typeof projectStep>) {
+  if (!a || !b || a.endpoint !== b.endpoint || a.dir !== b.dir) return false;
+  switch (a.step) {
+    case "fetch": return ["checkout", "switch", "merge", "pull"].includes(b.step);
+    case "checkout": case "switch": case "pull": case "merge": return true;
+    case "install": return b.step === "check" || b.step === "install";
+    case "add": return b.step === "commit";
+    case "commit": return b.step === "push";
+    default: return false;
+  }
+}
+
+function notExecuted(error: string): Outcome {
+  return { error: true, text: error, value: { error, executed: false } };
+}
+
+class PendingPrerequisite extends Error {
+  constructor(readonly outcome: Outcome) { super(outcome.text); }
+}
+
+function prerequisiteFailed(o: Outcome) {
+  const v = o.value;
+  return o.error || o.stop || v?.ok === false || v?.success === false || v?.isError || v?.failed || v?.error ||
+    v?.executed === false || v?.skipped || (Number.isInteger(v?.exitCode) && v.exitCode !== 0 && !v.killed) ||
+    ["blocked", "error", "failed", "not_executed", "interrupted", "queued", "paused_for_lock", "needs_review",
+      "waiting_client", "accepted", "queued_message", "interrupted_by_steer"].includes(v?.status);
+}
+
+function hasActionableResult(calls: Call[], outcomes: Outcome[]) {
+  return outcomes.some((o, i) => o.error || (!o.value?.running &&
+    (RECON_READS.has(calls[i].name) || ["bash", "bash_poll", "mcp", "write", "edit"].includes(calls[i].name))));
+}
+
+function backgroundRead(c: Call, opts: ConflictOptions) {
+  if (c.name === "read") return typeof c.arguments.path === "string" &&
+    !/sqlite:|skills[\\/]/i.test(c.arguments.path);
+  if (c.name === "mcp") {
+    const info = classifyMcp(c, opts);
+    return info.op === "call" && info.isReadOnly && isReconMcp(c, info);
+  }
+  return c.name === "polaris" || c.name === "workspace_probe";
+}
 
 function mcpDescribedReadOnly(mcp: MCP | undefined, server: string, tool: string): boolean {
   if (!mcp || !server || !tool) return false;
@@ -7601,6 +7758,14 @@ async function conflicts(
       return sameSide;
     }
     return true;
+  }
+  // Registering a browser job only stages it until the batch is committed.
+  // It need not wait on an independent observation or shell command.
+  if (a.name === "delegate" || b.name === "delegate") {
+    const [delegate, other] = a.name === "delegate" ? [a,b] : [b,a];
+    if (delegate.arguments.scene === "computer" &&
+        (isPhaseParallelSafe(other.name) || ["bash","bash_poll"].includes(other.name) ||
+        (other.name === "mcp" && classifyMcp(other,opts).isReadOnly))) return false;
   }
   if (barrier(a.name) || barrier(b.name)) return true;
   if (a.name === "mcp" || b.name === "mcp") {

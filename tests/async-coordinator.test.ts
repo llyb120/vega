@@ -446,3 +446,57 @@ test("restored ready browser work never certifies the old dispatch fingerprint o
     assert(resumed.accept(req("explicit-new"),undefined,task).phaseWork);
   }finally{await first.close();await resumed.close();await store.close();}
 });
+
+test("a shell completion wakes a parent waiting for an expert without consuming either receipt", {timeout:5000}, async t => {
+  const {createBashJob,completeBashJob,finishedBashBatch} = await import("../server/core/bash-jobs");
+  const store = await Store.open(":memory:");
+  const session = await store.newSession({...parent});
+  let releaseDone!: () => void;
+  const releaseEvent = new Promise<void>(resolve => { releaseDone = resolve; });
+  const c = new AsyncCoordinator(session, 2, async () => {
+    await releaseEvent;
+    return {outcome:{value:{status:"completed"}}};
+  }, assert.fail, passthrough);
+  const job = createBashJob({session:session.id,timeoutSecs:10,waitable:true,kill:()=>{}});
+  try {
+    c.accept(request("slow",{scene:"computer"}));
+    assert(c.launch());
+    const wake = c.wait({steer:[]}, t.signal);
+    completeBashJob(job,{exitCode:0,output:"first"});
+    await wake;
+    assert(c.busy);
+    const receipt = finishedBashBatch(session.id)!;
+    assert.match(receipt.text,/first/);
+    receipt.acknowledge();
+    const again = c.wait({steer:[]},t.signal);
+    releaseDone();
+    await again;
+    let count = 0;
+    await c.flush(store, () => count++);
+    assert.equal(count, 1);
+    assert(!c.busy);
+  } finally {
+    releaseDone();
+    await c.close();
+    finishedBashBatch(session.id)?.acknowledge();
+    await store.close();
+  }
+});
+
+test("restart closes an unfinished background query once without replaying it", async () => {
+  const store = await Store.open(":memory:");
+  const session = await store.newSession({...parent});
+  try {
+    await store.append(session.id,{role:"tool",callId:"q",name:"read",text:"pending",asyncPending:{batch:5,index:1}});
+    for (let i=0; i<2; i++) {
+      const c = new AsyncCoordinator(session, 2, () => assert.fail("unexpected replay"), assert.fail, passthrough);
+      await c.restore(store);
+      await c.flush(store, () => assert.fail("unexpected specialist result"));
+      assert(!c.busy);
+      await c.close();
+    }
+    const rows=(await store.messages(session.id)).filter(r=>r.asyncObservation);
+    assert.equal(rows.length,1);
+    assert.equal(rows[0].error,true);
+  } finally {await store.close();}
+});

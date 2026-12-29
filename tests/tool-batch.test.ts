@@ -355,3 +355,44 @@ test("a failed edit blocks only subsequent checks on the same endpoint", async (
   assert.equal(results[2].error, true);
   assert.match(JSON.stringify(results[2]), /prerequisite failed/);
 });
+
+test("a soft failure blocks its descendants and the join but not a separate branch", async () => {
+  for (const failure of [{ok:false}, {status:"blocked"}, {executed:false}, {exitCode:1}, {success:false}]) {
+    const seen:string[]=[];
+    const result = await run([
+      call("a","read"),call("b","read"),call("a2","read",{_after:[1]}),
+      call("b2","read",{_after:[2]}),call("join","read",{_after:[3,4]}),
+    ],async c=>{seen.push(c.id);return {value:c.id==="a"?failure:{}};});
+    assert.deepEqual(seen.sort(),["a","b","b2"]);
+    assert(result[2].error && result[4].error);
+    assert(!result[3].error);
+  }
+});
+
+test("a writer blocks only conflicting calls, preserving independent queries and original dependency indexes",async()=>{
+  const seen:string[]=[];
+  const tools = {
+    session:{id:"shared",cwd:process.cwd(),asyncCoordinator:true},
+    coordinator:{workspaceBusy:true,desktopBusy:false,conflicts:()=>false},
+    signal:new AbortController().signal,
+    execute:async (c:Call)=>{seen.push(c.id);return {value:{}};},
+  } as any;
+  const calls=[call("write","edit",{path:"w"}),call("read","read",{path:"r"}),
+    call("child","read",{_after:[1]}),call("other","read",{_after:[2]})];
+  const out=await Engine.prototype.batch.call({emit:()=>{},releaseTransientWorkspaceIfIdle:async()=>{}} as any,
+    tools,calls,{} as any,new Set(["edit","read"]));
+  assert.deepEqual(seen,["read","other"]);
+  assert(out[0].error && out[2].error && !out[3].error);
+});
+
+test("install and git dependencies are scoped to a project, independent of other projects", async () => {
+  const seen:string[]=[];
+  const shell=(id:string,cmd:string)=>call(id,"bash",{command:cmd});
+  const result=await run([
+    shell("install","cd /repo/a && npm ci"),shell("test-a","cd /repo/a && npm test"),
+    shell("test-b","cd /repo/b && npm test"),shell("add","git add file"),
+    shell("commit","git commit -m fix"),shell("push","git push"),
+  ], async c=>{seen.push(c.id);return {value:{},error:["add","install"].includes(c.id)};});
+  assert.deepEqual(seen.sort(),["add","install","test-b"]);
+  assert(result[1].error && result[4].error && result[5].error);
+});

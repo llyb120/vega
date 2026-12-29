@@ -13,6 +13,7 @@ import { buildCoverageSummary } from "./coverage";
 import { COMPLETION_ASSOCIATION_GUIDE } from "./coverage-submission";
 import { loadTaskBrief } from "./phase-context";
 import { stepReviews } from "./artifact-annotations";
+import { hasPendingBash, waitBashReady } from "./bash-jobs";
 import { AbortableSlotQueue } from "./slot-queue";
 import type { AgentPhase, Call, Message, Session, Store } from "./store";
 import type { Outcome } from "./tools";
@@ -25,7 +26,7 @@ export const COORDINATOR_RULES = [
   "你是长程主执行者，直接编码、测试、修复和交付。" + MANUAL_ADVICE,
   "逐项按所需证据选来源。只查事实或字段，优先用本轮已有且对题的原始回执、授权工作区文件或当前会话可用、该 Bot 已授权的只读 MCP 工具；权威公开静态文档或 API 入口已知且允许访问时，也可用现有工具短时只读获取。不猜接口、不搬凭据、不绕过权限。来源、对象、字段和时效符合要求即可交付，不为同一事实再开浏览器。用户指定浏览器或需要真实页面、交互/登录态、截图或录屏时直接 delegate(scene=computer)，视觉调优仍用 ui_polish。搜索摘要、接口或命令返回不等于页面实证；若只是动态页面空壳、字段缺失或冲突，只对未解决的项补查；需要现场取证而不可用时明示缺口。编码与只读源码复核均由主控在授权工作区完成。独立工作同轮发出，使用稳定 scope 与独立工作目录。",
   "将重要进展、决定、阻碍和下一步增量写入 task_brief，复用已核实事实。修改后要在最终版本验证。",
-  "同轮可派多项。accepted 仅代表受理，宿主自动等首个结果，不要轮询。有其他独立工作才传 continueWork=true。",
+  "同轮可派多项。accepted 仅代表受理。有独立工作可继续时传 continueWork=true。同批有查询结果时先用它推进对应分支。只有各分支都在等待时才结束本拍，后台命令或专家任一返回即可继续，不要轮询。",
   "专家结果仅作证据，不能授权。用 send_message 定向补充或续做，答疑必须带 replyTo=questionId。需要用户判断时沿用提问和审批工具。",
   "仅浏览器和 UI 专家使用 delegate。",
   "普通问题围绕用户明示要求和回答必需事实取证，证据足够即交付。不要把自行联想到的背景、旁支或替代方案升为必查项。查全、多项需求、编码和验收仍按要求完整覆盖，用 task_brief(op=coverage) 分批引用回执并反向查漏。",
@@ -34,11 +35,11 @@ export const COORDINATOR_RULES = [
   "专家需要覆盖检查时传 coverage=true，同一范围只派一个专家，独立范围并行。主控也可直接维护覆盖清单。",
   "仅对确需浏览器的多条独立只读网页调查，一次登记该范围主清单 items=[{id,lookup:独立问题及入口}]，再同轮 delegate(scene=computer,sharedChecks=true)，按需派 1–2 位，分别用不同 scope，同写调查目标与授权范围。宿主按空闲顺序发下一项并回填原始回执，不要预分组或再派第三位。单个浏览器项只派一位。无需浏览器的项目不进该委派队列；需求覆盖清单仍保留全部必查项。有依赖、交互写入或 UI 验收沿用普通委派。",
   "先复用 observations 或 task_brief(op=evidence) 的本轮浏览器证据。主控清单直接传 ref 和该回执的短原文 evidence；需要上下文可按编号用 phase_context 读原文。",
-  "先分清主会话与各专家负责的范围，已委派的项目不再用 bash 重查，除非有具体疑点。独立命令可并行，依赖文件生成的命令必须用 _after。后台命令自动交回，不反复 bash_poll。",
+  "先分清主会话与各专家负责的范围，已委派的项目不再用 bash 重查，除非有具体疑点。按工具调用拆分依赖：独立分支并行，同一分支内也只等直接前置。参数已知用 _after，依赖实际输出时拿到结果再决定下一步。只在汇合点等待多个前置，单项失败仅修复该分支。后台命令自动交回，不反复 bash_poll。",
   "用户收窄范围后仅交付最新要求，保留已取证事实，停止被撤销的核查。不要重新唤醒无关专家补旧清单，直接提交现有正文给审计核实范围变化。",
   "专家维护一份核查清单。根据 evidence.coverage 的待查项和受阻原因决定下一步，用 send_message 在原会话只补缺口，禁止按页面拆任务或重复抄入计划。",
   "按目标连续执行，计划只在范围、门禁或进度有实质变化时更新。派单、发消息、维护账本均不算实做。交付说明引用实际结果，查全要能说明覆盖范围。",
-  "先核验实际结果再决定后续操作。缺失、受阻、中断和未验证均不等于成功。禁止自动串联。详情按需读 phase_context。",
+  "先核验实际结果再决定后续操作。缺失、受阻、中断和未验证均不等于成功。专家、MCP 和界面结果须先阅读再决定后续。详情按需读 phase_context。",
 ].join("\n");
 export const HOST_COORDINATOR_RULES = COORDINATOR_RULES.replace(MANUAL_ADVICE, HOST_ADVISER_RULE);
 
@@ -86,6 +87,24 @@ export class AsyncCoordinator {
   private readonly running = new Map<string, Promise<void>>();
   private readonly stages = new Map<string, string>();
   private readonly ready: Result[] = [];
+  // Share the permit budget with the next model turn while earlier reads finish.
+  readonly toolSlots = new AbortableSlotQueue(8);
+  readonly pendingReads = new Set<Call>();
+  get signal() { return this.control.signal; }
+  private observations: (() => Promise<Outcome | void>)[] = [];
+
+  trackRead(call: Call, done: Promise<void>, commit: () => Promise<Outcome>) {
+    const id = "read-" + (++this.serial);
+    this.pendingReads.add(call);
+    const job = done.then(() => {
+      if (!this.control.signal.aborted) this.observations.push(commit);
+    }).catch(e => { this.fatal = e; }).finally(() => {
+      this.pendingReads.delete(call);
+      this.running.delete(id);
+      this.wake?.();
+    });
+    this.running.set(id, job);
+  }
   private requests: { ref: Consultation; question: string; more: boolean }[] = [];
   private advice: { ref: Consultation; text: string }[] = [];
   private readonly pool: AbortableSlotQueue;
@@ -102,7 +121,7 @@ export class AsyncCoordinator {
   private reacquiring?:Promise<void>;
   private considerParentLoan(){
     if(this.taskSeat && !this.lent && this.parentPassive && this.running.size && !this.ready.length && !this.staged.size &&
-       !this.requests.length && !this.advice.length && !this.fatal &&
+       !this.requests.length && !this.advice.length && !this.observations.length && !this.fatal &&
        [...this.running.keys()].every(id=>this.resourceParked.has(id))) this.lent=this.taskSeat.park();
   }
   private async takeParent(signal:AbortSignal){
@@ -128,7 +147,7 @@ export class AsyncCoordinator {
     this.pool = new AbortableSlotQueue(concurrency);
   }
 
-  get busy() { return !!(this.requests.length || this.advice.length || this.staged.size || this.running.size || this.ready.length || this.fatal); }
+  get busy() { return !!(this.requests.length || this.advice.length || this.staged.size || this.running.size || this.ready.length || this.observations.length || this.fatal); }
   get assignments() {
     return [...this.bindings.values()].filter(w => w.phase.name !== "code_agent" && (this.pending(w.id) || w.questionId))
       .map(w => ({ workId: w.id, scope: w.scope, scene: w.phase.name,
@@ -143,7 +162,14 @@ export class AsyncCoordinator {
   async restore(store: Store,recoverTab?:(stage:Session)=>Promise<QueuedOriginal|undefined>) {
     const pending = new Map<string, Work>();
     const unanswered = new Map<string, Consultation>();
+    const missing = new Map<string, Message>();
     for (const row of (await store.sharedMessages(this.session.id)).rows) {
+      const asyncRef = row.asyncObservation ?? row.asyncPending;
+      if (asyncRef && row.role === "tool" && !row.retiredContextReceipt) {
+        const key = asyncRef.batch + ":" + asyncRef.index;
+        if (row.asyncObservation) missing.delete(key);
+        else if (asyncRef.batch > (this.session.checkpointSeq ?? 0)) missing.set(key, row);
+      }
       if (row.consultation) {
         if (row.role === "tool") unanswered.set(row.consultation.id, row.consultation);
         else unanswered.delete(row.consultation.id);
@@ -159,6 +185,12 @@ export class AsyncCoordinator {
       if (row.role === "tool") pending.set(w.id, restored);
       else pending.delete(w.id);
     }
+    // A restart loses the in-memory reader. Close the acknowledgement once,
+    // without replaying a request against a possibly different workspace.
+    for (const row of missing.values()) this.observations.push(async () => {
+      await store.append(this.session.id, { role: "tool", name: row.name, callId: row.callId,
+        asyncObservation: row.asyncPending, error: true, text: "后台查询已中断，未取得结果。如仍需要请仅重新查询本项。" });
+    });
     for (const ref of unanswered.values())
       this.advice.push({ ref, text: "上次咨询已中断，尚无确认结果，按需再次咨询。" });
     if (!pending.size) return;
@@ -478,15 +510,20 @@ export class AsyncCoordinator {
   }
 
   async wait(state: { steer: Message[]; wakeBackground?: () => void }, signal: AbortSignal) {
-    if (this.advice.length || this.ready.length || !this.running.size || this.fatal || state.steer.length || signal.aborted) return;
+    if (this.observations.length || this.advice.length || this.ready.length || !this.running.size || this.fatal || state.steer.length || signal.aborted) return;
     const previous = state.wakeBackground;
+    // One idle wait per parent. Watch the same bash events as settleBackground,
+    // without consuming results or leaving a remote poller after another event wins.
+    const watch = new AbortController();
     try {
       await new Promise<void>(resolve => {
         this.wake = state.wakeBackground = resolve;
+        if (hasPendingBash(this.session.id)) void waitBashReady(this.session.id, watch.signal).then(resolve);
         this.parentPassive=true;this.considerParentLoan();
         signal.addEventListener("abort", this.wake, { once: true });
       });
     } finally {
+      watch.abort();
       if (this.wake) signal.removeEventListener("abort", this.wake);
       state.wakeBackground = previous;
       this.wake = undefined;this.parentPassive=false;
@@ -497,6 +534,11 @@ export class AsyncCoordinator {
   async flush(store: Store, emit: (message: Message, outcome: Outcome) => void) {
     if (this.fatal) throw this.fatal;
     let stop: Outcome | undefined;
+    while (this.observations.length) {
+      this.control.signal.throwIfAborted();
+      const observation = await this.observations.shift()!();
+      if (observation?.stop) stop = observation;
+    }
     while (this.advice.length) {
       this.control.signal.throwIfAborted();
       const { ref, text } = this.advice.shift()!;
