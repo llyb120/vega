@@ -72,6 +72,7 @@ test("personal and system model settings: refresh, pin, reset and save the exact
       import { createApp,h,nextTick,ref,vaporInteropPlugin } from 'vue';
       import ProviderSettings from '/web/src/ProviderSettings.vue';
       import SceneSettings from '/web/src/SceneSettings.vue';
+      import '/web/src/style.css';
       const result=document.querySelector('#result');
       const check=(cond,msg)=>{if(!cond)throw Error(msg)};
       const btn=msg=>[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===msg);
@@ -113,6 +114,12 @@ test("personal and system model settings: refresh, pin, reset and save the exact
           const pname=()=>[...document.querySelectorAll('label')].find(x=>x.textContent.trim()==='名称').querySelector('input');
           const providerName=pname();providerName.value='Unsaved provider edit';providerName.dispatchEvent(new Event('input',{bubbles:true}));await nextTick();
           await open();
+          // The history hint and its reset button must not stretch the adjacent select.
+          const editor=sel('.model-edit'), rect=s=>editor.querySelector(s).getBoundingClientRect();
+          const display=rect('.model-display-name input'), protocol=rect('select'), number=rect('input[type=number]');
+          check(Math.abs(display.height-protocol.height)<1 && Math.abs(number.height-protocol.height)<1,'model control heights differ');
+          check(innerWidth>=768 ? Math.abs(display.top-protocol.top)<1 : protocol.top>=display.bottom && Math.abs(display.left-protocol.left)<1,'model control alignment');
+          check(editor.scrollWidth<=editor.clientWidth+1 && protocol.width>0,'model editor overflows');
           check([...document.querySelectorAll('.context-preview')].some(e=>e.textContent.includes('1,048,000 tokens（端点上限）')&&e.textContent.includes('无 models.dev 目录值')),'unknown catalog must show actual endpoint fallback provenance');
           await refresh();await open();check(name()===current&&sel('.model-display-name').textContent.includes('自动跟随目录'),'historical label must auto refresh');
           check([...document.querySelectorAll('.context-preview')].some(e=>e.textContent.includes('tokens（模型目录）')&&e.textContent.includes('接口上限：1,048,000')),'known directory remains the source, channel remains a separate ceiling');
