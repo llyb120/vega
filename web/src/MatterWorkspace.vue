@@ -1,6 +1,7 @@
 <script setup vapor>
 import {computed,nextTick,onBeforeUnmount,onMounted,ref,shallowRef,watch} from "vue";
 import MatterActivity from "./MatterActivity.vue";
+import MatterDecisionActions from "./MatterDecisionActions.vue";
 import MatterExecutionRecords from "./MatterExecutionRecords.vue";
 import TaskSearchModal from "./TaskSearchModal.vue";
 import Icon from "./Icon.vue";
@@ -63,6 +64,34 @@ const attentionText=item=>{
 const compactStatus=item=>({working:"进行中",waiting:"等待中",queued:"排队中",quiet:item?.historical?"历史":"暂无运行",unknown:"待确定"})[item?.activity]||"";
 const directoryRank=item=>({working:3,waiting:2,queued:1})[item?.activity]||0;
 const directoryRows=computed(()=>[...directory.value].sort((a,b)=>attentionRank(b)-attentionRank(a)||directoryRank(b)-directoryRank(a)||(b.recent?.at||b.createdAt||0)-(a.recent?.at||a.createdAt||0)||(a.id===b.id?0:a.id<b.id?-1:1)));
+// Current original controls are carried by the authorized feed, not by a local
+// task cache. Resolve an older current request by its source, never by its title.
+const outsideDecisions=shallowRef({}),decisionPosting=ref(""),decisionNotice=ref("");
+const decisionFor=(r)=>cards.value.find(c=>c.kind==="decision"&&c.task===r.task)||outsideDecisions.value[r.task];
+const decisionScope=computed(()=>[props.employeeId,selected.value,props.active,props.readOnly,loaded.value,
+  ...(choice.value?.attention?.requests||[]).map(r=>r.task+":"+r.stamp),...cards.value.filter(c=>c.kind==="decision").map(c=>c.key)].join("|"));
+watch(decisionScope,async(_key,_old,onCleanup)=>{
+ const c=choice.value,bot=props.employeeId,req=new AbortController();onCleanup(()=>req.abort());outsideDecisions.value={};
+ if(!c||props.readOnly||!props.active||!loaded.value||c.historical)return;
+ const missing=(c.attention?.requests||[]).filter(r=>!decisionFor(r));
+ for(const r of missing){
+  try{const page=await props.api("/employees/"+E(bot)+"/tasks/"+E(c.anchor)+"/matter-feed?lane=timeline&decisionTask="+E(r.task),"GET",undefined,{signal:req.signal});
+   if(req.signal.aborted)return;if(page.matterId===c.id&&page.card?.task===r.task)outsideDecisions.value={...outsideDecisions.value,[r.task]:page.card};
+  }catch{if(req.signal.aborted)return;outsideDecisions.value={...outsideDecisions.value,[r.task]:null};}
+ }
+});
+watch(()=>[selected.value,props.employeeId,props.readOnly,props.active],()=>{decisionNotice.value="";decisionPosting.value="";});
+async function decide(card,action,payload){
+ const c=choice.value,bot=props.employeeId,d=card?.decision;
+ if(!props.active||props.readOnly||!c||!d||decisionPosting.value)return;
+ const stillHere=()=>!dead&&props.active&&!props.readOnly&&bot===props.employeeId&&choice.value?.id===c.id;
+ decisionPosting.value=d.binding;decisionNotice.value="";
+ try{
+  await props.api("/employees/"+E(bot)+"/control","POST",{id:card.task,action,...(action==="approve"?{approved:payload}:payload),matterDecision:{matter:c.id,anchor:c.anchor,event:card.key,binding:d.binding}});
+  if(stillHere()){decisionNotice.value="已回复原问题。";if(detail.value?.card.key===card.key)await closeEntry();}
+ }catch(e){if(stillHere())decisionNotice.value=e?.status===409?"原问题或权限已变化，未重复提交。":"未能确认回复，正在刷新原问题。";}
+ finally{if(stillHere())await list(false,props.preferredTaskId,true);if(decisionPosting.value===d.binding)decisionPosting.value="";}
+}
 const chronological=computed(()=>[...cards.value].reverse());
 const workspaceRoot=ref(null),detailHeading=ref(null),detailScroll=ref(null),directoryScroll=ref(null),menu=ref(false),drafts=ref({}),replyNotice=ref("");
 let directoryPosition=0,detailPosition=0,resumeAnchor="",observer;
@@ -484,13 +513,19 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
        <p v-if="attentionError" class="attention-error" role="status">{{attentionError}}</p>
        <div v-if="choice.attention?.requests.length&&!detail&&!archiveOpen" class="personal-requests" :aria-label="'需要关注：'+attentionText(choice)">
         <span class="personal-request-heading"><Icon name="hand" :size="16"/>需要关注<small>{{attentionText(choice)}}</small><small v-if="choice.attention.requests.length>1"> · {{choice.attention.requests.length}} 项</small></span>
-        <button v-for="r in choice.attention.requests" :key="r.task+':'+r.kind" type="button" @click="emit('open-task',r.task)">{{r.kind==='approval'?'前往确认':'补充信息'}}<span>{{r.title}}</span><Icon name="right" :size="14"/></button>
+        <div v-for="r in choice.attention.requests" :key="r.task+':'+r.kind" class="attention-request">
+         <MatterDecisionActions v-if="decisionFor(r)?.decision&&!readOnly" :key="decisionFor(r).decision.binding" :card="decisionFor(r)" show-question :busy="!!decisionPosting" @decide="decide"/>
+         <small v-else-if="!choice.historical&&!decisionFor(r)&&!Object.hasOwn(outsideDecisions,r.task)" role="status">正在读取原问题…</small>
+         <button v-else type="button" class="special-decision" @click="emit('open-task',r.task)">{{r.kind==='approval'?'查看原审批':'打开原问题'}}<span>{{r.title}}</span><Icon name="right" :size="14"/></button>
+        </div>
        </div>
       </div>
+      <p v-if="decisionNotice" class="reply-notice" role="status">{{decisionNotice}}</p>
       <p v-if="problem" role="alert" class="empty">{{problem}}</p>
       <p v-else-if="busy&&!cards.length" role="status" class="empty">正在读取…</p>
       <article v-if="detail" class="opened">
        <div class="opened-bar"><button type="button" class="ghost return-record" @click="closeEntry()"><Icon name="back" :size="16"/>返回时间线</button><RevisionButtons :older="detail.card.older" :newer="detail.card.newer" :busy="busyDetail" label="切换产物版本" :caption="shortTime(detail.card.at)" @select="open($event)"/></div><small>{{label(detail.card)}} · {{shortTime(detail.card.at)}} <span v-if="detail.card.tag&&detail.card.tag!==choice.tag" class="item-tag">#{{detail.card.tag}}</span></small><h3>{{detail.card.title}}</h3>
+       <MatterDecisionActions v-if="detail.card.decision&&!readOnly" :key="detail.card.decision.binding" :card="detail.card" show-question :busy="!!decisionPosting" @decide="decide"/>
        <PublicationActions v-if="detail.report||detail.card.stepSource" :key="detail.card.key||detail.card.version" :employee-id="employeeId" :api="api"
         :card="detail.card" :report="detail.report" :read-only="readOnly" :exact-path="'/employees/'+E(employeeId)+'/tasks/'+E(choice.anchor)+'/matter-feed?lane=timeline&exact='+E(detail.card.key)"/>
        <div v-if="detail.card.kind==='report'&&detail.card.text" class="detail-summary">
@@ -501,11 +536,11 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
         <small v-else>未留存这段概述与出处的逐句对应。</small>
        </div>
        <ReportReading v-if="detail.report" :text="detail.report.body||detail.report.text" :detail="detail.report" :version-id="detail.card.version" :employee-id="employeeId" :task-id="detail.card.task" :archive-base="filesArchiveBase(employeeId,detail.card.task)" :api="api"/>
-       <MessageText v-else :text="detail.card.detail||detail.card.text||'本项原文未在事项中展开。'" report/>
+       <MessageText v-else-if="!detail.card.decision" :text="detail.card.detail||detail.card.text||'本项原文未在事项中展开。'" report/>
        <OriginalArtifactFile v-for="link in detail.card.urls||[]" :key="link.url" :url="link.url" :name="link.name"/>
        <small v-if="detail.card.previewUnavailable">本版的原始预览暂不可查看。</small>
        <OriginalArtifactFile v-for="(file,idx) in detail.report?.files||[]" :key="detail.card.version+':'+idx" :url="'/api/employees/'+encodeURIComponent(employeeId)+'/tasks/'+encodeURIComponent(detail.card.task)+'/delivery-versions/'+encodeURIComponent(detail.card.version)+'/files/'+idx" :name="file.name" :zip="detail.report.previewArchive?.index===idx"/>
-       <button v-if="detail.card.kind==='decision'&&detail.card.task&&!readOnly" class="ghost" @click="emit('open-task',detail.card.task)">查看并回复决定</button>
+       <button v-if="detail.card.kind==='decision'&&detail.card.task&&!detail.card.decision&&!readOnly" class="ghost" @click="emit('open-task',detail.card.task)">打开原问题</button>
        <button v-if="detail.card.kind==='history_edge'&&detail.card.task" class="ghost" @click="emit('open-task',detail.card.task)">查看原任务</button>
        <button v-if="detail.card.kind==='archive_report'&&detail.card.task" class="ghost" @click="emit('open-task',detail.card.task)">查看报告所属任务</button>
       </article>
@@ -530,6 +565,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
           <span v-if="oneLine(item.text,compact?36:48)" class="milestone-preview">{{item.text}}</span><span v-else-if="item.kind!=='intent'&&item.kind!=='step'" class="milestone-preview">{{outcomeLabel(item)===entryTitle(item)?'查看原始记录':outcomeLabel(item)}}</span>
           <time :datetime="new Date(item.at).toISOString()" :title="shortTime(item.at)">{{relative(item.at)}}</time><span v-if="item.tag&&item.tag!==choice.tag" class="item-tag milestone-tag">#{{item.tag}}</span>
          </button>
+         <MatterDecisionActions v-if="item.decision&&!readOnly" class="timeline-decision-actions" :key="item.decision.binding" :card="item" :show-question="!oneLine(item.text,compact?36:48)" :busy="!!decisionPosting" @decide="decide"/>
         </li>
        </ol>
        <p v-if="!cards.length&&!cursor" class="empty">{{rsiStatuses.length?"还没有已发布的产物。":"还没有已登记的产物。当前没有已记录的进行中意图。"}}</p>
@@ -580,10 +616,10 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .matter-directory-item[data-attention=human] .entry-title{font-weight:550;color:var(--text)}
 .matter-directory-item[data-attention=human] .entry-icon{background:var(--warn-soft)}
 .attention-error{font-size:12px;color:var(--warn);margin:4px 0}
-.personal-requests{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;color:var(--warn);margin-top:5px;min-width:0}
+.timeline-decision-actions{grid-column:2}.attention-request{flex-basis:100%;min-width:0}.personal-requests{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;color:var(--warn);margin-top:5px;min-width:0}
 .personal-request-heading{display:flex;align-items:center;gap:5px;font-size:13px;font-weight:550}
-.personal-requests button{display:inline-flex;align-items:center;gap:4px;min-height:40px;border:0;background:transparent;color:var(--accent-text);padding:0 4px;font-size:13px;min-width:0;max-width:100%;text-align:left}
-.personal-requests button span{min-width:0;overflow-wrap:anywhere}
+.personal-requests .special-decision{display:inline-flex;align-items:center;gap:4px;min-height:40px;border:0;background:transparent;color:var(--accent-text);padding:0 4px;font-size:13px;min-width:0;max-width:100%;text-align:left}
+.personal-requests .special-decision span{min-width:0;overflow-wrap:anywhere}
 
 .matter-detail{display:flex;flex-direction:column;background:var(--surface)}
 .detail-scroll{min-width:0;min-height:0;flex:1;overflow:auto;scrollbar-width:thin;scrollbar-gutter:stable}
@@ -631,7 +667,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
  .matter-workspace[data-wide="false"]:not([data-side-panel="true"]) .detail-nav{grid-template-columns:44px minmax(0,1fr) 44px;gap:6px}
  .matter-workspace[data-wide="false"]:not([data-side-panel="true"]) .matter-symbol{display:none}
  .matter-workspace[data-wide="false"]:not([data-side-panel="true"]) .matter-heading{gap:3px 5px}
- .matter-workspace[data-wide="false"]:not([data-side-panel="true"]) .personal-requests button{min-height:44px}
+ .matter-workspace[data-wide="false"]:not([data-side-panel="true"]) .personal-requests .special-decision{min-height:44px}
 }
 /* Compact desktop right pane keeps the existing authorized matter
    navigation and the same single-column controls at an actual small width. */

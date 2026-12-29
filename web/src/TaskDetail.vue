@@ -775,7 +775,7 @@ async function runScheduleAction(action) {
         <TaskAssistCard
           v-if="task.status === 'waiting' && !task.partialReviewRequired"
           :task="task"
-          :bind-question="inlineTaskAssist(task)"
+          :bind-question="inlineTaskAssist(task)||!!task.legacyDraftContinuation"
           :archive-base="archiveBase"
           :api="api"
           :employee-id="employeeId"
@@ -1123,7 +1123,7 @@ async function runScheduleAction(action) {
     <TaskAssistCard
       v-else-if="task.status === 'waiting'"
       :task="task"
-      :bind-question="inlineTaskAssist(task)"
+      :bind-question="inlineTaskAssist(task)||!!task.legacyDraftContinuation"
       :archive-base="archiveBase"
       :api="api"
       :employee-id="employeeId"

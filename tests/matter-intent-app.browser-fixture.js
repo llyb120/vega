@@ -312,11 +312,24 @@ async function choose(id){
    if(!readonly&&!member){
     await choose(sample.owner);await wait(()=>panel().querySelector(".personal-requests button"),"actual own unresolved request links to existing source action");
     check(panel().innerText.includes("需要关注")&&panel().innerText.includes("待你补充"),"true owner reason missing");
-    check((await nativeFetch("/__matter_transition/matter-attention-"+attentionSample+"-resolve",{method:"POST"})).ok,"actual resolution transition");
+    const url=location.href;
+    await wait(()=>panel().querySelector('.feed [data-kind="decision"]'),"real decision loaded");
+    const timeline=panel().querySelector('.feed [data-kind="decision"]');
+    check(timeline,"decision must be present on the timeline");
+    let target=panel().querySelector(".personal-requests .matter-decision-actions");
+    if(innerWidth===1280){timeline.querySelector(".milestone-link").click();await wait(()=>panel().querySelector(".opened .matter-decision-actions"),"original decision on the exact matter detail");target=panel().querySelector(".opened .matter-decision-actions");}
+    if(innerWidth===1920)target=timeline.querySelector(".matter-decision-actions");
+    check(target,"original controls must be on the attention card/decision detail/timeline without task navigation");
+    const send=target.querySelector(".assist-option");check(send?.innerText.includes("使用本地测试"),"exact original answer");
+    send.click();
+    await wait(()=>requests.some(r=>r.method==="POST"&&r.path.endsWith("/control")),"one click submits the original decision");
+    check(location.href===url,"answer must not open another task/record route");
     await wait(()=>entry(sample.owner).dataset.attention!=="human"&&!panel().querySelector(".personal-requests"),"real resolved blocker disappears without clearing another or manual followed matter");
     check(entry(sample.ownerSecond).dataset.attention==="human"&&entry(sample.quiet).dataset.attention!=="human","resolving one blocker must keep independent personal reminder without promoting old preference");
     await wait(()=>Number(sideBadge()?.textContent.trim())===1,"actual realtime sidebar after personal request resolves while another actor still needs approval");
-   }else if(member){await choose(sample.member);await wait(()=>panel().querySelector(".personal-requests button"),"actual member approval action");check(!panel().innerText.includes("OWNER_CONCRETE_INPUT_ONLY"),"another member's own prompt appeared");}
+   }else if(member){await choose(sample.member);await wait(()=>panel().querySelector(".personal-requests .matter-decision-actions button"),"actual member approval action");check(!panel().innerText.includes("OWNER_CONCRETE_INPUT_ONLY"),"another member's own prompt appeared");
+    const reject=panel().querySelector(".personal-requests .matter-decision-actions [data-decision-deny]");check(reject?.textContent.includes("拒绝"),"member sees the actual approval choices");
+    reject.click();await wait(()=>!panel().querySelector(".personal-requests"),"member declined only their original approval without leaving the matter");}
    else{await choose(sample.owner);await wait(()=>panel().querySelector(".matter-heading"),"readonly visible matter");check(!panel().querySelector(".personal-requests")&&!panel().innerText.includes("OWNER_CONCRETE_INPUT_ONLY"),"readonly got personal action/private question");}
    if(!directoryVisible()){panel().querySelector('[aria-label="返回事项列表"]').click();await wait(directoryVisible,"return to new directory");}
    check(!requests.some(r=>r.method==="POST"&&r.path.endsWith("/messages")),"reading reminder sent an execution");

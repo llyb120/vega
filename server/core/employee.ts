@@ -1,3 +1,4 @@
+import { CONTINUE_DRAFT, legacyDraftContinuation } from "./legacy-draft-continuation";
 import { advancedSince, clearTurnNudges, LEGACY_ACCEPT, reportRollback, resetFaultStreak, REVIEW_EXISTING, simulatedCall } from "./task-turn-recovery";
 import { explicitLastCommandRepeat, repeatGrant, type ProtocolRepeatGrant } from "./assistant-output-protocol";
 import {checkRoute,commitRoute,type RouteBinding} from "./dm-route-manifest";
@@ -291,6 +292,7 @@ export type ScheduleAuditActor = {
   intentCorrection?: ActiveIntentCorrectionRef & {clientMessageId:string};
   expectedWorkSession?: string;
   /** Internal exact-step authorization, provided only by the authenticated HTTP route. */
+  authorizeMatterDecision?: (task:Task)=>Promise<void>;
   authorizeArtifactStep?: (task:Task,index:number,source:string)=>Promise<void>;
 };
 export type ScheduleStats = {
@@ -1217,6 +1219,15 @@ const stepDepsSettled = (plan: readonly Obj[], step: Obj | undefined): boolean =
     return Boolean(target && PLAN_SETTLED.has(String(target.status || "")));
   });
 };
+/** A long report in the transcript is not a handoff while this revision still has work.
+ * Never use this hint to answer a gate, retry an uncertain external action or override a user's closeout. */
+function unfinishedDraftWork(t:Task):string[] {
+  if (!t.plan?.length || (t.planRevision||0)!==(t.revision||0) || t.settlePreferred ||
+      t.pendingActionApproval || t.pendingGitDivergence || t.partialDelivery || t.reviewHold || t.supplementPending ||
+      Object.keys(t.blockedActions||{}).length || activeBlockingGate(t)) return [];
+  return t.plan.flatMap((s:PlanStep,i:number)=>(s.status==="pending"||s.status==="in_progress") && !s.gate && stepDepsSettled(t.plan!,s)
+    ? [`${i+1}. ${formatUserFacingPhaseAuditStep(s.content)}`] : []);
+}
 /** True when a gated step is currently active/ready to consume a user `answer` or `approve` signal. */
 const isGateStepReadyForUserSignal = (
   plan: readonly Obj[],
@@ -4245,7 +4256,8 @@ export class Employee {
     const report = await this.partialReport(task);
     const visible = (await interimDisplay(this.store, [task]))(task, this.employeeId);
     const requiresReview = await this.partialReviewRequired(task);
-    const detail = { ...visible, ...(report && { partialReport: report }), ...(requiresReview && { partialReviewRequired: true }) };
+    const rescue=task.closeoutDraft?await legacyDraftContinuation(this.store,this.employeeId,(await this.profile()).ownerId,task):undefined;
+    const detail = { ...visible, ...(rescue&&{waitingAssist:rescue.assist,legacyDraftContinuation:true}), ...(report && { partialReport: report }), ...(requiresReview && { partialReviewRequired: true }) };
     const base = opts?.stepSummaries ? (withoutStepOutputs(detail) as Task) : detail;
     return sanitizeTaskForDisplay(base);
   }
@@ -8817,6 +8829,7 @@ export class Employee {
           if (a.action === "fire") assert(false, "职责配置已移除");
           if(audit?.intentCorrection&&!s.tasks.some(item=>item.id===a.id))return {ok:false,code:"intent_changed"};
           let t = this.task(s, a.id);
+          if(a.matterDecision) {assert(audit?.authorizeMatterDecision,"事项操作已失效");await audit.authorizeMatterDecision(t);}
           if(audit?.intentCorrection){
             const ref=audit.intentCorrection,actor=audit.actorId,dialog=audit.sessionId;
             if(a.action!=="resume"||audit.source!=="model_chat"||!actor||!dialog||!s.ownerId||owner.token||t.id!==ref.task||
@@ -9098,6 +9111,11 @@ export class Employee {
             assert(t.id === a.id && t.status === "waiting" && a.expectedPrompt === assistPromptKey(t),
               "问题已变化，请刷新当前任务");
           }
+          const attemptingDraftContinuation=a.action==="answer"&&typeof a.text==="string"&&a.text.trim().startsWith(CONTINUE_DRAFT+":");
+          const draftContinuation=attemptingDraftContinuation?await legacyDraftContinuation(this.store,this.employeeId,s.ownerId,t):undefined;
+          if(attemptingDraftContinuation)assert(t.status==="waiting"&&!owner.token&&audit?.source==="ui_control"&&a.expectedPrompt!==undefined&&
+            draftContinuation&&draftContinuation.actor===audit.actorId&&a.text.trim()===draftContinuation.reply&&a.assistChoice===undefined,
+            "原草稿或执行范围已变化，请刷新事项");
           // Resolve a standalone human instruction only on the current held
           // draft. Editing the report or asking to skip review never approves it.
           const closeReview = a.assistChoice === undefined && (a.action === "answer" || a.action === "resume") && (t.status === "waiting" || t.status === "review_paused") &&
@@ -9567,6 +9585,17 @@ export class Employee {
                 if (t.scheduleTemplateId) this.syncTemplateFromChild(s, t, Date.now());
                 this.note(s, t, "answer", owner.name || "用户", answerText);
                 chatReply = { text: answerText, taskId: t.id, assistChoice: chosen?.receipt, noticeId, question };
+                break;
+              }
+              if(draftContinuation){
+                t.answer=reviewAnswer(t);
+                delete t.reviewReminder;
+                addReviewReminder(t,`用户选择继续完成剩余工作，需求和授权未变。先检查已有草稿 #${t.closeoutDraft!.seq} 与实际工作区状态，沿用原会话完成：${draftContinuation.steps.join("；")}。保留已完成项，不重复外部操作或扩大授权；必要时向用户提问。完成并核实后再交付，不将这次回复解释为接受部分交付。`);
+                this.clearRecovery(t);clearTurnNudges(t);
+                delete t.waitingAssist;t.settlePreferred=false;t.waiting="";
+                t.status="queued";t.nextCheckAt=0;
+                this.note(s,t,"answer",owner.name||"用户",CONTINUE_DRAFT);
+                chatReply={text:CONTINUE_DRAFT,taskId:t.id,noticeId,question};
                 break;
               }
               // An exact host closeout action is a retry, not a new requirement.
@@ -12832,6 +12861,7 @@ export class Employee {
                 }
                 const computer = job.side === "computer" || job.profile === "computer";
                 const body = lastReply && authored(lastReply) && bodyLength(lastReply) >= BODY_CHARS ? lastReply : undefined;
+                const draftWork = body?.seq && !computer ? unfinishedDraftWork(t) : [];
                 if (startedRun && session && !computer) {
                   const stored = await this.store.session(session);
                   t.cwd = stored.cwd;
@@ -13066,6 +13096,17 @@ export class Employee {
                       ? { title:"交付尚未复核", allowCustom:true, reviewDraft:true,
                           quickActions:[{label:"继续原任务",reply:"请保留已有正文，复核后再提交。",tone:"primary"}] }
                       : settleAssist("任务尚未正式交付，请选择处理方式");
+                  } else if (body?.seq && !suspension && draftWork.length) {
+                    // Same authorized session/task; the original assistant row is already the draft.
+                    // Repeated prose (including a changed or longer draft) is not new work.
+                    const next=draftWork.slice(0,3).join("；");
+                    if (!(t.idleTurnNudges||0)) {
+                      t.idleTurnNudges=1;
+                      t.status="queued"; t.nextCheckAt=Date.now();
+                      addReviewReminder(t,`草稿 #${body.seq} 已保存在原会话，无需交付或重贴。请在原授权内继续：${next}。先核对已有结果，勿重复对外操作；需要用户决定时再提问。完成并验证后才交付。`);
+                    } else {
+                      this.recover(t,`还没有完成或验证：${next}。已保留草稿，继续原步骤，不重复对外操作。`);
+                    }
                   } else if (!computer && body?.seq) {
                     if ((t.bodyNudges || 0) < 2) {
                       t.bodyNudges = (t.bodyNudges || 0) + 1;
