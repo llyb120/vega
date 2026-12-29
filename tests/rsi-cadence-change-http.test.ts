@@ -67,6 +67,10 @@ test("owner changes the current RSI cadence without opening another grant", {tim
  const intentResponse=await call(x.base+"/active-intents");const intent=intentResponse.cards.find((c:any)=>c.task===a.id);
  assert(intent&&intent.matter.id===a.matterId&&intent.title===a.text&&intent.text.includes("60 分钟")&&intent.version===3,"one current intent keeps original text, displays revised cadence");
  const intentExact=await call(x.base+"/active-intents?exact="+encodeURIComponent(intent.key));assert.equal(intentExact.card.key,intent.key);
+ assert(intentExact.card.rsiGrant&&!intentExact.card.canCorrect,"owner grant is not editable model understanding");
+ await call(x.base+"/active-intents/correct",{key:intent.key,slot:intent.slot,task:intent.task,matterId:intent.matter.id,anchorTaskId:intent.matter.anchor,revision:current.revision||0,fence:"0".repeat(64),text:"改为持续检查另一个仓库",clientMessageId:"rsi-forged-intent-correction-001"},409);
+ await timing(60,2);
+
  assert((await store.messages(dm.id)).some(m=>m.role==="assistant"&&m.text?.includes("原委托的复扫周期为 60 分钟")));
  // True latest-human-turn race between evaluation and the transactional writer.
  const change=x.employee.changeRsiCadence.bind(x.employee);

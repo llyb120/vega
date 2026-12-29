@@ -134,7 +134,7 @@ async function choose(id){
   const removed=scenario==="refresh-remove-matter-slot"?fixture.removedMatter:scenario==="refresh-remove-artifact-slot"?fixture.removedArtifact:scenario==="refresh-remove-opened-slot"?fixture.removedOpened:scenario==="refresh-remove-recheck-slot"?fixture.removedRecheck:null;
   const unreadSample=scenario==="workspace-unread-readonly"?"readonly":scenario==="workspace-unread-matter"?"matter"+innerWidth:String(innerWidth);
   const attentionSample=scenario==="matter-attention-session-race"?"session":scenario==="matter-attention-member"?"member":scenario==="matter-attention-readonly"?"readonly":String(innerWidth);
-  const selectedBot=scenario==="compact-progress-rsi"?fixture.rsiBot:(scenario.startsWith("compact-progress")||scenario==="record-multiple")?fixture.compactBot:scenario.startsWith("matter-attention")?fixture.attentionBots[attentionSample].bot:scenario.startsWith("workspace-unread")?fixture.unreadBots[unreadSample]:scenario.startsWith("desktop-side-panel")?fixture.sideBot:scenario.startsWith("active-order")?fixture.activeOrderBot:removed?removed.bot:scenario==="refresh-ended-intent"?fixture.intentBot:scenario.startsWith("refresh-paged")?fixture.responsiveBot:(scenario.startsWith("matter-revisions")||scenario==="revision-reference"||scenario==="unified-shell-readonly"||scenario.startsWith("refresh-"))?fixture.revisionBot:isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold","unified-shell"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi-cadence-active")?fixture.nativeCadenceBots[innerWidth===1280?1280:390].id:scenario.startsWith("rsi-native-regrant")?fixture.nativeRenewBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
+  const selectedBot=scenario==="intention-correction"?fixture.correctionBot:scenario==="compact-progress-rsi"?fixture.rsiBot:(scenario.startsWith("compact-progress")||scenario==="record-multiple")?fixture.compactBot:scenario.startsWith("matter-attention")?fixture.attentionBots[attentionSample].bot:scenario.startsWith("workspace-unread")?fixture.unreadBots[unreadSample]:scenario.startsWith("desktop-side-panel")?fixture.sideBot:scenario.startsWith("active-order")?fixture.activeOrderBot:removed?removed.bot:scenario==="refresh-ended-intent"?fixture.intentBot:scenario.startsWith("refresh-paged")?fixture.responsiveBot:(scenario.startsWith("matter-revisions")||scenario==="revision-reference"||scenario==="unified-shell-readonly"||scenario.startsWith("refresh-"))?fixture.revisionBot:isIntent?fixture.intentBot:(scenario.startsWith("responsive")||["navigation","nav-cold","unified-shell"].includes(scenario))?fixture.responsiveBot:scenario.startsWith("rsi-cadence-active")?fixture.nativeCadenceBots[innerWidth===1280?1280:390].id:scenario.startsWith("rsi-native-regrant")?fixture.nativeRenewBot:scenario.startsWith("rsi")?fixture.rsiBot:scenario==="first"?fixture.emptyBot:scenario==="pages"||scenario==="directory"?fixture.pagedBot:fixture.botId;
   const coldAnchor=scenario==="nav-cold"?fixture.responsiveB:scenario==="nav-cold-readonly"?fixture.dotRoot:"";
   const directoryURL="/employees/"+encodeURIComponent(selectedBot)+"/intent";
   history.replaceState(null,"",(isIntent?"/employees/"+encodeURIComponent(selectedBot)+"/intentions":scenario==="artifacts"||scenario.startsWith("artifact-")||scenario.includes("refresh-artifact")||scenario==="refresh-paged-artifact"||scenario==="refresh-remove-artifact-slot"?"/employees/"+encodeURIComponent(selectedBot)+"/artifacts":directoryURL)+(coldAnchor?"/"+encodeURIComponent(coldAnchor):""));
@@ -924,6 +924,27 @@ async function choose(id){
   }
   if(isIntent){
     const view=()=>document.querySelector(".bot-intentions"),items=()=>[...(view()?.querySelectorAll("li[data-intent-slot]")||[])],row=id=>items().find(x=>x.dataset.sourceTask===id);
+    if(scenario==="intention-correction"){
+      const target=fixture.correctionTasks[innerWidth];
+      await wait(()=>row(target),"actual native current intent card");
+      row(target).querySelector(".artifact-opening").click();
+      await wait(()=>row(target)?.querySelector(".intent-correct-button"),"current actor can correct exact detail");
+      row(target).querySelector(".intent-correct-button").click();
+      const input=await wait(()=>row(target)?.querySelector('[aria-label="纠正当前意图"]'),"native correction form");
+      input.value="这里按港币而非人民币 "+innerWidth;input.dispatchEvent(new Event("input",{bubbles:true}));
+      const priorReads=requests.filter(r=>r.path.endsWith("/active-intents")&&r.query.includes("exact=")).length;
+      const refreshed=await nativeFetch("/__matter_transition/intent-correction-refresh",{method:"POST"});check(refreshed.ok,"unrelated refresh fixture failed");
+      await wait(()=>requests.filter(r=>r.path.endsWith("/active-intents")&&r.query.includes("exact=")).length>priorReads&&
+         row(target)?.querySelector('[aria-label="纠正当前意图"]')?.value==="这里按港币而非人民币 "+innerWidth,"same exact draft recovered after authorized refresh");
+      const submit=await wait(()=>row(target)?.querySelector(".intent-correct-send:not(:disabled)"),"valid correction text");
+      check(input.getBoundingClientRect().right<=innerWidth+1,"correction form overflows");
+      submit.click();
+      await wait(()=>view()?.innerText.includes("更正已发送，正在按新要求更新理解"),"authenticated correction accepted");
+      await wait(()=>!row(target),"superseded version no longer current");
+      check(requests.some(r=>r.path.endsWith("/active-intents/correct")&&r.method==="POST"),"real correction POST omitted");
+      result.textContent="PASS";return;
+    }
+
     const a=()=>row(fixture.intentA),b=()=>row(fixture.intentB);
     await wait(()=>b()&&(scenario==="intention-revoke"||a()),"real live intentions in one matter");
     check(navTab("意图")?.getAttribute("aria-current")==="page","intention is not a top-level tab");

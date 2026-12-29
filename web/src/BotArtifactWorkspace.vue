@@ -1,6 +1,7 @@
 <script setup vapor>
 import {computed,nextTick,onBeforeUnmount,onMounted,ref,shallowRef,watch} from "vue";
 import Icon from "./Icon.vue";
+import {generateClientMessageId} from "./use-outbox.js";
 import RevisionButtons from "./RevisionButtons.vue";
 import IntentDetail from "./IntentDetail.vue";
 import MessageText from "./MessageText.vue";
@@ -15,6 +16,40 @@ const props=defineProps({employeeId:String,api:Function,tasks:Array,focus:Object
 const emit=defineEmits(["clear-focus","open-matter","open-task","close","seen-update"]);
 const rows=shallowRef([]),cursor=ref(""),indexing=ref(false),loading=ref(false),loaded=ref(false),problem=ref(""),slot=ref(""),detail=shallowRef(null),reading=ref(false);
 const E=encodeURIComponent;
+const correctionDraft=ref(""),correctionKey=ref(""),correctionSending=ref(false),correctionNotice=ref(""),correctionError=ref("");
+let correctionRetry,pendingCorrectionDraft;
+const canCorrect=computed(()=>intent.value&&!props.readOnly&&detail.value?.card.current&&detail.value.card.canCorrect===true&&Number.isSafeInteger(detail.value.card.correctionRevision)&&typeof detail.value.card.correctionFence==="string");
+function clearCorrection(){correctionDraft.value="";correctionKey.value="";correctionError.value="";correctionRetry=undefined;}
+function preserveCorrection(){
+ const card=detail.value?.card;
+ if(!canCorrect.value||correctionKey.value!==card?.key||correctionSending.value)return;
+ const input=artifactRoot.value?.querySelector('[aria-label="纠正当前意图"]');
+ pendingCorrectionDraft={key:card.key,fence:card.correctionFence,task:card.task,slot:card.slot,text:correctionDraft.value,
+  focus:input===document.activeElement,from:input?.selectionStart,to:input?.selectionEnd,retry:correctionRetry};
+}
+
+function startCorrection(){
+ if(!canCorrect.value)return;
+ clearCorrection();correctionKey.value=detail.value.card.key;
+ correctionNotice.value="";
+}
+async function sendCorrection(){
+ const card=detail.value?.card,text=correctionDraft.value.trim();
+ if(!canCorrect.value||!card||correctionKey.value!==card.key||!text||correctionSending.value)return;
+ const bot=props.employeeId,mode=props.mode,scope=props.focus?.id;
+ const live=()=>!dead&&props.employeeId===bot&&props.mode===mode&&props.focus?.id===scope&&!props.readOnly;
+ const request=correctionRetry?.text===text&&correctionRetry.key===card.key&&correctionRetry.revision===card.correctionRevision&&correctionRetry.fence===card.correctionFence?correctionRetry:
+  {key:card.key,slot:card.slot,task:card.task,matterId:card.matter.id,anchorTaskId:card.matter.anchor,revision:card.correctionRevision,fence:card.correctionFence,text,clientMessageId:generateClientMessageId()};
+ correctionRetry=request;correctionSending.value=true;correctionError.value="";
+ try{
+  const result=await props.api("/employees/"+E(bot)+"/active-intents/correct","POST",request);
+  if(!result?.ok)throw Error("未能更正意图，请刷新。");
+  if(live()){clearCorrection();correctionNotice.value="更正已发送，正在按新要求更新理解。";void load();}
+ }catch(err){
+  if(live()&&correctionKey.value===request.key){correctionError.value=err?.message||"暂时无法发送，请重试。";}
+ }finally{if(live())correctionSending.value=false;}
+}
+
 let dead=false,epoch=0,pageAbort,detailAbort,timer,refreshPending=false;
 const background=coalescedViewportRead(refreshCurrent);
 const intent=computed(()=>props.mode==="intentions"),label=computed(()=>intent.value?"意图":"产物");
@@ -59,6 +94,7 @@ function rememberPresentedUpdate(receipt){
 }
 watch([artifactWide,slot],()=>{void nextTick(flushPresentedUpdate);});
 function invalid(){
+ clearCorrection();
  presentedUpdate=undefined;
  background.cancel();refreshPending=false;++epoch;autoOpened=false;artifactDirectoryTop=0;pageAbort?.abort();detailAbort?.abort();clearTimeout(timer);
  rows.value=[];cursor.value="";detail.value=null;slot.value="";reading.value=false;loaded.value=false;loading.value=false;problem.value="";indexing.value=false;
@@ -82,6 +118,15 @@ async function load(more=false){
   await nextTick();if(!dead&&token===epoch&&!c.signal.aborted&&bot===props.employeeId&&focus===props.focus?.id)rememberPresentedUpdate(page.updateReceipt);
   // Upgrade-only index progress. Never dispatch work or query each matter.
   if(indexing.value&&!rows.value.length&&!more)timer=setTimeout(()=>void load(),1700);
+  // A live refresh closes the old detail immediately. Recover only the
+  // local, unsent draft whose exact current key AND authority fence are
+  // independently confirmed again; an obsolete/denied draft is discarded.
+  if(intent.value&&!more&&pendingCorrectionDraft){
+   const saved=pendingCorrectionDraft;pendingCorrectionDraft=undefined;
+   const card=rows.value.find(x=>x.key===saved.key&&x.slot===saved.slot&&x.task===saved.task);
+   if(card&&!slot.value)void open(card,card.key,saved);
+  }
+
  }catch{
   if(!dead&&token===epoch&&!c.signal.aborted){rows.value=[];cursor.value="";detail.value=null;slot.value="";loaded.value=true;problem.value="暂时无法读取"+label.value+"，或当前已无权访问。";}
  }finally{if(!dead&&token===epoch&&!c.signal.aborted){loading.value=false;if(refreshPending){refreshPending=false;queueRefresh();}}}
@@ -141,32 +186,43 @@ async function refreshCurrent(signal,live){
  }}
 }
 function close(){
- detailAbort?.abort();detail.value=null;slot.value="";reading.value=false;
+ clearCorrection();detailAbort?.abort();detail.value=null;slot.value="";reading.value=false;
 }
-async function open(card,key=card.key){
+async function open(card,key=card.key,saved){
  if(dead||!rows.value.some(x=>x.key===card.key))return;
+ clearCorrection();
+ if(!saved)pendingCorrectionDraft=undefined;
  if(!intent.value&&slot.value!==rowKey(card)){artifactDirectoryTop=artifactDirectory.value?.scrollTop||0;autoOpened=true;void nextTick(()=>{if(artifactDetailScroll.value)artifactDetailScroll.value.scrollTop=0;});}
  detailAbort?.abort();const c=detailAbort=new AbortController(),token=epoch,bot=props.employeeId,focus=props.focus?.id;
  slot.value=rowKey(card);reading.value=true;problem.value="";detail.value=null;
  try{
   const result=await exactCard(card,key,c.signal,bot);
-  if(!dead&&token===epoch&&!c.signal.aborted&&bot===props.employeeId&&focus===props.focus?.id&&slot.value===rowKey(card)&&rows.value.some(x=>rowKey(x)===rowKey(card)&&x.task===card.task&&x.kind===card.kind&&x.matter.id===card.matter.id))detail.value=result;
+  if(!dead&&token===epoch&&!c.signal.aborted&&bot===props.employeeId&&focus===props.focus?.id&&slot.value===rowKey(card)&&rows.value.some(x=>rowKey(x)===rowKey(card)&&x.task===card.task&&x.kind===card.kind&&x.matter.id===card.matter.id)){
+   detail.value=result;
+   if(saved&&canCorrect.value&&result.card.key===saved.key&&result.card.correctionFence===saved.fence){
+    correctionKey.value=saved.key;correctionDraft.value=saved.text;correctionRetry=saved.retry;
+    if(saved.focus){await nextTick();if(!dead&&token===epoch&&detail.value===result){
+      const input=artifactRoot.value?.querySelector('[aria-label="纠正当前意图"]');
+      input?.focus({preventScroll:true});input?.setSelectionRange(saved.from??0,saved.to??0);
+    }}
+   }
+  }
  }catch{if(!dead&&token===epoch&&!c.signal.aborted){detail.value=null;slot.value="";problem.value="这版"+label.value+"已不可查看，请刷新。";}}
  finally{if(!dead&&token===epoch&&!c.signal.aborted)reading.value=false;}
 }
 // Event receipt invalidates any held old detail immediately. Coalesce the
 // accompanying compact task-summary refresh; never use it as authority to
 // construct an intention or revive absent versions.
-watch([()=>props.employeeId,()=>props.focus?.id,()=>props.mode,()=>props.readOnly],()=>{invalid();void load();},{immediate:true});
+watch([()=>props.employeeId,()=>props.focus?.id,()=>props.mode,()=>props.readOnly],()=>{pendingCorrectionDraft=undefined;correctionNotice.value="";correctionSending.value=false;invalid();void load();},{immediate:true});
 watch([()=>props.liveRevision,currentSignature],()=>{
  // Current-only intent remains fail-closed on a live state change: the
  // existing authority fence still discards late or ended intent versions.
  // Immutable artifact views instead preserve their already verified data
  // until a same-scope revalidation succeeds or explicitly denies access.
- if(intent.value){const wasLoaded=loaded.value;invalid();if(wasLoaded)timer=setTimeout(()=>void load(),100);else void load();}
+ if(intent.value){preserveCorrection();const wasLoaded=loaded.value;invalid();if(wasLoaded)timer=setTimeout(()=>void load(),100);else void load();}
  else queueRefresh();
 });
-onBeforeUnmount(()=>{artifactObserver?.disconnect();dead=true;invalid();});
+onBeforeUnmount(()=>{pendingCorrectionDraft=undefined;artifactObserver?.disconnect();dead=true;invalid();});
 // Keep a compact summary as a summary: a full Markdown list/table/code
 // belongs only in the expanded immutable intent, not literal markup in a
 // clickable row. Do not truncate a condition into a misleading claim.
@@ -214,6 +270,7 @@ const fileURL=(card,i)=>"/api/employees/"+E(props.employeeId)+"/tasks/"+E(card.t
    </header>
    <p v-if="indexing" class="artifact-notice" role="status">正在整理已有归档；已完成的产物可直接查看。</p>
    <p v-if="problem" class="artifact-notice" role="alert">{{problem}}</p>
+   <p v-if="intent&&correctionNotice" class="artifact-notice" role="status">{{correctionNotice}}</p>
    <p v-if="loading&&!loaded" class="artifact-notice" role="status">正在读取{{label}}…</p>
    <p v-else-if="loaded&&!rows.length&&!problem" class="artifact-notice">{{intent?"暂无正在进行的有效意图。":"还没有可查看的产物。"}}</p>
    <ol v-if="rows.length" class="artifact-list">
@@ -247,6 +304,18 @@ const fileURL=(card,i)=>"/api/employees/"+E(props.employeeId)+"/tasks/"+E(card.t
        <div v-if="intent&&slot===rowKey(card)" class="artifact-opened">
         <p v-if="reading" role="status" class="artifact-notice">正在读取这一版…</p>
         <IntentDetail v-if="detail" :card="detail.card"/>
+        <div v-if="canCorrect" class="intent-correction">
+         <button v-if="correctionKey!==detail.card.key" class="ghost intent-correct-button" type="button" :disabled="correctionSending" @click="startCorrection">纠正理解</button>
+         <form v-else class="intent-correct-form" @submit.prevent="sendCorrection">
+          <textarea v-model="correctionDraft" rows="2" maxlength="8000" aria-label="纠正当前意图" placeholder="哪里理解错了？直接告诉我正确的要求…" :disabled="correctionSending"></textarea>
+          <div class="intent-correct-actions"><button type="button" class="ghost" :disabled="correctionSending" @click="clearCorrection">取消</button><button type="submit" class="intent-correct-send" :disabled="correctionSending||!correctionDraft.trim()">{{correctionSending?"发送中…":"发送更正"}}</button></div>
+          <p v-if="correctionError" class="artifact-notice" role="alert">{{correctionError}}</p>
+         </form>
+        </div>
+        <div v-else-if="detail?.card.current&&detail.card.rsiGrant&&!readOnly" class="intent-correction">
+         <p class="artifact-notice">这是持续委托的原始授权，不是模型理解。<button type="button" class="ghost intent-correct-button" @click="emit('open-matter',detail.card.matter)">在事项中调整复查周期</button></p>
+        </div>
+        <p v-else-if="detail?.card.current&&!readOnly&&['approval','review_paused','review_pending'].includes(detail.card.status)" class="artifact-notice">请先在原事项中处理当前决定。<button type="button" class="ghost intent-correct-button" @click="emit('open-matter',detail.card.matter)">打开事项</button></p>
        </div>
       </div>
      </div>
@@ -346,4 +415,5 @@ const fileURL=(card,i)=>"/api/employees/"+E(props.employeeId)+"/tasks/"+E(card.t
 .artifact-detail-heading>.artifact-icon{width:40px;min-height:40px;flex:none}
 .artifact-detail-column>.artifact-opened{margin:12px 0 0;padding:0;border:0}
 @media(max-width:767px){.artifact-detail-column{padding:0 14px 24px}}
+.intent-correction{margin:8px 0 2px;min-width:0}.intent-correct-button{min-height:44px;font-size:13px;color:var(--accent-text);padding:0 8px}.intent-correct-form{display:grid;gap:6px}.intent-correct-form textarea{width:100%;box-sizing:border-box;min-height:64px;border:1px solid var(--border);border-radius:12px;background:var(--bg);color:var(--text);font:inherit;font-size:14px;padding:10px;resize:vertical}.intent-correct-actions{display:flex;justify-content:flex-end;gap:8px}.intent-correct-actions button{min-height:44px;padding:0 12px}.intent-correct-send{border:0;background:var(--text);color:var(--surface);border-radius:12px;font-size:13px}.intent-correct-actions button:disabled{opacity:.45}
 </style>

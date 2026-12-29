@@ -54,6 +54,7 @@ import { verificationVideoAnchors } from "../../shared/verification-media";
 import { ATTACHMENT_BYTES, ATTACHMENTS_BYTES, ATTACHMENTS_MAX, fileRefKey, safeFileName, type FileRef } from "./attachments";
 import { archiveTasks, deletedTasks, dmDispatchReceipt, dmSourceSeq, latestUserInput, previousRsiOwnerInput, updateBusinessLink } from "./task-routing";
 import { compactMatterLaunch } from "./matter-launch-context";
+import {currentIntentCorrection,intentCorrectionAudience,type ActiveIntentCorrectionRef} from "./bot-active-intents";
 import { ensureTaskMatter, matterForNewTask, matterForRedispatch,bindMatterReply,currentMatterReply,type MatterReplyBinding, type MatterReplyRef, type MatterContext } from "./matters";
 import { modelHistoryRows, modelHistoryMessage, RETIRED_TASK_HISTORY, retiredContext, retireTaskHistory, deliveryOwnerBinding } from "./retired-task-history";
 import { materializePreview, removeTaskPreviews, type CollectedPreview, type PreviewRecord, type PreviewRef } from "./previews";
@@ -284,6 +285,8 @@ export type ScheduleAuditActor = {
   matterReply?: MatterReplyBinding;
   /** Host route guard, never an HTTP/model argument or action grant. */
   liveAmendment?: true;
+  /** Exact human correction from the authenticated active-intent surface. */
+  intentCorrection?: ActiveIntentCorrectionRef & {clientMessageId:string};
   expectedWorkSession?: string;
   /** Internal exact-step authorization, provided only by the authenticated HTTP route. */
   authorizeArtifactStep?: (task:Task,index:number,source:string)=>Promise<void>;
@@ -8545,7 +8548,22 @@ export class Employee {
             };
           }
           if (a.action === "fire") assert(false, "职责配置已移除");
+          if(audit?.intentCorrection&&!s.tasks.some(item=>item.id===a.id))return {ok:false,code:"intent_changed"};
           let t = this.task(s, a.id);
+          if(audit?.intentCorrection){
+            const ref=audit.intentCorrection,actor=audit.actorId,dialog=audit.sessionId;
+            if(a.action!=="resume"||audit.source!=="model_chat"||!actor||!dialog||!s.ownerId||owner.token||t.id!==ref.task||
+              typeof a.text!=="string"||!a.text.trim()||!await intentCorrectionAudience(this.store,this.employeeId,s.ownerId,actor,dialog))
+              return {ok:false,code:"intent_changed"};
+            const hash=createHash("sha256").update(JSON.stringify(["intent-correction-v1",this.employeeId,actor,dialog,ref,a.text])).digest("hex");
+            const previous=await this.store.clientMessage(dialog,actor,ref.clientMessageId);
+            if(previous)return previous.taskControlEcho&&previous.clientMessageHash===hash?{ok:true,duplicate:true}:{ok:false,code:"intent_changed"};
+            if(!await currentIntentCorrection(this.store,this.employeeId,s.ownerId,actor,dialog,ref))return {ok:false,code:"intent_changed"};
+            const message=await this.store.append(dialog,{role:"user",actorId:actor,text:a.text,taskControlEcho:true,
+              taskRefs:[{id:t.id,title:t.title||t.text}],clientMessageId:ref.clientMessageId,clientMessageHash:hash});
+            audit.requirementSource={session:dialog,seq:message.seq!};
+            this.store.afterCommit(()=>this.runtime.emit("message_end",message,dialog));
+          }
           if(audit?.matterReply)assert(t.id===audit.matterReply.anchorTaskId&&audit.actorId&&audit.sessionId&&
             await currentMatterReply(this.store,this.employeeId,s.ownerId,audit.actorId,audit.sessionId,audit.matterReply),"事项已变化或当前无权操作，未执行。");
           if(audit?.liveAmendment){
@@ -8862,13 +8880,13 @@ export class Employee {
               delete target.hostAcceptance;
               if(audit?.source==="model_chat"&&audit.requirementSource&&audit.actorId&&s.ownerId&&!owner.token&&a.action!=="annotate")
                 await bindRequirementAttachmentInput(this.store,target,this.employeeId,s.ownerId,audit.actorId,audit.requirementSource);
-              if((audit?.source==="ui_control"||audit?.source==="model_chat"&&audit.canStopReview&&a.text===rawText)&&audit.actorId&&s.ownerId&&!owner.token&&a.action!=="annotate"){
+              if((audit?.source==="ui_control"||audit?.source==="model_chat"&&(audit.canStopReview||audit.intentCorrection)&&a.text===rawText)&&audit.actorId&&s.ownerId&&!owner.token&&a.action!=="annotate"){
                 const captured=await captureTaskRequirementInput(this.store,target,{employeeId:this.employeeId,ownerId:s.ownerId,actorId:audit.actorId,text,kind:"supplement",timeline:audit.source==="ui_control"?{control:true}:audit.requirementSource?{source:audit.requirementSource}:undefined});
                 if(captured){
                   await indexMatterClarification(this.store,this.employeeId,s.ownerId,target,captured);
                   // Only the host-verified human instruction can authorize
                   // one reissue. An unrelated supplement/new revision does not.
-                  if(target.workSession && explicitLastCommandRepeat(captured.text) && !target.group && taskConversationUser(target,s.ownerId)===captured.actor) {
+                  if(!audit?.intentCorrection && target.workSession && explicitLastCommandRepeat(captured.text) && !target.group && taskConversationUser(target,s.ownerId)===captured.actor) {
                     const dialog=await taskDialogSource(this.store,{id:this.employeeId,ownerId:s.ownerId,chatSession:s.chatSession},target);
                     const audience=await historyPublicationGrant(this.store,this.employeeId,s.ownerId,captured.actor,dialog?.userId===captured.actor?dialog.session:undefined);
                     if(audience){
@@ -8895,7 +8913,7 @@ export class Employee {
             target.lastSupplement = text;
             // A verified update may arrive during recovery. Keep its existing
             // timer, lease and session; its normal wake consumes the new input.
-            if(audit?.liveAmendment && target.status==="recovering")
+            if((audit?.liveAmendment||audit?.intentCorrection) && target.status==="recovering")
               return {ok:true,duplicate,next:"补充已记入原任务，按现有恢复计划继续。"};
             delete target.quantumYield;
             delete target.backoffYield;

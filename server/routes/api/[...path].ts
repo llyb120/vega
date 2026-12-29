@@ -1,5 +1,5 @@
 import { matterExecutionTargets } from "../../core/matter-execution-records";
-import {readBotActiveIntents,ActiveIntentChanged,InvalidActiveIntentCursor} from "../../core/bot-active-intents";
+import {readBotActiveIntents,currentIntentCorrection,ActiveIntentChanged,InvalidActiveIntentCursor} from "../../core/bot-active-intents";
 import {personalAttentionScope} from "../../core/matter-attention";
 import { HistoryCatalog,validCatalogId,validHistoryCursor, validMatterActivityCursor,validDirectoryCursor } from "../../core/historical-matters";
 import {readRsiMatterGrant,hasRsiMatterEdge,bindStoppedRsiRegrant} from "../../core/rsi-matter";
@@ -102,7 +102,7 @@ import { attachmentMime, isVideoExtension, isVideoMime, sniffVideoBytes, videoMi
 import { inspectContainer } from "../../core/container-directory";
 import { cloudFor, cloudEnabled, cloudHealthy, type CloudRuntime } from "../../core/cloud";
 import { newCommand } from "../../core/new-session";
-import { independentIntent } from "../../core/task-routing";
+import { independentIntent,separateDmTasks,intentCorrectionText } from "../../core/task-routing";
 import { clientBaseName, clientPackage } from "../../core/client-package";
 import { CLIENT_BODY_LIMIT } from "../../core/client-socket";
 import { installBrowserExtension } from "../../core/local-extension";
@@ -1301,7 +1301,7 @@ export default defineEventHandler(async (event) => {
         const taskRead = method === "GET" && (path.length === 2 || (path.length===3&&["matters","artifact-feed","active-intents"].includes(path[2])) ||
           (path[2] === "tasks" && (path.length === 4 || ["delivery-versions", "artifacts"].includes(path[4]) || path.length === 5 && ["performance","matter","matter-feed"].includes(path[4]))));
         const chat = (method === "GET" && path[2] === "chat" && path.length === 3) ||
-          (method === "POST" && ((path.length === 3 && ["messages", "cancel", "vega-control"].includes(path[2])) || (path[2] === "chat" && path[3] === "read")));
+          (method === "POST" && ((path.length === 3 && ["messages", "cancel", "vega-control"].includes(path[2])) || path.length===4&&path[2]==="active-intents"&&path[3]==="correct" || (path[2] === "chat" && path[3] === "read")));
         const operations = ["answer", "approve", "stop", "resume", "annotate", "redispatch", "rename_chain", "seal", "remove",
           "accept_interim", "accept_partial", "accept_unverified_draft"];
         const settingKeys = Object.keys(a).filter(k => k !== "action");
@@ -1697,6 +1697,24 @@ export default defineEventHandler(async (event) => {
       // A Bot-wide read-only artifact stream. The index supplies order;
       // actual registered membership, original publication and frozen
       // snapshot checks supply visibility. No task dispatch or model work.
+      if(path[2]==="active-intents"&&path[3]==="correct"&&path.length===4&&method==="POST"){
+        check(access.writable,403,"没有纠正意图的权限");
+        const {key,slot,task,matterId,anchorTaskId,revision,fence,text,clientMessageId}=a;
+        check(Object.keys(a).length===9&&typeof fence==="string"&&/^[a-f0-9]{64}$/.test(fence)&&typeof key==="string"&&/^[A-Za-z0-9_-]{1,684}\.[a-f0-9]{64}$/.test(key)&&
+          typeof slot==="string"&&/^[a-f0-9]{64}$/.test(slot)&&typeof matterId==="string"&&/^mt[0-9a-f]{32}$/.test(matterId)&&
+          [task,anchorTaskId].every(x=>typeof x==="string"&&!!x&&x.length<=128)&&Number.isSafeInteger(revision)&&revision>=0&&
+          typeof clientMessageId==="string"&&/^[A-Za-z0-9_-]{16,128}$/.test(clientMessageId)&&typeof text==="string"&&text.trim()&&text.length<=8000&&
+          !newCommand(text)&&!independentIntent(text)&&!separateDmTasks(text,"")&&intentCorrectionText(text)&&
+          !/^(?:请\s*)?(?:关闭|停止|取消|终止|暂停|批准|同意|跳过)(?:这个|当前|本次|该)?(?:任务|审批|审核|复核)(?:吧|了)?[。.!！\s]*$/u.test(text.trim()),
+          400,"请只更正当前意图的理解，不在这里创建其他事项、停止任务或处理审批。");
+        const dialog=access.mine?profile.chatSession:share?.members.find(m=>m.userId===user.id)?.session;
+        check(dialog&&!employee.deleting&&!employee.resetting,409,"意图已变化或无权更正，请刷新。");
+        const result=await employee.control({action:"resume",id:task,text:text.trim()},{name:"用户",token:""},false,
+          "intent-correction:"+dialog+":"+clientMessageId,{source:"model_chat",actorId:user.id,sessionId:dialog,
+            intentCorrection:{key,slot,task,matterId,anchorTaskId,revision,fence,clientMessageId}});
+        check(result?.ok,409,"意图已变化或当前无权更正，请刷新。");
+        return {ok:true,...(result.duplicate&&{duplicate:true})};
+      }
       if(path[2]==="active-intents"&&path.length===3&&method==="GET"){
         setHeader(event,"Cache-Control","no-store");
         const limit=query.has("limit")?Number(query.get("limit")):20;
@@ -1710,6 +1728,11 @@ export default defineEventHandler(async (event) => {
         let result;
         try{result=await readBotActiveIntents(store,employee.employeeId,base.ownerId,{user:user.id,mine:access.mine,writable:access.writable,alignment:alignmentEnabled(profile),share,grant},limit,query.get("before")??undefined,query.get("exact")??undefined);}
         catch(err){if(err instanceof InvalidActiveIntentCursor)check(false,400,"Invalid active intent cursor");if(err instanceof ActiveIntentChanged)check(false,409,"Active intent changed; refresh");throw err;}
+        if(result&&"card" in result&&result.card?.current&&access.writable&&dialog){
+          const c=result.card;
+          const allowed=await currentIntentCorrection(store,employee.employeeId,base.ownerId,user.id,dialog,{key:c.key,slot:c.slot,task:c.task,matterId:c.matter.id,anchorTaskId:c.matter.anchor});
+          if(allowed)result={card:{...c,canCorrect:true,correctionRevision:allowed.revision,correctionFence:allowed.fence}};
+        }
         const updateReceipt=result&&"cards" in result?presentedWorkspaceUpdateReceipt(pendingUpdate,"intentions",result.cards.map(c=>({matter:c.matter.id,key:c.key}))):undefined;
         const liveUser=await auth.user(user.id),liveProfile=await employee.profile(),liveShare=await getShare(store,liveProfile),live=liveUser&&botAccess(liveProfile,liveShare,liveUser);
         const liveDialog=live?.mine?liveProfile.chatSession:liveShare?.members.find(m=>m.userId===user.id)?.session;
