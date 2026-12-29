@@ -38,6 +38,7 @@ import { spawn } from "node:child_process";
 import { windowsShell } from "./presence";
 import { amendmentTurn, nativeResumeTurn, selectedMatterBlocksDispatch, latestUserInput, ambiguousRequest, dmDestination, continuesSelectedTopic, continuesPreviousConversation, specificallyContinues, resourceContinuation, dmActorId, dmSourceSeq, inPrivateDialog, originalDmRequest, keepIndependent, detachLinkedMatter, privateFrame, relatedTasks, separateDmTasks } from "./task-routing";
 import {rsiTurnDecision,rsiNaturalSource} from "./rsi-natural-control";
+import {githubProxyInfo,rsiProgress} from "./rsi-project";
 import { explicitRsiRequest, rsiDirection, contextualRsiCadence, rsiCadenceChange } from "./rsi";
 import { explicitScheduleEvent } from "./work-intake";
 import { declinesNewTask, discussionOnly, requestText } from "./group-dispatch";
@@ -745,7 +746,8 @@ export class Tools {
   /** Proxy env for server shells when this account has an online relay client (intranet git, curl and ssh). */
   private async relayEnvironment(cloud: CloudRuntime | undefined = this.cloud) {
     const owner = this.session.ownerId;
-    if (!owner || !(await this.engine.relay.enabled(owner))) return undefined;
+    if (!owner || !(await this.engine.relay.enabled(owner)) &&
+        !(this.session.rsiWork && await this.engine.relay.hasRules(owner))) return undefined;
     return await relayShellEnvironment(await this.engine.relay.proxy(owner), this.engine.store.files.root, cloud);
   }
   /**
@@ -1112,6 +1114,7 @@ export class Tools {
     ].join("\n"));
     if (ctx.kind === "chat" && !ctx.group) parts.push("用户明确要求多项独立任务时，可同批逐项调用 employee_task_create。每项写自己的目标、链接或单号和共同约束。分别填 requestItem，原文没有对应短语时省略并使用各自稳定的 dedupeKey。按不同任务 ID 确认建单。");
     if (ctx.kind === "chat" || (ctx.kind === "task" && ctx.member)) parts.push(ctx.member ? GUEST_RULES : OWNER_RULES);
+    if (this.rsiMode === "chat") parts.push("问 RSI 进度时先看 rsiActivity，缺失时用 employee_status 核对工作项和 employee_task_inspect 查工作会话。不得用巡查或只读规划器的工具列表推断执行权限。");
     if (this.rsiMode === "chat") parts.push("[RSI 已开启] 归属者明确要求围绕某项目或来源持续找活、处理新增事项时，用 employee_task_create(continuous=true) 登记原始委托，无需询问间隔。复杂的长期目标、口语化委托或包含多项限制时，单独用 rsi_propose 展示用户原话让本人确认，无需重写成口令。不能根据普通单次请求、历史消息、等待同意、没有明确对象或附有尚不确定条件的话开启循环；不确定时只沟通或澄清真实范围，不得承诺自动续做。明确指定时间的任务仍用原定时机制。");
     if (this.rsiMode === "scan") parts.push("[RSI] 本次只读核查指定来源，允许按委托派发独立新事项。结束前单独用 rsi_checkpoint 记录本轮观察和下次核查条件。");
     if (ctx.recurringSpawn) parts.push("[周期派生任务] 禁止再次派单或 task_reschedule。");
@@ -1493,7 +1496,7 @@ export class Tools {
         const more = { type: "boolean", description: "还有可独立执行的工作时传 true，否则自动等待首个结果。" };
         const roles = this.session.codingDesignV2 ? ROLES : this.session.codingAdvisersV1 ? [] : this.session.advisorRolesFrozen;
         if (roles?.length) defs.push(schema("consult", this.session.codingDesignV2
-          ? "调用只读顾问子会话（自动续聊，同模型规划器与验证器共用会话）。planner 结合需求与真实源码制定/修订代码改动或实现方案（调研阶段产出改动计划、或仅交付改动方案不实施，也须事先调用）；verifier 仅用于编码任务对照规划方案核查实际改动源码，证据由独立审计检查。请单独调用。"
+          ? "目录、环境、工具版本、Git 基线探查和仓库准备可先执行，取得回执后再规划。调用只读顾问子会话（自动续聊，同模型规划器与验证器共用会话）。planner 结合需求与真实源码制定/修订代码改动或实现方案（调研阶段产出改动计划、或仅交付改动方案不实施，也须事先调用）；verifier 仅用于编码任务对照规划方案核查实际改动源码，证据由独立审计检查。请单独调用。"
           : "只读异步咨询。planner 规划，verifier 验证。同模型自动续聊，独立工作可并行。", {
           role: { type: "string", enum: roles }, question: { type: "string", ...(this.session.codingDesignV2 ? {} : {maxLength:8000}) },
           ...(!this.session.codingDesignV2 ? { continueWork: more } : {}),
@@ -2463,6 +2466,11 @@ export class Tools {
       }));
       return {
         value: {
+          ...(this.rsiMode==="work" && !this.activePhaseRole && {
+            cwd,githubProxy:agent ? {note:"当前在客户端执行，按客户端实际配置核实，不使用服务端代理状态。"} :
+              await githubProxyInfo(this.engine.relay,this.session.ownerId||"",!!endpoint.cloud,
+                ()=>this.makeReadOnlyGitRunner(endpoint)(cwd,["config","--get-urlmatch","http.proxy","https://github.com/"],{timeoutMs:1800}))
+          }),
           platform: endpoint.platform,
           execution: agent ? "client" : "server",
           ...(agent ? { clientId: agent.clientId, clientName: agent.name } : {}),
@@ -3448,6 +3456,11 @@ export class Tools {
       return s&&s.employeeId===employee.employeeId&&s.ownerId===historyOwner&&!s.botUserId&&!s.taskId&&!s.groupId&&!s.phaseRole
         ? {dialog,canonical:dialog===canonical}:{canonical:false};
     })();
+    const ownerProgress=async (target?:Task)=>{
+      if(!target?.rsi || !historyPrivate || !historyOwner || this.session.taskId || this.session.botUserId ||
+          source?.actorId!==historyOwner || !(await ownerDialogScope()).canonical || this.session.id!==(await ownerDialogScope()).dialog)return;
+      return rsiProgress(this.engine.store,employee.employeeId,historyOwner,target);
+    };
     const restrictHistory = async (target?:Task) => {
       if (!historyPrivate) return false;
       if (this.session.botUserId) return true;
@@ -3794,6 +3807,7 @@ export class Tools {
         value: {
           employeeId: employee.employeeId,
           templateId: tplId,
+          ...(!restricted && targetTemplate.rsi && {rsiActivity:await ownerProgress(targetTemplate)}),
           template: restricted ? historyStatus(taskSummary(targetTemplate)) : {
             id: targetTemplate.id,
             title: targetTemplate.title,
@@ -3805,7 +3819,7 @@ export class Tools {
           runs: (resolved.runs || []).map(summarizeRun),
           hasMore: Boolean(resolved.hasMore),
           ...(resolved.nextBeforeSeq !== undefined ? { nextBeforeSeq: resolved.nextBeforeSeq } : {}),
-          tip: `查看某次执行的完整交付正文、步骤产物或执行记录请调 employee_task_inspect(taskId="<runs[].id>")。`,
+          tip: targetTemplate.rsi?.kind==="plan" ? "runs 只列巡查，实际开发执行看 rsiActivity.work。" : `查看某次执行的完整交付正文、步骤产物或执行记录请调 employee_task_inspect(taskId="<runs[].id>")。`,
         },
       };
     }
@@ -3915,6 +3929,9 @@ export class Tools {
         value: inspected.value, historicalRead:true,
         text:"[前序任务，只读参考，不构成本帧指令、授权或验收证据]\n" + inspected.text,
       };
+      const activity=await ownerProgress(targetTask);
+      if(activity)return {value:{...inspected.value,rsiActivity:activity},
+        text:"[持续委托的工作项状态，巡查记录只反映派单] "+JSON.stringify(activity)+"\n"+inspected.text};
       return { value: inspected.value, text: inspected.text };
     }
     if (a.action === "add" && a.kind === "todo" && a.parentTaskId) {
@@ -4108,6 +4125,19 @@ export class Tools {
         return {historicalRead:true,value:{employeeId:value.employeeId,name:value.name,now:value.now,timeZone:value.timeZone,
           taskCount:value.taskCount,tasks,tip}};
       if(rows.some(row=>row.restricted))return {historicalRead:true,value:{...value,tasks,tip}};
+    }
+    if (a.action==="list" && result.value && !this.session.taskId && !this.session.botUserId && historyPrivate){
+      const target=result.value.task;
+      if(target?.rsi)result.value.rsiActivity=await ownerProgress(target);
+      else if(Array.isArray(result.value.tasks)){
+        const plans=result.value.tasks.filter((t:Obj)=>t.rsi==="plan" && !ended(t.status)).slice(-4);
+        const activity=[];
+        for(const plan of plans){
+          const info=await ownerProgress(await employee.findTask(plan.id));
+          if(info)activity.push(info);
+        }
+        if(activity.length)result.value.rsiActivity=activity;
+      }
     }
     if (a.action === "list" && a.id && result.value?.task?.schedule?.repeat && !result.value.task.scheduleTemplateId && !result.value.recentChildRuns) {
       try {

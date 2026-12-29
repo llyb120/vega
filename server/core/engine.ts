@@ -16,6 +16,7 @@ import { projectHostReceipt } from "./model-receipt";
 import { saveReviewEvidence, type ReviewEvidencePointer } from "./review-evidence-store";
 import { activeBotMember, taskConversationUser, currentTag, historyStatus, historyScheduleStats, historyPublicationGrant, taskDialogSource } from "./bot-sharing";
 import { publishedHistory } from "./delivery-versions";
+import {rsiProgress} from "./rsi-project";
 import {rsiCadenceChange} from "./rsi";
 import {rsiTurnDecision,type RsiNaturalChoice} from "./rsi-natural-control";
 import { latestUserInput, correctAssignment, dmActorId, dmSourceSeq, inPrivateDialog, relatedTasks, prepareDmInput, dmDestination, ambiguousRequest, specificallyContinues, resourceContinuation, originalDmRequest, independentIntent } from "./task-routing";
@@ -3969,8 +3970,12 @@ export class Engine {
               ? "原关联任务已删除，不再存在可续做的原任务；若本次消息包含明确的执行要求，请省略 parentTaskId 直接调用 employee_task_create 新建独立任务帧，不要强行挂入其他无关历史任务链。"
               : "关联任务不存在或不可访问时如实说明，不用相似任务替代；";
             const matterReplyHint=latestChat?.matterReply?destination?.conflict?"\n[当前事项回复] 原事项或当前授权已经变化。只做说明，不得继续、另开任务或猜测其他事项。\n":`\n[当前事项回复] 用户选中事项 ${latestChat.matterReply.matterId}（已确认的原记录 ${latestChat.matterReply.anchorTaskId}）。普通沟通、追问、讨论直接回复；仅确需实际新工作时，employee_task_create 的 parentTaskId 必须为该确认记录，续办仍属此事项；不得省略前置记录或添加其他事项。\n`:"";
+            const rsiActivity=focusedTask?.rsi && worker && !groupId && !sharedDm && !session.taskId &&
+              session.ownerId && session.ownerId===employeeProfile?.ownerId && latestChat?.actorId===session.ownerId &&
+              key===employeeProfile.chatSession
+                ? await rsiProgress(this.store,worker.employeeId,session.ownerId,focusedTask) : undefined;
             const taskContext = focusedTaskId
-              ? `\n${focusLabel} ${JSON.stringify(focusedTask ? { ...modelTaskSummary(focusedTask), ...(singleRef?.intent ? { intent: singleRef.intent } : {}), ...(focusedTask.status === "done" ? { chainable: focusedChainable } : {}) } : { id: focusedTaskId, status: "unavailable" })}\n${focusedChainNodes.length > 1 ? `[所在任务链节点] ${JSON.stringify(focusedChainNodes)}\n` : ""}${focusedTask?.status === "done" && focusedChainable ? `[近期已完成任务（只读冻结，后续需求请用 parentTaskId 建链）] ${JSON.stringify([modelTaskSummary(focusedTask)])}\n` : ""}当前${focusKind}已唯一指明该任务：默认以它为本次回复和任务操作的对象，不要先根据上下文搜索或处理其他任务；仅当本次消息明确要求其他任务或多个任务时才处理这些任务。先判断用户是在询问/追问已有结果、补充、接续还是停止；纯粹询问状态或追问已有结果时直接作答（细节不足先用 employee_task_inspect 只读查证），不自动新建任务。${focusedGuidance} ${missingFocusedGuidance}需要详情优先用 employee_task_inspect，需要其他任务列表用 employee_status 查询。\n` + hotDeliveryContext
+              ? `\n${focusLabel} ${JSON.stringify(focusedTask ? { ...modelTaskSummary(focusedTask), rsiActivity, ...(singleRef?.intent ? { intent: singleRef.intent } : {}), ...(focusedTask.status === "done" ? { chainable: focusedChainable } : {}) } : { id: focusedTaskId, status: "unavailable" })}\n${focusedChainNodes.length > 1 ? `[所在任务链节点] ${JSON.stringify(focusedChainNodes)}\n` : ""}${focusedTask?.status === "done" && focusedChainable ? `[近期已完成任务（只读冻结，后续需求请用 parentTaskId 建链）] ${JSON.stringify([modelTaskSummary(focusedTask)])}\n` : ""}当前${focusKind}已唯一指明该任务：默认以它为本次回复和任务操作的对象，不要先根据上下文搜索或处理其他任务；仅当本次消息明确要求其他任务或多个任务时才处理这些任务。先判断用户是在询问/追问已有结果、补充、接续还是停止；纯粹询问状态或追问已有结果时直接作答（细节不足先用 employee_task_inspect 只读查证），不自动新建任务。${focusedGuidance} ${missingFocusedGuidance}需要详情优先用 employee_task_inspect，需要其他任务列表用 employee_status 查询。\n` + hotDeliveryContext
               : multiRefTasks + matchedTasks + hotDeliveryContext + taskDigest + (!session.groupId && latestChat?.quote ? "\n[引用消息未唯一关联任务] 只能根据本次消息和上下文寻找；多个候选仍无法确定时先向用户澄清。\n" : "");
             const supplement = session.localAgent && session.clientId ? this.localAgents.active(session.ownerId, session.clientId)?.supplement : "";
             const executionNodes = formatExecutionNodesPrompt(session, this.localAgents, { guest: Boolean(await tools.guestRequest()) });
