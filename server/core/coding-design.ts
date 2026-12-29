@@ -29,7 +29,7 @@ export const PLAN_REQUEST = [
   "作为只读规划器，结合本轮需求、约束和项目实际情况，给主控写一份实现方案。主控负责实现、测试和修复。追问时沿用已查明的事实，说明调整，并给出完整修订版。",
   "按需用 phase_context、task_brief 查看原始需求，用 workspace_probe、polaris、read 核实已有实现。缺少必要仓库或需求原文时，首行写「待探查」，说明缺口与取得信息的方法。新建项目不要求已有仓库。",
   "优先指出可复用或直接修改的实现，选择满足当前需求的最简单完整方案。区分真实输入边界与已验证的内部契约。新增抽象、兼容分支或兜底时，说明具体需求或现有调用依据。只把确有必要的设计限制写成验收约束。",
-  "准备好时以「实现方案」为标题，用正文说明具体机制、边界、风险与可观察的验收标准。自由组织内容，可用 Markdown，无需 JSON 或逐项编号。",
+  "准备好时首行单独写「实现方案」，直接说明具体机制、边界与风险。另起「## 验收标准」写出可观察的预期结果。可用 Markdown，无需 JSON 或逐项编号。",
   "需要独立审计的检查请单列，用「命令验收：」「浏览器验收：」或「提交验收：」开头，后接检查内容。仅当用户明确指定历史对象时才列提交验收并写出完整 SHA。不要改文件或扩大授权。",
 ].join("\n");
 
@@ -141,6 +141,28 @@ function useful(line:string) {
     !/^(?:#{1,6}\s|(?:示例|样例|引用|模板|例子)[：:]|<|[-*_]{3,}$)/.test(t)&&
     !explicitCheck.test(line);
 }
+// Accept a standalone title after ordinary introductory prose. Keep the
+// preamble as context, never as the implementation body or an audit check.
+function prefacedTitle(rows:PlanLine[]) {
+  const titles=rows.flatMap((r,i)=>{
+    if(!i||!r.visible||r.example||r.text.includes("\x60"))return [];
+    const title=r.title??r.text.trim().replace(/^\*\*(.+)\*\*$/,"$1");
+    return sectionReady.test(title)?[i]:[];
+  });
+  if(!titles.length)return;
+  if(titles.length!==1)throw new PlannerFormatError("回复包含多个实现方案标题，无法确定生效方案");
+  const at=titles[0];
+  for(const r of rows.slice(0,at)){
+    if(!r.text.trim())continue;
+    if(!r.visible||r.example||r.level||explicitCheck.test(r.text)||/^\s*(?:[#>\x60~<]|[-+*]\s|\d+[.)]\s)/.test(r.text)||
+       /示例|样例|例子|举例|反例|引用|模板|草案|草稿|仅供|假设|\b(?:example|sample|quote|draft|template|hypothetical)\b/i.test(r.text))
+      throw new PlannerFormatError("标题前包含其他结构或示例，无法确认方案正文");
+    if(r.text.split(/[，,。；;：:]/).some(blocksImplementation)||
+       /暂缓|拒绝|缺少|缺失|待探查|待定|待确认|等待|(?:没有|尚无)(?:源码|仓库|原始需求|需求原文|权限|前置材料)|未(?:取得|获取|读到|就绪|准备|确认)|不(?:能|可|要|建议|允许|应|宜|足)|无法|禁止|\b(?:blocked|missing|not|cannot|refuse)\b/i.test(r.text))
+      throw new PlannerFormatError("方案前仍有待确认的前置条件或实施限制");
+  }
+  return at;
+}
 function textPlan(text: string, revision: number, confirmed=false): ParsedPlannerOutput {
   const rows=planLines(text),first=rows[0];
   const firstTitle=first?.visible&&!first.example&&!/^\s*(?:[-*+]|\d+[.)])\s/.test(first.text)?
@@ -160,6 +182,9 @@ function textPlan(text: string, revision: number, confirmed=false): ParsedPlanne
   }else if(candidate.length===1&&headings.some(({i,r})=>i<candidate[0].i&&r.level!<=candidate[0].r.level!&&contextHeading.test(r.title||""))&&
     headings.filter(({i,r})=>i<candidate[0].i&&r.level!<=candidate[0].r.level!).every(({r})=>!r.example&&contextHeading.test(r.title||""))){
     planAt=candidate[0].i;planLevel=candidate[0].r.level!;structured=true;
+  }else{
+    const at=prefacedTitle(rows);
+    if(at!==undefined){planAt=at;planLevel=rows[at].level||0;structured=true;}
   }
   // Neither a later blocker nor an equivalent explicit refusal can be
   // overridden by a preceding plan heading. Smaller subheadings (e.g. a
@@ -172,21 +197,29 @@ function textPlan(text: string, revision: number, confirmed=false): ParsedPlanne
 
   const checkRows=rows.map((r,i)=>({r,i,match:r.visible&&!r.example?explicitCheck.exec(r.text):null}))
     .filter(x=>x.match&&(planAt<0||x.i>planAt));
-  const substantive=(from:number,to:number)=>rows.slice(from,to).some(r=>r.visible&&!r.example&&!r.level&&useful(r.text));
+  const inlineAcceptance=(r:PlanLine)=>r.visible&&!r.example&&!r.level&&
+    /^\s*(?:[-*+]\s+)?(?:\*\*)?(?:验收标准|验收条件|验收方式|可观察验收|acceptance criteria)(?:\*\*)?\s*[：:](?:\*\*)?\s*(.*)$/i.exec(r.text);
+  const substantive=(from:number,to:number)=>rows.slice(from,to).some(r=>
+    r.visible&&!r.example&&!r.level&&(!structured||!inlineAcceptance(r))&&useful(r.text));
   if(planAt<0){
     // Compatibility for the earlier unlabeled-prose confirmation protocol:
     // a real independent check and actual prose, no fake section headings,
     // hidden snippets, examples, or JSON may supply the candidate.
     const complete=first?.visible&&!first.example&&!/^\s*(?:[\[{]|\x60{3}|>|(?:示例|样例|引用|模板|例子)[：:])/.test(first.text)&&
       headings.length===0&&checkRows.length>0&&substantive(0,rows.length);
-    if(!confirmed||!complete)throw new PlannerFormatError("需要确认上轮回复是否为完整可执行的实现方案",!!complete);
+    if(!complete)throw new PlannerFormatError("回复中未识别到明确的方案正文和验收标准");
+    if(!confirmed)throw new PlannerFormatError("无标题方案尚未得到原规划器确认",true);
   }else{
     const boundary=headings.find(({r,i})=>i>planAt&&(r.level!<=planLevel||acceptanceHeading.test(r.title||"")))?.i??rows.length;
     if(!useful(inline)&&!substantive(planAt+1,boundary))throw new PlannerFormatError("实现方案缺少有效正文");
     if(structured){
       const acceptance=headings.filter(({r,i})=>i>planAt&&!r.example&&acceptanceHeading.test(r.title||""));
       const hasAcceptance=acceptance.some(({r,i})=>substantive(i+1,headings.find(x=>x.i>i&&x.r.level!<=r.level!)?.i??rows.length));
-      if(!hasAcceptance&&!checkRows.length)throw new PlannerFormatError("实现方案缺少可观察的验收标准");
+      const inlineCheck=rows.slice(planAt+1).some(r=>{
+        const match=inlineAcceptance(r);
+        return match&&useful(match[1]);
+      });
+      if(!hasAcceptance&&!inlineCheck&&!checkRows.length)throw new PlannerFormatError("实现方案缺少可观察的验收标准");
     }
   }
 

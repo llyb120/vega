@@ -765,7 +765,7 @@ export class CodingAdviserGate {
       const kind = providerErr ? providerErr.kind : (e as any)?.kind;
       let why: string;
       if (e instanceof PlannerFormatError) {
-        why = "规划器回复无法采用，" + e.message + "。未替换已有方案。";
+        why = "规划器自动修正后仍未提交可用方案。" + e.message + "。" + (design ? "已保留原方案。" : "");
       } else if (e instanceof ReviewFormatError && design) {
         why = "验证器没有提交可核对的判断。方案 v" + design.revision + "：" + e.message + "。已停止自动纠正。";
       } else if (status === 429 || status === 408 || status >= 500 && status < 600)
@@ -787,7 +787,9 @@ export class CodingAdviserGate {
       else if (providerErr)
         why = "顾问模型服务调用失败或连接中断，本次未取得可用结论。";
       else why = "未取得可采用的顾问结果，现有记录不足以确定原因。";
-      reason = title + "未完成：" + why + context + (format
+      reason = role === "planner" && e instanceof PlannerFormatError
+        ? why + "本轮实施已暂停。无需补充需求，可在任务详情点「继续任务」重试。"
+        : title + "未完成：" + why + context + (format
         ? "无需回复。可在任务详情重新核查，仍须通过方案验收和独立审计。"
         : "无需补充任务要求，不操作就保持未交付。若要再试，在任务详情点「继续任务」；仍须通过原验收和审计。");
     }
@@ -847,7 +849,10 @@ export class CodingAdviserGate {
           .map((c, i) => ({ ...c, id: "D" + (i + 1) })) });
         let request = prompt;
         let candidate: {session: string; text: string} | undefined;
-        for (const correction of [false, true]) {
+        // One format repair and at most one same-session confirmation.
+        // A repaired answer may itself be the first confirmable candidate.
+        for (let attempt = 0; ; attempt++) {
+          const correction = attempt > 0;
           if (correction && !await this.isLive(task, scope, signal)) return blocked("coding_scope_changed", "规划期间任务已变更。");
           meta = normalizeAsk(await this.ask("planner", request, signal, correction, summary, needsVerifier));
           try {
@@ -863,14 +868,15 @@ export class CodingAdviserGate {
             }
             break;
           } catch (error) {
-            if (correction || !(error instanceof PlannerFormatError)) throw error;
+            if (!(error instanceof PlannerFormatError) || candidate || attempt >= 2) throw error;
             if (error.needsConfirmation && meta.phaseSession) {
               // Only the same thread may confirm its prior prose. A fallback
               // which never saw that reply has to supply its own full plan.
               candidate = {session:meta.phaseSession, text:this.redact.text(meta.text)};
               request = prompt + "\n若上次回复已经是完整可实施方案，只回复「采用上份方案」即可，不重写正文。若前置条件不足，说明待探查项。";
             } else {
-              request = prompt + "\n上次回复无法采用，" + error.message + "。仅修正方案格式和本帧验收项，不重复探查，不改变用户要求。";
+              if (correction) throw error;
+              request = prompt + "\n上次回复无法采用，" + error.message + "。仅修正方案格式和本帧验收项，不重复探查，不改变用户要求。首行单独写「实现方案」，紧接具体改动和验收标准；材料不足时首行写「待探查」并列出缺口。";
             }
           }
         }
