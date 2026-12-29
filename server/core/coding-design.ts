@@ -33,45 +33,201 @@ export const PLAN_REQUEST = [
   "需要独立审计的检查请单列，用「命令验收：」「浏览器验收：」或「提交验收：」开头，后接检查内容。仅当用户明确指定历史对象时才列提交验收并写出完整 SHA。不要改文件或扩大授权。",
 ].join("\n");
 
-// Only route explicit headings. A refusal, a question or a broken JSON reply
-// must never open the write gate just because the provider returned text.
+// Only actual outer text is eligible to declare a plan or a verification
+// criterion. Keep the original Markdown in the design, but never interpret
+// examples, quoted receipts, fenced code, or comments as control syntax.
 function heading(line: string) {
-  return line.trim().replace(/^#{1,6}\s+|^[-*+]\s+/, "").replace(/[*\x60]/g, "").trim();
+  return line.trim().replace(/^#{1,6}\s+/, "").replace(/[*\x60]/g, "").trim();
 }
-function textPlan(text: string, revision: number): ParsedPlannerOutput {
-  const [first, ...lines] = text.split(/\r?\n/);
-  const title = heading(first);
-  const missing = /^(?:待探查|needs_recon|\[BLOCKED\])(?:[：:\s]+|(?=[（(])|$)/i.exec(title);
-  if (missing) {
-    return { kind: "needs_recon", recon: {
-      status: "needs_recon",
-      missing: field([title.slice(missing[0].length), ...lines].join("\n"), "前置条件缺口"),
-      nextRecon: "由主控补齐缺失信息，再在本会话继续规划。",
-    }};
+type PlanLine = {text:string; visible:boolean; example:boolean; level?:number; title?:string};
+function planLines(text:string):PlanLine[] {
+  let fence="", comment=false, quote=false, listIndent=0, example=0;
+  const html:string[]=[];
+  const voidTags=new Set(["area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"]);
+  const rawTags=new Set(["script","style","textarea"]);
+  function htmlTokens(line:string) {
+    // Track nesting, even for unknown/template/custom tags. Closing an
+    // inner div must not turn the outer div's body into a control section.
+    const tokens=/<\/?([a-zA-Z][\w:-]*)(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>/g;
+    for(const m of line.matchAll(tokens)){
+      const tag=m[1].toLowerCase(),close=m[0].startsWith("</"),top=html.at(-1);
+      if(top&&rawTags.has(top)){if(close&&tag===top)html.pop();continue;}
+      if(close){if(top===tag)html.pop();}
+      else if(!voidTags.has(tag)&&!/\/\s*>$/.test(m[0]))html.push(tag);
+    }
   }
-  const ready = /^(?:实现方案|实施方案|方案|(?:implementation )?plan)(?:[：:\s（(。—-]+|$)/i.exec(title);
-  if (!ready) throw new PlannerFormatError("需要确认上轮回复是否为完整可执行的实现方案", true);
-  const body = [first], criteria: Criterion[] = [{
-    id: "D1", basis: "implementation", decision: "核对完整实现方案中的机制与边界", acceptance: "实际实现符合方案约束",
-  }];
-  let fence = "";
-  for (const line of lines) {
-    const delimiter = /^\s*(\x60{3,}|~{3,})/.exec(line)?.[1];
-    if (delimiter) fence = !fence ? delimiter : delimiter === fence ? "" : fence;
-    // Preserve the payload verbatim, including wildcards and inline code.
-    const check = !fence && /^\s*(?:[-*+]\s+)?(?:\*\*)?(命令|浏览器|提交)验收(?:\*\*)?\s*[：:](?:\*\*)?\s*(.+)$/.exec(line);
-    if (!check) { body.push(line); continue; }
-    const basis = check[1] === "命令" ? "verification" : check[1] === "浏览器" ? "browser" : "artifact";
-    const acceptance = field(check[2],check[1]+"验收");
-    const commits = basis === "artifact" ? acceptance.match(/\b(?:[a-f0-9]{40}|[a-f0-9]{64})\b/ig) : [undefined];
-    if (!commits) throw new PlannerFormatError("历史对象验收只接受完整提交 SHA");
-    for (const commit of commits) criteria.push({
-      id: "D" + (criteria.length + 1), basis, decision: check[1] + "验收", acceptance,
-      ...(commit && {commit:commit.toLowerCase()}),
-    });
+  return text.split(/\r?\n/).map(text=>{
+    const row:PlanLine={text,visible:false,example:!!example};
+    const indent=text.match(/^[ \t]*/)?.[0]||"", spaces=indent.length;
+    if(fence){
+      const end=/^ {0,3}(\x60{3,}|~{3,})\s*$/.exec(text)?.[1];
+      if(end&&end[0]===fence[0]&&end.length>=fence.length)fence="";
+      return row;
+    }
+    // Remove only comments for the purpose of tracking HTML tags around
+    // them. Such a line may still open an HTML block, but never be a control.
+    let markup=text,hadComment=comment;
+    if(comment){
+      const end=markup.indexOf("-->");if(end<0)return row;
+      markup=markup.slice(end+3);comment=false;
+    }
+    for(;;){
+      const start=markup.indexOf("<!--");if(start<0)break;
+      hadComment=true;const end=markup.indexOf("-->",start+4);
+      if(end<0){markup=markup.slice(0,start);comment=true;break;}
+      markup=markup.slice(0,start)+markup.slice(end+3);
+    }
+    const tagStart=/^ {0,3}<([a-zA-Z][\w:-]*)(?=[\s/>]|$)/.exec(markup);
+    if(html.length||tagStart){
+      htmlTokens(markup);
+      if(tagStart&&!html.length&&!markup.includes(">")&&!voidTags.has(tagStart[1].toLowerCase()))html.push(tagStart[1].toLowerCase());
+      return row;
+    }
+    if(hadComment)return row;
+    if(/^ {0,3}>/.test(text)){quote=true;return row;}
+    if(!text.trim()){quote=false;return row;}
+    const header=/^ {0,3}(#{1,6})[ \t]+(.+?)\s*$/.exec(text);
+    const delimiter=/^ {0,3}(\x60{3,}|~{3,})/.exec(text)?.[1];
+    if(quote&&!header&&!delimiter)return row; // lazy blockquote continuation
+    quote=false;
+    if(delimiter){fence=delimiter;return row;}
+    if(indent.includes("\t")||spaces>=4)return row;
+    const marker=/^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+/.exec(text);
+    const nested=listIndent>0&&spaces>=listIndent;
+    if(!nested)listIndent=marker?.[0].length||0;
+    row.visible=true;
+    if(header&&!nested){
+      row.level=header[1].length;
+      row.title=heading(header[2].replace(/[ \t]+#+[ \t]*$/,"")).replace(/^\d+[.、）)]\s*/u,"");
+      if(example&&row.level<=example)example=0;
+      if(/^(?:示例|样例|反例|引用|模板|例子|example|sample|quotation)(?:[：:（(\s]|$)/i.test(row.title))example=row.level;
+    }
+    row.example=!!example;
+    // A list's content can be a real implementation/acceptance bullet, but
+    // headings nested in that list cannot establish an outer section.
+    return row;
+  });
+}
+const missingTitle=/^(?:待探查|needs_recon|\[BLOCKED\])(?:[：:\s]+|(?=[（(])|$)/i;
+const refusalTitle=/^(?:暂缓(?:实施|执行|规划)?|暂不(?:实施|执行|规划)|无法(?:实施|执行|制定方案)|拒绝(?:实施|执行|规划)|不可(?:实施|执行)|前置条件未就位)(?:[：:（(\s]|$)/i;
+const firstReady=/^(?:实现方案|实施方案|方案|(?:implementation )?plan)(?:[：:\s（(。—-]+|$)/i;
+// For a later heading, require a true implementation section, not an
+// occurrence of the words in prose (e.g. "以下是实现方案的示例").
+const sectionReady=/^(?:实现方案|实施方案|implementation plan)[：:]?$/i;
+const contextHeading=/^(?:现状(?:核对|分析|梳理|与问题)?|已有(?:实现|代码|机制)|现有(?:实现|代码|状态|机制)|当前(?:现状|实现|情况|状态)|事实(?:核对|依据)?|背景(?:与需求)?|需求(?:核对|理解|分析|范围|与约束)?|原始需求|约束(?:条件)?|问题(?:分析|定位)?|根因(?:分析|定位)?|调研(?:结论|结果|发现)?|风险(?:与边界|分析)?|(?:current state|context|background|requirements|constraints|findings|analysis))(?:[：:（(\s]|$)/i;
+const acceptanceHeading=/^(?:验收(?:标准|条件|要求|方式|方案|检查|口径)?|验收与测试|测试与验收|可观察验收|(?:acceptance|verification)(?: criteria| checks)?)(?:[：:（(\s]|$)/i;
+const explicitCheck=/^\s*(?:[-*+]\s+)?(?:\*\*)?(命令|浏览器|提交)验收(?:\*\*)?\s*[：:](?:\*\*)?\s*(.+)$/;
+const placeholder=/^(?:放行|(?:可以|同意|确认|允许|批准)(?:开始)?(?:实施|执行|编码|修改|动手)?(?:了|即可)?|(?:现在)?(?:可以|请)(?:直接|开始)(?:实施|执行|编码|修改|动手)(?:了|即可)?|(?:按原要求|按原方案|照旧)(?:实施|执行|做)(?:即可)?|(?:实现方案|方案|验收标准)(?:见上|见后|待补充|另行提供)|待定|待补充|暂无|略|无|同上|TBD|TODO|待探查|需要进一步探查|(?:先|暂)?(?:等待|等候|等|待)(?:源码|材料|需求|回执|确认|信息|核实|探查).*)[。.!！\s]*$/i;
+function plainLine(line:string) {
+  const t=line.trim().replace(/^(?:[-*+]|\d+[.)、])\s*/,"").replace(/^\*+|\*+$/g,"").trim();
+  return /^[（(].*[）)]$/.test(t)?t.slice(1,-1).trim():t;
+}
+// A real top-level refusal or explicit grounding gap is not a design,
+// even if the same answer attaches a future test command. Distinguish
+// hypothetical/local risk statements and legitimate constraints from a
+// present-tense whole-plan blocker.
+function blocksImplementation(line:string) {
+  const t=plainLine(line);
+  if(missingTitle.test(t)||refusalTitle.test(t))return true;
+  if(/^(?:(?:目前|当前|本轮|现在|现阶段|暂时|暂且)\s*)?(?:尚不能|不能|不可|不得|禁止|请勿|不要|暂不|先不要)(?:直接|实际|开始|先)?(?:实施|编码|执行|动手)(?:[，,。；;：:（(\s]|$)/u.test(t))return true;
+  const gap=/(?:(?:还|尚|仍)?(?:没有|无|未(?:取得|获得|拿到|读到|获取|读取|收到|确认|准备)|缺少)\s*(?:必要的?)?(?:源码|仓库|需求原文|原始需求|规格|真实入口|必要信息|必要材料|前置材料|前置条件)|(?:源码|仓库|需求原文|原始需求|规格|真实入口|必要信息|必要材料|前置材料|前置条件)(?:尚|仍|还)?(?:未(?:取得|获得|确认|获取|读取|收到|准备|就绪)|缺失|不足))/u;
+  const head=t.replace(/^(?:(?:目前|当前|本轮|现在|现阶段|暂时)\s*)+/u,"");
+  const missing=gap.exec(head);
+  return !!missing&&missing.index===0&&/^(?:[，,；;。！!：:\s]*(?:等待|等候|待(?:探查|补齐|补充|确认|核实)|(?:先|请先|须先|需先)(?:探查|补齐|补充|取得|读取|获取|核实)|(?:确认|获取|取得|读取|核实).+后再(?:制定|给出|实施))).*/u.test(head.slice(missing[0].length));
+}
+function useful(line:string) {
+  const t=plainLine(line);
+  return !!t&&!placeholder.test(t)&&!blocksImplementation(t)&&
+    !/^(?:#{1,6}\s|(?:示例|样例|引用|模板|例子)[：:]|<|[-*_]{3,}$)/.test(t)&&
+    !explicitCheck.test(line);
+}
+function textPlan(text: string, revision: number, confirmed=false): ParsedPlannerOutput {
+  const rows=planLines(text),first=rows[0];
+  const firstTitle=first?.visible&&!first.example&&!/^\s*(?:[-*+]|\d+[.)])\s/.test(first.text)?
+    first.title??heading(first.text):"";
+  const missing=missingTitle.exec(firstTitle);
+  if(missing) return {kind:"needs_recon",recon:{status:"needs_recon",
+    missing:field([firstTitle.slice(missing[0].length),...rows.slice(1).map(r=>r.text)].join("\n"),"前置条件缺口"),
+    nextRecon:"由主控补齐缺失信息，再在本会话继续规划。"}};
+  if(refusalTitle.test(firstTitle))throw new PlannerFormatError("规划器尚未给出可实施方案");
+
+  const ready=firstReady.exec(firstTitle);
+  const headings=rows.map((r,i)=>({r,i})).filter(({r})=>r.visible&&r.level!==undefined);
+  const candidate=headings.filter(({r,i})=>i>0&&!r.example&&sectionReady.test(r.title||""));
+  let planAt=-1, planLevel=0, inline="", structured=false;
+  if(ready&&!/(?:示例|样例|模板|草案|待定|待探查|暂缓)/.test(firstTitle.slice(ready[0].length))){
+    planAt=0;planLevel=first.level||0;inline=firstTitle.slice(ready[0].length);
+  }else if(candidate.length===1&&headings.some(({i,r})=>i<candidate[0].i&&r.level!<=candidate[0].r.level!&&contextHeading.test(r.title||""))&&
+    headings.filter(({i,r})=>i<candidate[0].i&&r.level!<=candidate[0].r.level!).every(({r})=>!r.example&&contextHeading.test(r.title||""))){
+    planAt=candidate[0].i;planLevel=candidate[0].r.level!;structured=true;
   }
-  field([title.slice(ready[0].length), ...body.slice(1)].join("\n"), "实现方案");
-  return { kind:"design", design:{revision, format:"text", approach:body.join("\n").trim(), criteria} };
+  // Neither a later blocker nor an equivalent explicit refusal can be
+  // overridden by a preceding plan heading. Smaller subheadings (e.g. a
+  // scoped risk under the implementation) do not redefine the document.
+  if(headings.some(({r})=>!r.example&&(planAt<0||planLevel===0||r.level!<=planLevel)&&
+      (missingTitle.test(r.title||"")||refusalTitle.test(r.title||"")))||
+    rows.some(r=>r.visible&&!r.example&&!r.level&&!/^\s/.test(r.text)&&
+      blocksImplementation(r.text)))
+    throw new PlannerFormatError("规划器仍有前置条件缺口或拒绝，尚无可实施方案");
+
+  const checkRows=rows.map((r,i)=>({r,i,match:r.visible&&!r.example?explicitCheck.exec(r.text):null}))
+    .filter(x=>x.match&&(planAt<0||x.i>planAt));
+  const substantive=(from:number,to:number)=>rows.slice(from,to).some(r=>r.visible&&!r.example&&!r.level&&useful(r.text));
+  if(planAt<0){
+    // Compatibility for the earlier unlabeled-prose confirmation protocol:
+    // a real independent check and actual prose, no fake section headings,
+    // hidden snippets, examples, or JSON may supply the candidate.
+    const complete=first?.visible&&!first.example&&!/^\s*(?:[\[{]|\x60{3}|>|(?:示例|样例|引用|模板|例子)[：:])/.test(first.text)&&
+      headings.length===0&&checkRows.length>0&&substantive(0,rows.length);
+    if(!confirmed||!complete)throw new PlannerFormatError("需要确认上轮回复是否为完整可执行的实现方案",!!complete);
+  }else{
+    const boundary=headings.find(({r,i})=>i>planAt&&(r.level!<=planLevel||acceptanceHeading.test(r.title||"")))?.i??rows.length;
+    if(!useful(inline)&&!substantive(planAt+1,boundary))throw new PlannerFormatError("实现方案缺少有效正文");
+    if(structured){
+      const acceptance=headings.filter(({r,i})=>i>planAt&&!r.example&&acceptanceHeading.test(r.title||""));
+      const hasAcceptance=acceptance.some(({r,i})=>substantive(i+1,headings.find(x=>x.i>i&&x.r.level!<=r.level!)?.i??rows.length));
+      if(!hasAcceptance&&!checkRows.length)throw new PlannerFormatError("实现方案缺少可观察的验收标准");
+    }
+  }
+
+  const criteria:Criterion[]=[{id:"D1",basis:"implementation",decision:"核对完整实现方案中的机制与边界",acceptance:"实际实现符合方案约束"}];
+  const checkIndices=new Set<number>();
+  for(const {i,match:check} of checkRows){
+    if(!check)continue;
+    const basis=check[1]==="命令"?"verification":check[1]==="浏览器"?"browser":"artifact";
+    const acceptance=field(check[2],check[1]+"验收");
+    if(placeholder.test(acceptance))throw new PlannerFormatError(check[1]+"验收缺少有效内容");
+    const commits=basis==="artifact"?acceptance.match(/\b(?:[a-f0-9]{40}|[a-f0-9]{64})\b/ig):[undefined];
+    if(!commits)throw new PlannerFormatError("历史对象验收只接受完整提交 SHA");
+    checkIndices.add(i);
+    for(const commit of commits)criteria.push({id:"D"+(criteria.length+1),basis,decision:check[1]+"验收",acceptance,...(commit&&{commit:commit.toLowerCase()})});
+  }
+  const body=rows.filter((_r,i)=>!checkIndices.has(i)).map(r=>r.text).join("\n").trim();
+  return {kind:"design",design:{revision,format:"text",approach:planAt<0?"实现方案\n"+body:body,criteria}};
+}
+
+// Extra commentary is allowed only as a separate attestation of a complete
+// fixed candidate. It never becomes a design constraint or a check. Accept
+// conservative explanatory sentences, not another plan or a changed decision.
+function confirmationComment(raw:string,pending:string) {
+  const text=raw.trim();if(!text)return true;
+  const wrapped=/^[（(]([\s\S]+)[）)]$/.exec(text)||/^说明[：:]\s*([\s\S]+)$/.exec(text);
+  if(!wrapped||wrapped[1].length>1200||/[\r\n#\x60]/.test(wrapped[1]))return false;
+  const clauses=wrapped[1].split(/[。；;.!！]+/u).map(x=>x.trim()).filter(Boolean);
+  return !!clauses.length&&clauses.every(c=>{
+    if(/^(?:本轮|本次|此次|这次)(?:未|没有|无)(?:取得|获得|发现|收到|出现)?(?:与(?:该|原|上份|之前)方案冲突的)?新(?:回执|证据|信息|事实|材料|变化)$/u.test(c))return true;
+    if(/^(?:仅|只是|本轮仅)?确认(?:原|该|上份|此前|上一版)方案(?:[，,](?:无需|不必|不再|不)(?:重复|重新)?(?:重写|展开|输出|复述)(?:正文|方案|内容)?)?$/u.test(c))return true;
+    const inventory=/^(?:原|该|上份|此前|上一版)方案(?:已|已经)(?:完整)?(?:包含|列明|给出|说明|覆盖)([^，,：:]{1,140})[，,](?:无需|不必|不用|不再)(?:重新|重复)?(?:重写|展开|输出|复述)(?:正文|方案|内容)?$/u.exec(c);
+    // A summary of the original section types is harmless, but arbitrary
+    // invented content ("包括删除数据库") is not an attestation.
+    if(inventory)return inventory[1].split(/(?:以及|、|和|与|及)/u).every(item=>
+      /^(?:(?:[一二两三四五六七八九十\d]+)(?:项|个|条|种))?(?:现状(?:核对|分析|说明)?|事实|需求(?:核对|分析)?|目标|具体改动|改动|实施(?:步骤|方案|细节)|机制|边界|风险|约束|前置条件|变异证据|证据|回执|交付物|(?:可观察的?)?验收(?:标准|条件|说明)?|命令验收|浏览器验收|提交验收|测试(?:用例|结果)?|回归测试|验证)$/u.test(item.trim()));
+    // A reminder about the reliability of an EXISTING statement can attest
+    // it without modifying it. The quoted statement must literally exist in
+    // the candidate; no new instructions, commands, or acceptance criteria.
+    const reminder=/^(?:唯一提醒|提醒|说明)[：:]?(?:原|该|上份)?方案中的?[“"]([^”"]+)[”"](?:是|属于)(?:推断|假设|待验证项)[，,](?:须|需|应)(?:实跑)?(?:基线|测试|对应测试|相应检查|原验收|原检查|检查)(?:核实|验证|确认)?(?:并如实记录)?[，,](?:不得|不可|不能)直接当(?:作)?结论$/u.exec(c);
+    return !!reminder&&pending.includes(reminder[1]);
+  });
 }
 
 // Existing sessions can finish a structured reply in flight, including a
@@ -96,17 +252,27 @@ export function parseDesign(answer: string, revision: number): Design {
 }
 export function parsePlannerOutput(answer: string, revision: number, pending?: string): ParsedPlannerOutput {
   const text = field(answer, "规划结果");
-  if (/^采用上份方案/.test(heading(text))) {
-    // A confirmation only attests the previous candidate from this adviser thread.
-    // Never promote a two-word release request, an earlier confirmation or a blocker.
-    // Ambiguous prose can still be resubmitted with the ordinary full plan title.
-    const canonical = (s:string) => heading(s).replace(/[。.!！]$/, "").trim();
-    const ack = /^采用上份方案(?:[，,]\s*即[：:]?\s*(.+))?$/.exec(canonical(text));
-    if (!pending || !ack || /^(?:待探查|needs_recon|\[BLOCKED\]|采用上份方案)/i.test(heading(pending)) ||
-        !/^\s*(?:[-*+]\s+)?(?:\*\*)?(?:命令|浏览器|提交)验收(?:\*\*)?\s*[：:]\s*\S/m.test(pending) ||
-        (ack[1] && !canonical(pending).includes(ack[1])))
-      throw new PlannerFormatError("尚无可确认的同帧完整方案；请明确给出实现方案或待探查项");
-    return textPlan("实现方案\n" + pending, revision);
+  const [first,...comment]=text.split(/\r?\n/);
+  if(/^采用上份方案/.test(heading(first))) {
+    // The gate supplies a candidate only for an originating same-frame
+    // correction turn. Validate its complete original content, never prepend
+    // a heading to arbitrary previous prose or use the ACK as a new plan.
+    const canonical=(s:string)=>heading(s).replace(/[。.!！]$/,"").trim();
+    const ack=/^采用上份方案(?:[，,]\s*即[：:]?\s*(.+))?$/.exec(canonical(first));
+    const failure=()=>new PlannerFormatError("尚无可确认的同帧完整方案；请明确给出实现方案或待探查项");
+    if(!pending||!ack||first.includes("\x60")||!planLines(pending)[0]?.visible||/^(?:[\[{]|\x60{3}|采用上份方案)/.test(heading(pending))||
+      (ack[1]&&!planLines(pending).some(r=>r.visible&&!r.example&&canonical(r.text).includes(ack[1]))))throw failure();
+    const parsed=textPlan(pending,revision,true);
+    if(parsed.kind!=="design")throw failure();
+    if(comment.some(l=>l.trim())){
+      // An expanded ACK is only safe when the original explicitly
+      // declares a full plan on its own. Legacy bare confirmations and
+      // their exact “即…” echo remain supported without this extension.
+      let independent:ParsedPlannerOutput;
+      try{independent=textPlan(pending,revision);}catch{throw failure();}
+      if(independent.kind!=="design"||!confirmationComment(comment.join("\n"),pending))throw failure();
+    }
+    return parsed;
   }
   if (!/^(?:[\[{]|\x60\x60\x60)/.test(text) || text.startsWith("[BLOCKED]")) return textPlan(text, revision);
   const v = plannerJSON(text);
