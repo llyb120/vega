@@ -160,6 +160,41 @@ function selectedChildInstruction(text:string) {
   return /^(?:investigate|research|compare|analy[sz]e|calculate|summari[sz]e|prepare|produce|generate|write|draft|assemble|test|evaluate|design|implement|deliver)\s+\S/iu.test(en);
 }
 
+/** The explicit intent-correction UI supplies affirmative context rather
+ * than requiring a routing keyword. However, a whole-turn withdrawal, new
+ * target, status lookup or discussion must never wake the selected task. */
+export function intentCorrectionText(text:string) {
+ const raw=requestText(text);
+ if(!raw||withholdsResume(raw)||startsAnotherMatter(raw)||discussionOnly(raw)||selectedStatusInquiry(raw))return false;
+ const clauses=raw.split(/[，,。！？!?；;：:\n]+|[.]+(?=\s|$)/u).map(c=>turnDirection(c)
+   .replace(/^(?:(?:但是|但|不过|然后|再者|请(?!问)|麻烦|帮我|我想|我要求)\s*)+/u,"").trim()).filter(Boolean);
+ // The entire correction must remain about this intent. An explicit task
+ // control/approval is never an amendment, even beside a real correction.
+ if(clauses.some(c=>
+   /^(?:我)?(?:并非|不是)(?:想|要|让你|要求你?)(?:继续|执行|修改|更改|处理|启动)(?:这(?:个|项)?任务|当前任务|了|吧)?$/u.test(c)||
+   /^(?:我)?(?:另(?:外)?一(?:个|件|项)?|另(?:外)?的|还(?:有|要)(?:另)?一(?:个|件|项)?|新(?:的)?|第二(?:个|件|项))(?:任务|事项|委托|工作|项目)/u.test(c)||
+   /^(?:我)?(?:停止|暂停|撤销|撤回|取消|终止|中止|关闭)(?:一下)?(?:(?:(?:这|那)(?:个|件|项|次)?|本(?:次|项)?|当前|原(?:来)?)的?)?(?:任务|事项|工作|委托|执行)(?:吧|了|即可)?$/u.test(c)||
+   /^(?:把|将)(?:(?:(?:这|那)(?:个|件|项|次)?|本(?:次|项)?|当前|原(?:来)?)的?)?(?:任务|事项|工作|委托)(?:先|立即|直接)?(?:停止|暂停|撤销|撤回|取消|终止|中止|关闭)(?:掉|吧|了|即可)?$/u.test(c)||
+   /^(?:我)?(?:同意|批准|通过|确认|接受|拒绝|驳回|否决)(?:(?:(?:这|那)(?:个|项|次)?|本(?:次|项)?|当前|此次|该)的?)?(?:(?:任务|事项|工作|委托)的?)?(?:审批|复核|审核|验收|部分交付|未验证交付)(?:操作)?(?:通过|执行|继续|吧|了|即可)?$/u.test(c)||
+   /^(?:please\s+)?(?:(?:cancel|stop|pause|withdraw)\s+(?:(?:the|this|current|selected)\s+)*(?:task|matter|work)|(?:approve|accept|reject)\s+(?:(?:the|this|current)\s+)*(?:approval|review|partial delivery))(?:\s+please)?$/iu.test(c)||
+   /^(?:给我|帮我|请帮我|请)?(?:购买|买|支付|下单|转账|付款|汇款)(?:一|[0-9]|个|台|件|张|只|笔|这|那|\s)/u.test(c)))return false;
+ // Do not use the mere presence of a question mark as a classifier. A
+ // question followed by a real clarification (e.g. a corrected currency)
+ // is still an edit. Only turns made entirely of inquiries are refused.
+ const inquiry=(c:string)=>
+   /^(?:你好|您好|谢谢|感谢|收到|好的?|确认|同意|明白了|请问|问一下|问问|想问|知道|了解|(?:我)?(?:只(?:是)?|仅(?:仅)?)想(?:问|问一下|了解|知道))[。！!\s]*$/u.test(c)||
+   /^(?:请问)?(?:你|您|模型|系统|它)?(?:为什么|为何|怎么回事|如何理解|怎么理解|如何得出|怎么得出)/u.test(c)||
+   /^(?:(?:你|您)?(?:能否|能不能|可以|能)?(?:解释|说明)(?:一下|下)?(?:你|您|模型|系统)?(?:为什么|为何|原因|依据|理由|这样理解)|(?:我)?(?:只(?:是|想)?|仅(?:仅|是)?)(?:想|要)?(?:了解|知道|问问|问一下).*(?:为什么|为何|怎么|原因|依据|理解))/u.test(c)||
+   /^(?:(?:你|您)?(?:能否|能不能|可以|能)?(?:解释|说明)(?:一下|下)?(?:吗|么|呢|吧|就行)?|(?:你|您)?(?:怎么看|怎么想|有何看法)(?:呢|吗)?)$/u.test(c)||
+   /^(?:知道|了解|问问|问一下|告诉我|说说|讲讲).*(?:为什么|为何|怎么|原因|依据|理解)/u.test(c)||
+   /^(?:请问)?(?:你|您|模型|系统)(?:对|是|把).{0,40}?(?:怎么|如何)理解/u.test(c)||
+   /^(?:请问|你|您|我想知道|我想了解).*(?:依据|原因|理由)(?:是)?什么(?:呢|吗)?$/u.test(c)||
+   /^(?:你|您)?(?:是不是|是否)(?:理解错了|理解有误|弄错了)(?:呢|吗)?$/u.test(c)||
+   /^(?:why\b|how (?:did|do|could) (?:you|it)\b|what (?:is|was) (?:the|your) (?:basis|reason|rationale)\b|(?:could you|can you|please)\s+explain\b|I (?:only|just) want to (?:understand|know)\b)/iu.test(c)||
+   selectedStatusInquiry(c);
+ return !!clauses.length&&!clauses.every(inquiry);
+}
+
 /** The same authenticated source and whole-turn positive action gate
  * applies regardless of whether a selected-matter model proposes a resume
  * or a child task. A reference alone never authorizes an operation. */

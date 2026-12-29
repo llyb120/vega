@@ -55,6 +55,70 @@ test("real H3 matter reply uses one scoped current DM, deduplicates, declines cr
    await post(base+"/messages",request);await post(base+"/messages",request);await idle(a.session);
    const children=(await all()).filter(x=>x.parentId===a.task.id);assert.equal(children.length,i+1,JSON.stringify(await all()));assert(children.every(x=>x.matterId===a.ref.matterId));assert.equal(calls,2);assert.equal((await userRows()).filter(x=>x.clientMessageId===request.clientMessageId).length,1);
  }
+ // Current intent correction is scoped to the selected child, not the completed
+ // canonical matter anchor. Two active children in the same matter are distinct.
+ const children=(await all()).filter(x=>x.parentId===a.task.id);
+ assert.equal(children.length,2);
+ const [child,neighbor]=children;
+ const work=await store.newSession({employeeId:bot.id,ownerId:owner.id,taskId:child.id,asyncCoordinator:true});
+ const oldIntent={version:1,revision:0,at:Date.now(),goal:"错误理解：按人民币",acceptance:"核对人民币价格",counterexample:"核对错币种"};
+ const otherIntent={...oldIntent,goal:"另一项：按美元"};
+ await employee.updateTask(child.id,t=>{t.status="running";t.workSession=work.id;t.revision=0;t.requirementHistory=[oldIntent];});
+ await employee.updateTask(neighbor.id,t=>{t.status="queued";t.revision=0;t.requirementHistory=[otherIntent];});
+ employee.busy.set(child.id,{session:work.id,computer:false});
+ const intentPage=await get(base+"/active-intents",ownerHeaders);
+ const item=intentPage.cards.find((x:any)=>x.task===child.id);
+ assert(item&&item.matter.anchor===a.task.id);
+ const exact=(key:string,h=ownerHeaders)=>get(base+"/active-intents?exact="+encodeURIComponent(key),h);
+ const detail=(await exact(item.key)).card;
+ assert.equal(detail.canCorrect,true);assert.equal(detail.correctionRevision,0);
+ const correction={key:detail.key,slot:detail.slot,task:detail.task,matterId:detail.matter.id,anchorTaskId:detail.matter.anchor,
+   revision:detail.correctionRevision,fence:detail.correctionFence,text:"你为什么这样理解？这里按港币而非人民币",clientMessageId:"intent-correction-http-0001"};
+ const correct=base+"/active-intents/correct";
+ const before=(await all()).length,priorRounds=rounds;
+ const messageCount=(await userRows()).length;
+ const notCorrections=[
+  "好的，先放一放","不要动这个项目","还有一件事，查一下退款情况","给我买一台电脑。","停止任务","批准当前审批",
+  // The explicit correction button identifies a destination but does not
+  // convert a pure question or an approval/withdrawal/other task into editing.
+  "你为什么这样理解？","我只是想了解为什么这样","你能解释一下为什么吗？","请问你这样理解的依据是什么？","你为什么这样理解？能解释一下吗？","我想知道为什么","请问：为什么这么理解？","我只是想了解，不是让你修改","What is the basis of your interpretation?",
+  "同意本次审批","同意当前的审批","我批准当前复核","批准这个任务的审批","同意当前事项的审批","拒绝该任务的复核","这里按港币，另一个任务请查退款","另一个任务请查退款","还有一个任务请查退款",
+  "撤销当前任务","请撤回本次事项","把当前任务取消掉","先改为港币，然后取消当前任务","I only want to understand why.",
+ ];
+ for(const [index,text] of notCorrections.entries())
+  await post(correct,{...correction,text,clientMessageId:"intent-no-action-"+String(index).padStart(4,"0")},400,ownerHeaders);
+ assert.equal((await employee.findTask(child.id))?.revision,0);
+ assert.equal((await userRows()).length,messageCount,"invalid correction text never becomes a real user amendment");
+ await post(correct,{...correction,task:neighbor.id},409,ownerHeaders);
+ await Promise.all([post(correct,correction,200,ownerHeaders),post(correct,correction,200,ownerHeaders)]);
+ const changed=(await employee.findTask(child.id))!;
+ assert.equal(changed.workSession,work.id);assert.equal(changed.revision,1);assert.equal(changed.lastSupplement,correction.text);assert(changed.supplementPending);
+ assert.equal((await employee.findTask(neighbor.id))?.revision,0);assert.equal((await employee.findTask(a.task.id))?.status,"done");
+ assert.equal((await all()).length,before);assert.equal(rounds,priorRounds);
+ const correctedRows=(await userRows()).filter(x=>x.clientMessageId===correction.clientMessageId);
+ assert.equal(correctedRows.length,1);assert.equal(correctedRows[0].text,correction.text);assert.equal(correctedRows[0].taskRefs?.[0].id,child.id);assert(correctedRows[0].taskControlEcho);
+ const correctionTimeline=(await feed(a.task.id)).cards;
+ assert(correctionTimeline.some((c:any)=>c.kind==="clarification"&&c.text===correction.text),"original correction becomes the actual matter clarification");
+
+ assert(!(await get(base+"/active-intents",ownerHeaders)).cards.some((x:any)=>x.task===child.id));
+ await post(correct,{...correction,clientMessageId:"intent-correction-http-stale"},409,ownerHeaders);
+ await post(correct,{...correction,text:"不应改写",clientMessageId:correction.clientMessageId},409,ownerHeaders);
+ // Host accepts the new understanding later; previous version is retained, read-only.
+ const revised={...oldIntent,version:2,revision:1,at:oldIntent.at+1,goal:"按港币",acceptance:"核对港币价格"};
+ await employee.updateTask(child.id,t=>{t.supplementPending=false;t.requirementHistory=[oldIntent,revised];});
+ const next=(await get(base+"/active-intents",ownerHeaders)).cards.find((x:any)=>x.task===child.id);
+ assert(next&&next.key!==item.key&&next.slot===item.slot);
+ const past=(await exact(item.key)).card;assert.equal(past.current,false);assert(!past.canCorrect);
+ const fresh=(await exact(next.key)).card;assert(fresh.canCorrect&&fresh.correctionRevision===1);
+ const later={...correction,key:fresh.key,revision:1,fence:fresh.correctionFence,clientMessageId:"intent-correction-http-0002"};
+ const replaced=await store.newSession({employeeId:bot.id,ownerId:owner.id,taskId:child.id,asyncCoordinator:true});
+ await employee.updateTask(child.id,t=>{t.workSession=replaced.id;});
+ await post(correct,later,409,ownerHeaders);
+ await employee.updateTask(child.id,t=>{t.workSession=work.id;});
+ await employee.updateTask(child.id,t=>{t.status="approval";t.approval="必须另行处理";});
+ await post(correct,later,409,ownerHeaders);
+ await employee.updateTask(child.id,t=>{t.status="done";});employee.busy.delete(child.id);
+ await post(correct,later,409,ownerHeaders);
  const count=(await all()).length;
  for(const [i,parent] of [b.task.id,undefined].entries()){
   let calls=0;engine.providers.chat=async()=>calls++?{role:"assistant",text:"目标不符，未派出。"}:propose("wrong-"+i,"错误事项不应执行",parent);
@@ -76,9 +140,23 @@ test("real H3 matter reply uses one scoped current DM, deduplicates, declines cr
  assert.equal((await feed(member.task.id,aliceHeaders)).canReply,true);
  assert.equal((await feed(b.task.id,aliceHeaders)).canReply,false);
  await post(base+"/messages",{text:"跨对话",matterReply:b.ref,clientMessageId:"matter-cross-actor-0001"},409,aliceHeaders);
- const viewerHeaders=await login("reply-viewer");assert.equal((await feed(member.task.id,viewerHeaders)).canReply,false);await post(base+"/messages",{text:"只读",matterReply:member.ref,clientMessageId:"matter-readonly-reply-01"},403,viewerHeaders);
+ await employee.updateTask(member.task.id,t=>{t.status="queued";t.revision=0;t.requirementHistory=[{...oldIntent,at:Date.now()}];});
+ const sharedItem=(await get(base+"/active-intents",aliceHeaders)).cards.find((x:any)=>x.task===member.task.id);
+ assert(sharedItem);const sharedExact=(await exact(sharedItem.key,aliceHeaders)).card;assert(sharedExact.canCorrect);
+ const sharedRef={key:sharedExact.key,slot:sharedExact.slot,task:sharedExact.task,matterId:sharedExact.matter.id,anchorTaskId:sharedExact.matter.anchor,revision:sharedExact.correctionRevision,fence:sharedExact.correctionFence,text:"改用港币",clientMessageId:"shared-intent-correction-01"};
+ assert(!(await exact(sharedItem.key,ownerHeaders)).card.canCorrect,"owner is not the original actor in another DM");
+ await post(correct,sharedRef,409,ownerHeaders);
+ await post("/employees/"+other.id+"/active-intents/correct",sharedRef,409,ownerHeaders);
+ const viewerHeaders=await login("reply-viewer");
+ assert(!(await exact(sharedItem.key,viewerHeaders)).card.canCorrect);
+ await post(correct,sharedRef,403,viewerHeaders);
+ await post(correct,sharedRef,200,aliceHeaders);
+ assert.equal((await employee.findTask(member.task.id))?.lastSupplement,sharedRef.text);
+ await employee.updateTask(member.task.id,t=>{t.status="done";t.supplementPending=false;});
+ assert.equal((await feed(member.task.id,viewerHeaders)).canReply,false);await post(base+"/messages",{text:"只读",matterReply:member.ref,clientMessageId:"matter-readonly-reply-01"},403,viewerHeaders);
  let revokedCalls=0;engine.providers.chat=async()=>{if(revokedCalls++)return {role:"assistant",text:"权限已变。"};await post(base+"/sharing",{userId:alice.id,access:"revoked"},200,ownerHeaders);return propose("revoked-during","不应派出",member.task.id);};
  await post(base+"/messages",{text:"继续成员事项",matterReply:member.ref,clientMessageId:"matter-revoke-during-01"},200,aliceHeaders);await idle(member.session);assert(!(await all()).some(x=>x.parentId===member.task.id));
+ await post(correct,{...sharedRef,clientMessageId:"shared-intent-correction-revoked"},404,aliceHeaders);
  await post(base+"/messages",{text:"已撤权",matterReply:member.ref,clientMessageId:"matter-revoked-0001"},404,aliceHeaders);
  // Existing plain chat/request routing has not acquired extra calls for root creation.
  assert.equal(rounds,6);

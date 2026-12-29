@@ -6,12 +6,13 @@ import type {Store} from "./store";
 import type {Task} from "./employee";
 import {HistoryCatalog,activeHistory} from "./historical-matters";
 import {effectiveIntent,validIntent,intentId,intentDetail,type RequirementVersion} from "./matter-intent-projection";
-import {memberKey,currentMatterReply,type MatterRecord} from "./matters";
+import {memberKey,currentMatterReply,registeredMatter,type MatterRecord} from "./matters";
 import {readRsiMatterGrant,rsiPresentationOrigin,validRsiCadenceRevision,type RsiMatterGrant} from "./rsi-matter";
 import {contextRsiInterval,currentRsiPlan} from "./rsi";
-import {taskTagFields} from "./bot-sharing";
+import {taskTagFields,taskCreator,taskDialogSource,historyPublicationGrant,getShare} from "./bot-sharing";
 import {modelHistoryMessage} from "./retired-task-history";
 import {RETIRED_TASK_HISTORY} from "./retired-task-history";
+import {alignmentEnabled} from "./requirement-alignment";
 import type {ReadView} from "./matter-outcomes";
 const digest=(x:unknown)=>createHash("sha256").update(JSON.stringify(x)).digest("hex");
 const order=(n:number)=>String(n).padStart(16,"0");
@@ -21,7 +22,8 @@ const exactPattern=/^[A-Za-z0-9_-]{1,684}\.[a-f0-9]{64}$/;
 type Position={at:number;seq:number};
 type CandidateRow={id:string;seq:number;intent_at?:number};
 type Ref={kind:string;task:string;src:string;member:string;binding?:string;at:number;seq:number;privateIntent?:boolean};
-type Card={key:string;slot:string;at:number;task:string;taskTitle:string;tag?:string;status:string;matter:{id:string;anchor:string;title:string};version:number;current:boolean;title:string;text:string;detail?:string;intentFields?:{label:string;value:string}[];older?:string;newer?:string;legacy?:true};
+export type ActiveIntentCorrectionRef={key:string;slot:string;task:string;matterId:string;anchorTaskId:string;revision:number;fence:string};
+type Card={key:string;slot:string;at:number;task:string;taskTitle:string;tag?:string;status:string;matter:{id:string;anchor:string;title:string};version:number;current:boolean;rsiGrant?:true;title:string;text:string;detail?:string;intentFields?:{label:string;value:string}[];older?:string;newer?:string;legacy?:true};
 type CatalogueScope=NonNullable<Awaited<ReturnType<HistoryCatalog["activeIntentScope"]>>>;
 type Projected={current:Card;versions:Card[];pos:Position};
 function keyFor(e:string,t:Task,s:CatalogueScope,v:RequirementVersion){
@@ -100,7 +102,7 @@ async function projectOwnerGrant(store:Store,e:string,owner:string,view:ReadView
  const cadence=t.rsi.cadence,interval=contextRsiInterval(t);
  const key=Buffer.from(t.id).toString("base64url")+"."+(cadence?digest([slot,cadence.revision]):slot);
  const card:Card={key,slot,at:t.createdAt,task:t.id,taskTitle:matter.title,...taskTagFields(t,view.share),status:t.status,matter:{id:matter.id,anchor:matter.anchorTaskId||matter.rootTaskId,title:matter.title},
-  version:1+(cadence?.revision??0),current:true,title:t.text,text:interval?"每批完成后，等 "+interval+" 分钟再检查":"由你委托，持续跟进",...(full&&{detail:t.text,...(interval&&{intentFields:[{label:"当前复扫周期",value:interval+" 分钟"}]})})};
+  version:1+(cadence?.revision??0),current:true,rsiGrant:true,title:t.text,text:interval?"每批完成后，等 "+interval+" 分钟再检查":"由你委托，持续跟进",...(full&&{detail:t.text,...(interval&&{intentFields:[{label:"当前复扫周期",value:interval+" 分钟"}]})})};
  return {current:card,versions:[card],pos:{at:t.createdAt,seq:Number(row.seq)}};
 }
 async function projectTask(store:Store,e:string,owner:string,view:ReadView,catalog:HistoryCatalog,row:{id:string;seq:number},t:Task,full:boolean):Promise<Projected|undefined>{
@@ -176,6 +178,44 @@ export async function currentWorkspaceIntent(store:Store,e:string,owner:string,v
  // within the caller's explicit write transaction.
  const final=await fence(store,e,owner,view,[first],true);
  return final.valid[0]?.current;
+}
+/** Corrections belong to the *source task* of the exact accepted intent, not
+ * the matter's canonical anchor (which may already be completed). Do not
+ * grant an operation from the read-side card or from a matching title. */
+export async function intentCorrectionAudience(store:Store,e:string,owner:string,actor:string,dialog:string){
+ const profile=e==="default"?await store.get<any>("employee",null):await store.object<any>("employee",e);
+ if(!profile||profile.ownerId!==owner||!alignmentEnabled(profile))return;
+ const share=await getShare(store,profile),mine=owner===actor;
+ if((mine?profile.chatSession:share?.members.find(x=>x.userId===actor&&x.access==="use")?.session)!==dialog)return;
+ const session=await store.session(dialog).catch(()=>undefined);
+ if(!session||session.employeeId!==e||session.ownerId!==owner||(session.botUserId||session.ownerId)!==actor||session.taskId||session.groupId||session.phaseRole)return;
+ const grant=await historyPublicationGrant(store,e,owner,actor,dialog);
+ if(!grant)return;
+ return {profile,view:{user:actor,mine,writable:true,alignment:true,share,grant} satisfies ReadView};
+}
+export async function currentIntentCorrection(store:Store,e:string,owner:string,actor:string,dialog:string,ref:Omit<ActiveIntentCorrectionRef,"revision"|"fence">&{revision?:number;fence?:string}){
+ const audience=await intentCorrectionAudience(store,e,owner,actor,dialog);
+ if(!audience)return;
+ const found=await store.employeeTask(ref.task),t=found?.task as Task|undefined;
+ if(!t||found?.employee!==e||taskCreator(t,owner)!==actor||t.rsi||t.group||t.silent||t.schedule||t.scheduleTemplateId||t.spawnedFromScheduleTemplateId||t.novaTaken||t.novaVerify||t.owner?.token||t.dutyId||t.fromDuty||t.waitingAssist||t.reviewHold||t.approval||
+    !["queued","running","recovering","deferred","waiting"].includes(t.status)||t.supplementPending||ref.revision!==undefined&&ref.revision!==(t.revision||0))return;
+ if(t.status==="running"&&!t.workSession)return;
+ if(t.workSession){
+  const work=await store.session(t.workSession).catch(()=>undefined);
+  if(!work||work.employeeId!==e||work.ownerId!==owner||work.taskId!==t.id||work.phaseRole||work.phaseParent)return;
+ }
+ const origin=await taskDialogSource(store,audience.profile,t);
+ if(origin?.session!==dialog||origin.userId!==actor)return;
+ const matter=await registeredMatter(store,e,owner,t);
+ if(matter?.id!==ref.matterId||matter.scope.kind!=="dm"||matter.scope.actorId!==actor||matter.scope.dialogId!==dialog||(matter.anchorTaskId||matter.rootTaskId)!==ref.anchorTaskId)return;
+ const card=await currentWorkspaceIntent(store,e,owner,audience.view,t.id);
+ if(!card||card.legacy||card.key!==ref.key||card.slot!==ref.slot||card.matter.id!==ref.matterId||card.matter.anchor!==ref.anchorTaskId)return;
+ // The displayed key identifies the accepted understanding; add a separate
+ // fence for a work-session replacement, same-version revision bump, or
+ // revoked/re-created DM grant. An out-of-date client must reselect.
+ const fence=digest([e,owner,actor,dialog,card.key,card.slot,t.revision||0,t.workSession||null,audience.view.grant]);
+ if(ref.fence!==undefined&&ref.fence!==fence)return;
+ return {revision:t.revision||0,fence};
 }
 export class ActiveIntentChanged extends Error{constructor(){super("Active intent changed; refresh");}}
 export class InvalidActiveIntentCursor extends Error{constructor(){super("Invalid active intent cursor");}}

@@ -82,6 +82,23 @@ test("grounded native amendments preserve the current worker and matter",{timeou
      const rev=current.revision;await post(url,{text,clientMessageId:"live-amendment-addition-"+i,...opt});await settle(first.id);assert.equal((await employee.findTask(initial.id))?.revision,rev);
    }
    assert.equal(frames.length,1,"no change to the in-flight provider turn or extra classifier call");
+   // Actual in-flight provider: explicit current-intent selection needs no
+   // positive routing keyword or model dispatch. The host's real accepted
+   // understanding is prepared in this deterministic provider fixture.
+   if(sample===samples[0]){
+    const before=await employee.findTask(initial.id);assert(before);
+    await employee.updateTask(initial.id,t=>{t.supplementPending=false;t.requirementHistory=[{version:1,revision:t.revision||0,at:Date.now(),goal:"按人民币统计",acceptance:"核对金额",counterexample:"币种错误"}];});
+    const base="/employees/"+bot.id,read=async(path:string)=>{const res=await fetch(origin+"/api"+path,{headers});assert.equal(res.status,200);return await res.json() as any;};
+    const card=(await read(base+"/active-intents")).cards.find((c:any)=>c.task===initial.id);
+    assert(card);const exact=(await read(base+"/active-intents?exact="+encodeURIComponent(card.key))).card;
+    assert(exact.canCorrect);
+    const text="不要用人民币，要用港币",dmBefore=dm,steers=engine.active.get(ws)?.steer.length||0;
+    await post(base+"/active-intents/correct",{key:exact.key,slot:exact.slot,task:exact.task,matterId:exact.matter.id,anchorTaskId:exact.matter.anchor,
+      revision:exact.correctionRevision,fence:exact.correctionFence,text,clientMessageId:"intent-live-direct-correction-01"});
+    const changed=await employee.findTask(initial.id);assert.equal(changed?.workSession,ws);assert.equal(changed?.revision,(before.revision||0)+1);assert.equal(changed?.lastSupplement,text);
+    assert.equal(dm,dmBefore);assert.equal(workers,1);assert.equal(engine.active.get(ws)?.steer.length,steers+1);assert.equal(engine.active.get(ws)?.steer.at(-1)?.text,text);
+   }
+
    // A provider-proposed resume is NOT evidence of continuation. Even with
    // only one active task and a fresh prior focus, independent work, denial
    // and chat cannot alter it. Re-ground the preceding user turn each time
