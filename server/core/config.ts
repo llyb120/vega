@@ -4,7 +4,7 @@ import { assert, expand, httpURL, object, clone } from "./util";
 import { validateMcpServer } from "../../shared/mcp-config";
 import { modelContext, validateChatContextBudget, validateContextRules } from "../../shared/context-rules";
 import { normalizeModelCost, validateModelCost } from "../../shared/model-cost";
-import { resolveEffectiveModelVariants, validateReasoningEfforts } from "../../shared/reasoning-efforts";
+import { effortPermitted, resolveEffectiveModelVariants, supportsImplicitEpic, validateReasoningEfforts } from "../../shared/reasoning-efforts";
 import {
   SCHEDULER_SCENE_KEYS,
   isRetiredDeliveryReviewScene,
@@ -312,6 +312,7 @@ export function modelEntries(models: Obj, prefix = ""): Record<string, Obj> {
         "limit",
         "options",
         "variants",
+        "effortCapability",
         "reasoningEfforts",
         "reasoningEffortOverride",
         "contextWindow",
@@ -465,13 +466,10 @@ export function resolveModel(
   const modelId = String(m.localModel || key);
   const resolvedVariants = resolveEffectiveModelVariants(m);
   const effectiveVariants = resolvedVariants.variants;
-  const manualEffortsActive =
-    resolvedVariants.source === "manual_fallback" ||
-    resolvedVariants.source === "manual_override";
+  const manualEffortsActive = Object.keys(effectiveVariants).length > 0 && (
+    resolvedVariants.source === "manual_fallback" || resolvedVariants.source === "manual_override");
   const epic =
-    !m.reasoningEffortOverride &&
-    variant === "niu-m" &&
-    isDeepseekFlash(modelId);
+    variant === "niu-m" && supportsImplicitEpic(m, modelId);
   assert(
     !variant || effectiveVariants[variant] || epic,
     `Variant not configured: ${variant}`,
@@ -490,6 +488,24 @@ export function resolveModel(
     ...object(effectiveVariants[variant || ""]),
     ...(epic && !effectiveVariants["niu-m"] ? { reasoningEffort: "max" } : {}),
   } as Record<string, any>;
+  // Defaults can be set at provider, model or variant level. Apply exact SKU ceilings
+  // after their merge and before any protocol-specific translation, including direct SDK paths.
+  if (m.effortCapability?.sku === modelId) {
+    // A concrete user selection wins even over a different, otherwise allowed
+    // provider default written in another protocol's spelling.
+    if (variant && typeof opts.reasoningEffort === "string") {
+      delete opts.reasoning_effort;
+      if (opts.reasoning && typeof opts.reasoning === "object" && "effort" in opts.reasoning) {
+        opts.reasoning = {...opts.reasoning}; delete opts.reasoning.effort;
+      }
+    }
+    for (const name of ["reasoningEffort","reasoning_effort"]) {
+      if (opts[name] != null && !effortPermitted(m,opts[name])) delete opts[name];
+    }
+    if (opts.reasoning?.effort != null && !effortPermitted(m,opts.reasoning.effort)) {
+      opts.reasoning = {...opts.reasoning}; delete opts.reasoning.effort;
+    }
+  }
   const rawApi =
     m.api ||
     p.api ||
@@ -760,13 +776,14 @@ export function wireOptions(m: Model) {
       clear_thinking: m.options.clearThinking,
     };
   const format = m.options.thinkingFormat,
-    effort = opts.reasoning_effort || opts.reasoning?.effort,
+    requestedEffort = opts.reasoning_effort || opts.reasoning?.effort,
+    effort = m.options.supportsReasoningEffort === false ? undefined : requestedEffort,
     disabled =
-      ["none", "off"].includes(effort) &&
+      ["none", "off"].includes(requestedEffort) &&
       m.options.supportsThinkingToggle !== false;
-  if (effort && m.options.supportsReasoningEffort === false) {
+  if (m.options.supportsReasoningEffort === false) {
     delete opts.reasoning_effort;
-    if (opts.reasoning) delete opts.reasoning.effort;
+    if (opts.reasoning) { opts.reasoning = {...opts.reasoning}; delete opts.reasoning.effort; }
   }
   if (["deepseek", "zai", "moonshot", "volcengine"].includes(format)) {
     opts.thinking = {
