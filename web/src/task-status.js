@@ -16,6 +16,7 @@ export const TASK_LABELS = {
   cancelled: "已取消",
   sealed: "已封存",
   deleted: "已删除",
+  unavailable: "状态待确认",
   pending: "待执行",
   in_progress: "进行中",
   completed: "已完成",

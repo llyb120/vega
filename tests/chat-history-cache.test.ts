@@ -37,6 +37,39 @@ test("a missing task's original step artifact is fetched one message at a time, 
   await assert.rejects(loadStepOutput(async () => ({ messages: [{ seq: 4, tasks: [{ id: "other-task" }], stepOutput: output }] }), "/employees/a/chat", 4, "", expected), /原产物已变化/);
 });
 
+test("a cached DM window revalidates missing task metadata on the exact authorized page; plain chat stays incremental", async () => {
+  const paths: string[] = [], rows=[{...message(1),topicTaskId:"run-1"},message(2)], cache=cacheFixture(rows);
+  const messages={value:[] as any[]};
+  const history=createChatHistory({api:async(path:string)=>{paths.push(path);return {session:{id:"chat-a"},messages:rows,lastSeq:2};},
+    path:()=>"/employees/a/chat",messages,running:{value:false},hasMore:{value:false},cache,
+    needsTaskMeta:(saved:any[])=>saved.some(row=>row.topicTaskId==="run-1")});
+  let showedCache=false;
+  await history.load(()=>{showedCache=messages.value[0]?.topicTaskId==="run-1";});
+  assert(showedCache);
+  assert.deepEqual(paths,["/employees/a/chat?limit=60"],"empty after=2 cannot restore metadata for seq 1");
+});
+
+test("an obsolete DM page cannot publish task status, titles, or permission decisions after reset", async () => {
+  for (const late of ["deleted", "403", "running"]) {
+    let resolve!: (v:any)=>void, reject!: (e:any)=>void, current="old";
+    const facts:string[]=[], denied:number[]=[], reset:number[]=[];
+    const history = createChatHistory({
+      api: () => current === "old" ? new Promise((r,j) => {resolve=r; reject=j;}) :
+        Promise.resolve({session:{id:"new"}, messages:[message(1)], taskStatus:{r:"running"}, lastSeq:1}),
+      path:()=>"/employees/e/chat",messages:{value:[]},running:{value:false},hasMore:{value:false},
+      onVerifiedPage:(p:any)=>facts.push(p.session.id+":"+p.taskStatus.r),
+      onReset:()=>reset.push(1),onDenied:(e:any)=>denied.push(e.status)
+    });
+    const stale=history.load().catch(()=>{});
+    await tick();
+    current="new"; history.resetForDialog("new");
+    if(late==="403")reject(Object.assign(Error("obsolete denied"),{status:403}));
+    else resolve({session:{id:"old"},messages:[message(1)],taskStatus:{r:late},taskMeta:{r:{title:"obsolete"}}});
+    await stale; await history.load();
+    assert.deepEqual(facts,["new:running"]);assert.deepEqual(denied,[]);assert.equal(reset.length,1);
+  }
+});
+
 test("cached messages render before network resolution and opening requests only newer sequences", async () => {
   let release!: (value: any) => void;
   const paths: string[] = [], cached: any[] = [];

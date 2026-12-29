@@ -8,7 +8,7 @@ import { deliveryQualityLabel, isPartialDelivery, planStepGateLabel, taskLabel }
 
 const source = readFileSync("web/src/ChatMessage.vue", "utf8");
 
-test("task cards use current status, mark confirmed missing tasks deleted, and do not mark unloaded lists", () => {
+test("task cards use current status, only use deleted for an explicit deletion, never a partial or unloaded list", () => {
   const code = source.match(/const statusOf = .*;/)![0];
   const props: any = { taskStatus: {}, tasks: undefined };
   const statusOf = vm.runInNewContext(code + "\nstatusOf", { props });
@@ -19,12 +19,12 @@ test("task cards use current status, mark confirmed missing tasks deleted, and d
   assert.equal(statusOf(task), "running");
   props.tasks = [];
   props.taskStatus = {};
-  assert.equal(statusOf(task), "deleted");
+  assert.equal(statusOf(task), "unavailable", "a loaded employee list is still filtered and paginated");
   props.tasks = undefined;
   props.taskStatus = { t1: "deleted" };
   assert.equal(statusOf(task), "deleted", "group status is supplied by the server");
   assert.equal(taskLabel("deleted"), "已删除");
-  assert.match(source, /:disabled="statusOf\(task\) === 'deleted'"/);
+  assert.match(source, /:disabled="taskLinkUnavailable\(statusOf\(task\)\)"/);
   assert.match(source, /任务已删除：/);
   assert.match(readFileSync("web/src/App.vue", "utf8"), /canManage: false, tasks: undefined/, "a placeholder is not a loaded empty list");
 });

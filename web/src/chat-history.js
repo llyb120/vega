@@ -43,9 +43,9 @@ export function mergeMessages(current, incoming) {
 }
 
 /**
- * @param {{ api: Function, path: () => string, messages: {value:any[]}, running: {value:boolean}, hasMore: {value:boolean}, moodWeather?: {value:string}, pageSize?: number, cache?: any }} options
+ * @param {{ api: Function, path: () => string, messages: {value:any[]}, running: {value:boolean}, hasMore: {value:boolean}, moodWeather?: {value:string}, pageSize?: number, cache?: any, needsTaskMeta?: (rows:any[])=>boolean, onVerifiedPage?: (page:any)=>void, onReset?: ()=>void, onDenied?: (error:any)=>void }} options
  */
-export function createChatHistory({ api, path, messages, running, hasMore, moodWeather, pageSize = CHAT_PAGE_SIZE, cache }) {
+export function createChatHistory({ api, path, messages, running, hasMore, moodWeather, pageSize = CHAT_PAGE_SIZE, cache, needsTaskMeta, onVerifiedPage, onReset, onDenied }) {
   let session = "", stream = 0, queue = Promise.resolve(), generation = 0, disposed = false;
   let olderRequest, historyEpoch = 0, verified = false, updateRev = 0;
   let controller = new AbortController();
@@ -55,7 +55,7 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
   const lastSeq = () => messages.value.at(-1)?.seq ?? 0;
   const valid = (current) => !disposed && current === generation && (!cache || cache.valid());
   const contiguous = (rows) => rows.every((row, i) => i === 0 || row.seq === rows[i - 1].seq + 1);
-  function reset() { historyEpoch++; verified = false; updateRev = 0; session = ""; messages.value = []; hasMore.value = false; running.value = false; if (moodWeather) moodWeather.value = ""; }
+  function reset() { onReset?.(); historyEpoch++; verified = false; updateRev = 0; session = ""; messages.value = []; hasMore.value = false; running.value = false; if (moodWeather) moodWeather.value = ""; }
   function resetForDialog(nextSession) {
     reset(); generation++; pendingNewer = null; activeNewer = null;
     controller.abort(); controller = new AbortController();
@@ -69,7 +69,7 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     try { return await api(url, "GET", undefined, { signal: controller.signal }); }
     catch (error) {
       if (valid(current) && [401, 403, 404].includes(error.status)) {
-        invalidateAccess();
+        if (onDenied) onDenied(error); else invalidateAccess();
       }
       throw error;
     }
@@ -89,6 +89,7 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     if (!valid(current)) return [];
     session = result.session?.id || "";
     verified = true;
+    onVerifiedPage?.(result);
     updateRev = Number.isSafeInteger(result.updateRev) ? Math.max(0, result.updateRev) : 0;
     messages.value = result.messages;
     hasMore.value = !!result.hasMore;
@@ -108,6 +109,7 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     if (!valid(current)) return [];
     if (changed(result, cursor)) { const added = await replaceHistory(result); apply?.(added); return added; }
     verified = true;
+    onVerifiedPage?.(result);
     if (Number.isSafeInteger(result.updateRev)) updateRev = Math.max(updateRev, result.updateRev);
     const tail = lastSeq();
     const added = result.messages.filter((message) => message.seq > tail);
@@ -162,7 +164,7 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     const runApply = (fn) => (typeof applyWrap === "function" ? applyWrap(fn) : fn());
     const saved = await cache?.read(first, pageSize);
     if (!valid(current) || epoch !== historyEpoch) return [];
-    if (saved?.session === session && saved.messages.at(-1)?.seq === first - 1 && contiguous(saved.messages)) {
+    if (saved?.session === session && saved.messages.at(-1)?.seq === first - 1 && contiguous(saved.messages) && !needsTaskMeta?.(saved.messages)) {
       await runApply(() => {
         messages.value = mergeMessages(saved.messages, messages.value);
         hasMore.value = saved.messages[0].seq > 1;
@@ -172,6 +174,7 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
     const result = await request(`${path()}?before=${first}&limit=${pageSize}`, current);
     if (!valid(current) || epoch !== historyEpoch || messages.value[0]?.seq !== first) return [];
     if (changed(result, cursor)) return enqueue(() => valid(current) && epoch === historyEpoch ? replaceHistory(result) : []);
+    onVerifiedPage?.(result);
     await runApply(() => {
       messages.value = mergeMessages(result.messages, messages.value);
       hasMore.value = !!result.hasMore;
@@ -205,7 +208,9 @@ export function createChatHistory({ api, path, messages, running, hasMore, moodW
           hasMore.value = saved.messages[0].seq > 1;
           await onCached?.();
           if (!valid(current)) return [];
-          return fetchNewer();
+          // The IDB stores messages, not the server's task map. A delta
+          // without new messages cannot validate those old references.
+          return needsTaskMeta?.(saved.messages) ? fetchLatest() : fetchNewer();
         }
         return fetchLatest();
       });

@@ -2097,7 +2097,7 @@ export default defineEventHandler(async (event) => {
           ].filter((id: unknown): id is string => typeof id === "string" && !!id)),
         ];
         const { taskStatus, taskMeta } = referencedTaskIds.length
-          ? await employee.taskInfoMap(referencedTaskIds)
+          ? await employee.taskInfoMap(referencedTaskIds, access.mine)
           : { taskStatus: {}, taskMeta: {} };
         const isAdmin = access.mine && user.role === "admin";
         let rawMessages = fullExport ? history.messages : (await chatVersionIndex(store, session.id, history.messages, scoped)).map(slimMessage);

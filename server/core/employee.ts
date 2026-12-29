@@ -4555,8 +4555,8 @@ export class Employee {
     const { taskStatus } = await this.taskInfoMap(ids);
     return taskStatus;
   }
-  /** Batch task status + compact topic metadata scoped to this employee in a single DB query (SQLite + MySQL safe). */
-  async taskInfoMap(ids: string[]): Promise<{
+  /** Batch live status + compact metadata; optionally check exact owner-visible soft-removal IDs (SQLite + MySQL safe). */
+  async taskInfoMap(ids: string[], includeDeleted = false): Promise<{
     taskStatus: Record<string, string>;
     taskMeta: Record<string, { id: string; title: string; status: string; chainId?: string; chainSeq?: number }>;
   }> {
@@ -4574,6 +4574,16 @@ export class Employee {
           ...(entry.task.chainId ? { chainId: entry.task.chainId } : {}),
           ...(typeof entry.task.chainSeq === "number" ? { chainSeq: entry.task.chainSeq } : {}),
         };
+      }
+    }
+    // Only a same-employee soft-removal record proves deletion. Never return
+    // private archive contents (or look up tombstones for shared viewers).
+    if (includeDeleted) {
+      const missing = [...new Set(ids.filter(id => id && !found.has(id)))];
+      for (let i = 0; i < missing.length; i += 200) {
+        const chunk = missing.slice(i,i+200);
+        const rows = await this.store.all(`SELECT id FROM objects WHERE kind=? AND id IN (${chunk.map(()=>"?").join(",")})`,deletedTasks(this.employeeId),...chunk);
+        for (const row of rows) taskStatus[row.id] = "deleted";
       }
     }
     return { taskStatus, taskMeta };

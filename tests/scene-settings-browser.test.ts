@@ -7,7 +7,7 @@ import vue from "@vitejs/plugin-vue";
 
 import { browserFixtureResult } from "./browser-fixture-result";
 
-test("scene model search and deleted task cards work in the rendered UI", { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 60000 }, async () => {
+test("scene model search and authoritative task-card status work in the rendered UI", { skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 60000 }, async () => {
   const root = process.cwd(), temp = join(root, ".tmp");
   await mkdir(temp, { recursive: true });
   const dir = await mkdtemp(join(temp, "scene-picker-"));
@@ -172,16 +172,26 @@ test("scene model search and deleted task cards work in the rendered UI", { skip
         job.canControl = true; job.status = 'done'; await nextTick();
         check(!panel.querySelector('.correct'),'completed work is frozen');
         const data = reactive({ tasks: undefined, taskStatus: {}, message: { role: 'assistant', text: 'result', tasks: [{ id: 't1', title: 'task', status: 'waiting' }] } });
-        createApp({ render: () => h(ChatMessage, { ...data, name: 'bot', employeeId: 'e1' }) }).use(vaporInteropPlugin).mount('#chat');
+        const opened = [];
+        createApp({ render: () => h(ChatMessage, { ...data, name: 'bot', employeeId: 'e1', onTask: id => opened.push(id) }) }).use(vaporInteropPlugin).mount('#chat');
         await nextTick();
         let task = document.querySelector('.chat-task-link');
         check(!task.disabled && task.textContent.includes('待补充信息'), 'unloaded tasks keep the snapshot');
         data.tasks = []; await nextTick();
         task = document.querySelector('.chat-task-link');
-        check(task.disabled && task.textContent.includes('已删除'), 'a missing loaded task is marked deleted and disabled');
+        check(task.disabled && task.textContent.includes('状态待确认') && !task.textContent.includes('已删除') && task.getAttribute('aria-label').includes('任务状态待确认'), 'a filtered loaded list cannot prove deletion; unresolved task is disabled');
+        task.click(); await nextTick();
+        check(opened.length === 0, 'an unresolved task cannot open an unconfirmed reference');
+        data.taskStatus = { t1: 'deleted' }; await nextTick();
+        task = document.querySelector('.chat-task-link');
+        check(task.disabled && task.textContent.includes('已删除') && !task.textContent.includes('状态待确认') && task.getAttribute('aria-label').includes('任务已删除'), 'only explicit deletion status marks the card deleted');
+        task.click(); await nextTick();
+        check(opened.length === 0, 'a confirmed deleted task cannot be opened');
         data.tasks = undefined; data.taskStatus = { t1: 'running' }; await nextTick();
         task = document.querySelector('.chat-task-link');
         check(!task.disabled && task.textContent.includes('执行中'), 'live group status wins over the snapshot');
+        task.click(); await nextTick();
+        check(JSON.stringify(opened) === JSON.stringify(['t1']), 'authoritative live state opens the exact task');
         data.message.text = '**需求理解 · V2**\\n\\n- **已验证** 列表正常\\n- **未通过** 入口跳转\\n\\n**待确认** 适用范围';
         await nextTick();
         const body = document.querySelector('#chat .markdown-body');
