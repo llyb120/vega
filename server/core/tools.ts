@@ -588,7 +588,7 @@ function sniffImageBytes(data: Buffer): boolean {
 const AFTER_PARAM_DESCRIPTION = "本批更早调用序号（1-based，不含自身），无依赖省略";
 /** Strictly standalone tools that never participate in _after dependency chains (task_complete keeps _after for closeout batches). */
 const OMIT_AFTER_TOOLS = new Set([
-  "rsi_batch", "rsi_checkpoint", "rsi_propose",
+  "rsi_watch", "rsi_batch", "rsi_checkpoint", "rsi_propose",
   "task_ask_user",
   "task_wait",
   "task_request_approval",
@@ -1438,8 +1438,17 @@ export class Tools {
         state: {type:"string", enum:["review","waiting","idle","blocked"], description:"已派工待验收、等待外部条件、已核实无新增、无法核实"},
         observation: {...string, maxLength:400, description:"实际查了什么、相对目标的进展或阻碍"},
         next: {...string, maxLength:240, description:"下次先验证什么，什么变化才值得继续"},
+        focus: {...string, maxLength:400, description:"持续保留的目标差距、验收条件和优先方向，省略沿用上轮。不得加入新授权"},
         afterMinutes: {...positive, minimum:2, maximum:120, description:"仅 waiting 可估计外部结果就绪分钟数，用户周期优先"},
       }, ["state","observation","next"]));
+    if (this.rsiMode === "work" && ctx?.kind === "task" && !ctx.computer && !this.activePhaseRole) defs.push(schema(
+      "rsi_watch","单独调用。只读等待用户点名的公开 GitHub 仓库已有 PR，自动释放资源，结果变化时恢复原会话。不执行推送、合并或发布。",{
+        pr:{...string,description:"https://github.com/owner/repo/pull/123"},
+        base:{...string,description:"目标分支"},
+        commit:{...string,description:"本会话 git rev-parse HEAD 核实的完整 PR head SHA"},
+        phase:{type:"string",enum:["checks","merge","deploy"],description:"等待 CI、等待别人合入、核实合入后的 push 工作流"},
+        workflow:{...string,description:"仅 deploy 填工作流文件名，例如 deploy.yml"}
+      },["pr","base","commit","phase"]));
     if (this.rsiMode === "work" && ctx?.kind === "task" && !ctx.computer && !this.activePhaseRole) defs.push(schema(
       "rsi_batch",
       "单独调用。仅为可安全共享的高成本操作协调同一委托的工作项。prepare 预告后继续干活，ready 固定输入并按需自动挂起。" +
@@ -2313,6 +2322,15 @@ export class Tools {
       for (const guard of [this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor(true)])
         assert(!guard || JSON.stringify(guard.value(req)) === JSON.stringify(req), "不能记录凭据");
       return (await this.engine.employeeFor(this.session)).recordRsiCheckpoint(this.session.taskId, this.session.id, req as import("./rsi").RsiCheckpoint);
+    }
+    if (call.name === "rsi_watch") {
+      assert(this.rsiMode==="work" && this.session.taskId && !this.activePhaseRole &&
+        (this.batchCalls?.length ?? 1)===1 && !this.coordinator?.busy && !hasPendingBash(this.session.id),"请收齐执行回执后单独等待 PR");
+      const req=checkArgs({...definition.parameters,additionalProperties:false},a);
+      this.refuseSecrets(call.name,req,req);
+      for(const guard of [this.engine.redactors.get(this.session.id),await this.sessionVaultRedactor(true)])
+        assert(!guard || JSON.stringify(guard.value(req))===JSON.stringify(req),"不能在等待条件中写入凭据");
+      return (await this.engine.employeeFor(this.session)).rsiWatch(this.session.taskId,this.session.id,req as import("./rsi-watch").WatchRequest);
     }
     if (call.name === "rsi_batch") {
       assert(this.rsiMode === "work" && this.session.taskId && !this.activePhaseRole &&
@@ -3391,7 +3409,9 @@ export class Tools {
       for (const guard of [this.engine.redactors.get(this.session.id), await this.sessionVaultRedactor()])
         assert(!guard || guard.text(raw) === raw, "禁止将凭据或私密信息写入需求理解");
     }
-    this.refuseSecrets(tool, { text: a.text, reportBody:a.reportBody, sharedStep: a.sharedStep, association:a.association, condition: a.condition, summary: a.summary, note: a.note, plan: a.plan, stepOutput: a.stepOutput, outlineReview: a.outlineReview, caveats: a.caveats, files: a.files, preview: a.preview, revision:a.revision, assist: a.assist }, publicArgs);
+    if(a.objective)for(const guard of [this.engine.redactors.get(this.session.id),await this.sessionVaultRedactor(true)])
+      assert(!guard || JSON.stringify(guard.value(a.objective))===JSON.stringify(a.objective),"目标与验收条件不能包含凭据");
+    this.refuseSecrets(tool, { text: a.text, reportBody:a.reportBody, objective:a.objective, sharedStep: a.sharedStep, association:a.association, condition: a.condition, summary: a.summary, note: a.note, plan: a.plan, stepOutput: a.stepOutput, outlineReview: a.outlineReview, caveats: a.caveats, files: a.files, preview: a.preview, revision:a.revision, assist: a.assist }, publicArgs);
     if(a.reportBody!==undefined)assert(tool==="task_complete" && this.session.explicitReportBodyV1 && this.session.asyncCoordinator && !this.session.novaChecks && !!hostCallId &&
       this.completionReportSource?.callId===hostCallId && this.completionReportSource.seq===Number(this.deliveryAttemptId),"本次完整正文未绑定到当前任务的收尾调用，未交付。");
     const employee = await this.engine.employeeFor(this.session);

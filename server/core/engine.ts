@@ -4922,6 +4922,13 @@ export class Engine {
           } finally {
             await finishReport?.(gate);
           }
+          if(worker && assigned.rsi?.kind==="work" && gate?.codingAdvice?.role==="verifier"){
+            const gaps=gate.codingAdvice.findings?.filter(f=>f.status!=="aligned").length;
+            await worker.updateTask(assigned.id,t=>{
+              if(t.rsi && t.status==="running" && t.workSession===key && t.revision===assigned.revision)
+                t.rsi.reviewGaps=gaps || undefined;
+            },{schedule:false,notify:false});
+          }
           if (gate && gate.value.code === "coding_review_ready") codingReview = gate;
           else if (gate?.value.code === "coding_recon_first" && independent) {
             deferredByPlan = new Map();

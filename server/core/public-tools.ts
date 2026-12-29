@@ -211,6 +211,17 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       profile,
       workKind: str("按本次最终交付目标填写（与 profile 模型无关）：实际开发/修复/构建测试/工程验收/代码审查用 coding；简单查文件、业务数据调研、撰写报告、纯 UI 视觉精调/样式微调或仅调研产出代码改动方案而不实施用 general（后者产出改动方案时仍由规划器参与，不触发代码实现验收；UI 视觉精调在阶段内自闭合）。", { enum: ["coding", "general"] }),
     };
+    if (ctx.rsiScan) createProps.objective = {
+      type:"object", additionalProperties:false, required:["reason","acceptance"],
+      description:"目标差距、可验证效果和调度条件。只在本持续委托内有效。",
+      properties:{
+        reason:str("依据和价值",{minLength:1,maxLength:200}),
+        acceptance:str("具体可验收结果",{minLength:1,maxLength:400}),
+        priority:{type:"integer",minimum:1,maximum:3,description:"1 优先，默认 2"},
+        lane:str("互斥写入的资源名称，相同名称串行",{minLength:1,maxLength:100}),
+        dependsOn:{type:"array",maxItems:5,items:{type:"string",maxLength:100},description:"须先完整验收的同委托工作 id"}
+      }
+    };
     if (ctx.rsiScan) createProps.sharedStep = {
       type: "object", additionalProperties: false, required: ["key", "costSeconds", "etaSeconds"],
       description: "多项可共用同一昂贵操作时必填。共用完全相同的 key，分别估计各项何时就绪。仅登记意向，不会触发构建。",
@@ -579,7 +590,7 @@ export const EMPLOYEE_TOOLS = new Set([
 ]);
 export const VAULT_TOOLS = new Set(["vault_list", "vault_get"]);
 /** Calls that suspend, hand off or end the turn: they must be the only call in a batch. */
-export const STANDALONE_TOOLS = new Set(["rsi_propose", "rsi_checkpoint", "rsi_batch", "ask_parent", "task_request_approval", "task_ask_user", "task_wait", "task_reschedule", "task_relay_computer", "task_complete"]);
+export const STANDALONE_TOOLS = new Set(["rsi_propose", "rsi_checkpoint", "rsi_batch", "rsi_watch", "ask_parent", "task_request_approval", "task_ask_user", "task_wait", "task_reschedule", "task_relay_computer", "task_complete"]);
 
 export type Internal = { tool: "chrome" | "employee"; args: Obj; target?: "task" };
 
@@ -616,7 +627,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
         if (typeof a.dedupeKey !== "string" || !a.dedupeKey.trim())
           throw new ArgumentError("周期定时执行中派发独立任务必须提供业务唯一 dedupeKey");
       }
-      return employee(defined({ action: "add", kind: "todo", text: a.instructions, continuous: a.continuous, sharedStep: ctx.rsiScan ? a.sharedStep : undefined, title: a.title, chainTitle: a.chainTitle, key: a.dedupeKey, requestItem: a.requestItem, parentTaskId: a.parentTaskId, relation: a.relation, branchLabel: a.branchLabel, ...when(a, "", false), profile: a.profile, workKind: a.workKind }));
+      return employee(defined({ action: "add", kind: "todo", text: a.instructions, continuous: a.continuous, objective: ctx.rsiScan ? a.objective : undefined, sharedStep: ctx.rsiScan ? a.sharedStep : undefined, title: a.title, chainTitle: a.chainTitle, key: a.dedupeKey, requestItem: a.requestItem, parentTaskId: a.parentTaskId, relation: a.relation, branchLabel: a.branchLabel, ...when(a, "", false), profile: a.profile, workKind: a.workKind }));
     case "employee_task_manage": {
       const r = a.request, id = a.taskId;
       switch (r.command) {
