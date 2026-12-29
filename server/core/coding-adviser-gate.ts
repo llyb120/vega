@@ -2,7 +2,7 @@ import { PLAN_REQUEST, designNotice, reconNotice, PlannerFormatError, parsePlann
 import { renderModelText, usesModelText } from "./model-protocol.js";
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { isReadOnlyShellProbe, parseShellSegmentsForWriteCheck } from "./shell-policy";
+import { isPackageConfigQuery, isReadOnlyShellProbe, parseShellSegmentsForWriteCheck } from "./shell-policy";
 import { FRAME_REFERENCE_RULE, framePinnedCommits, isFollowFrame } from "./frame-evidence";
 import { alignmentProfile, currentUnderstanding, supportsAlignment } from "./requirement-alignment";
 import { resolveCompletionBodies, resolveStepOutputBody, type Task } from "./employee";
@@ -409,6 +409,27 @@ export function isDirectoryProbe(command: string, windows: boolean): boolean {
   return !end;
 }
 
+// The full preparation list includes writes (clone, fetch, mkdir, downloads).
+// Only pure queries may be split out of a mixed batch. Never split a shell string.
+const PROBE_COMMANDS = new Set([
+  "pwd", "ls", "stat", "cd", "echo", "true", "test", "[", "which", "cat", "head", "tail", "wc",
+  "grep", "rg", "cut", "tr", "df", "du", "uname", "nproc", "realpath", "dirname", "basename", "readlink",
+]);
+export function isIndependentShellProbe(command: string, windows: boolean): boolean {
+  if (windows || /[`]|\$\(|[<>]\(/.test(command)) return false;
+  const parts = parseShellSegmentsForWriteCheck(command);
+  if (!parts?.length || !isReadOnlyShellProbe(command)) return false;
+  if (parts.some(([word]) => word === "for" || word === "if")) return isDirectoryProbe(command, windows);
+  return parts.every(([name, ...args]) => {
+    if (name === "env") return !args.length;
+    if (name === "printenv") return args.every(a => /^[A-Za-z_]\w*$/.test(a));
+    if (name === "command") return args[0] === "-v" || args[0] === "-V";
+    if (name === "git") return ["status","rev-parse","ls-files","ls-tree","log","diff","show"].includes(args[0]) &&
+      !args.some(a => /^--(?:output|ext-diff|textconv)/.test(a));
+    return PROBE_COMMANDS.has(name) || isPackageConfigQuery(name, args);
+  });
+}
+
 function isPrePlanAllowedBash(command: string, windows: boolean): boolean {
   if (!command.trim()) return false;
   if (projectCommand({ id: "", name: "bash", arguments: { command } })) return false;
@@ -727,7 +748,7 @@ function isPrePlanAllowedCall(c: Call, windows: boolean): boolean {
   if (c.name === "delegate" && c.arguments?.scene === "computer") return true;
   if (c.name === "send_message") return true;
   if (c.name === "code_agent" && c.arguments?.readOnly === true) return true;
-  if (c.name === "bash" && typeof c.arguments?.command === "string") return isPrePlanAllowedBash(c.arguments.command, windows);
+  if (c.name === "bash" && typeof c.arguments?.command === "string") return isPrePlanAllowedBash(c.arguments.command, windows) || isIndependentShellProbe(c.arguments.command, windows);
   return false;
 }
 
@@ -1209,6 +1230,8 @@ export class CodingAdviserGate {
     const live = () => this.isLive(task, scope, signal);
     if (!hasPlan) {
       if (calls.every(c => isUiPolishCall(c) || (this.root.codingDesignV2 && isPrePlanAllowedCall(c, windows)))) return;
+      if (this.root.codingDesignV2 && workPending && calls.some(c => c.name === "bash"))
+        return blocked("coding_plan_pending", "本批含需规划或未识别的命令，尚未执行。可立即单独进行不依赖后台结果的只读查询；不要把查询与写入、构建混在同一条命令里。没有独立工作时再等待回执。");
       if (this.root.codingDesignV2 && workPending)
         return blocked("coding_plan_pending", "本批尚未执行。还有未交回的专家或后台命令（如仓库克隆、附件准备）；请先等待实际回执就位后再规划和实施。");
       if (this.root.codingDesignV2 && task.rsi?.kind==="work" &&

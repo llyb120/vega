@@ -645,6 +645,37 @@ test("worker executes two independent MCP queries once before planning, retainin
   } finally { await engine.close();await store.close();await rm(dir,{recursive:true,force:true}); }
 });
 
+test("independent diagnostics run during background work without releasing builds or writes", async () => {
+  const store = await Store.open(":memory:");
+  try {
+    const root = await store.newSession({taskId:"a", employeeId:"b", asyncCoordinator:true, codingDesignV2:true});
+    const t: Task = {id:"a", workSession:root.id, workKind:"coding", status:"running", text:"修复仓库",
+      createdAt:1, profile:"coding", cwd:"/tmp", owner:{token:"",name:"fixture"}};
+    store.employeeTask = async () => ({task:t} as any);
+    const gate = new CodingAdviserGate(store,root,async () => assert.fail("unexpected planner"),new Redactor(),()=>true);
+    const bash = (command: string) => call("bash", {command});
+    const env = bash("echo '=== env mirror/proxy vars:'; env | grep -iE 'mirror|ghproxy|kkgithub|fastgit|gh-proxy' || echo NONE");
+    const dirs = bash("ls -la /workspace 2>&1 | head -20; echo '=== root-level config:'; ls -la / 2>/dev/null | head -25; echo '=== pip/npm mirrors:'; pip config list; npm config get registry");
+    const build = bash("npm run build");
+    const pending = (calls:Call[]) => gate.before(t,calls,signal,true,undefined,windows => {
+      const selected = independentRecon(calls,windows,{});
+      return selected.size > 0 && selected.size < calls.length;
+    });
+    assert.equal(await pending([env,dirs]),undefined);
+    assert.equal((await pending([env,dirs,build]))?.value.code,"coding_recon_first");
+    assert.deepEqual([...independentRecon([env,dirs,build],false,{})],[env,dirs]);
+    for (const command of ["npm config set registry example", "pip config set global.index-url example",
+        "ls; npm run build", "ls; echo x > src/a", "npm config get registry && git commit -m x"]) {
+      const mixed = bash(command);
+      assert.equal((await pending([mixed]))?.value.code,"coding_plan_pending",command);
+      assert.equal(independentRecon([mixed,build],false,{}).size,0,command);
+    }
+    assert.equal(independentRecon([build,env],false,{}).size,0);
+    assert.equal(independentRecon([bash("git clone origin repo"),dirs],false,{}).size,0);
+    assert.equal((await pending([call("consult",{role:"verifier"})]))?.value.code,"coding_verify_pending");
+  } finally { await store.close(); }
+});
+
 test("pending recon keeps terminal clone failure, duplicate consults and a gate restart in one frame", async () => {
   const dir = await mkdtemp(join(tmpdir(),"vega-recon-db-"));
   const db = join(dir,"fixture.db");

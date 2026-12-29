@@ -258,3 +258,20 @@ test("chat changes follow in-place subscription updates without enabling token s
   assert.equal(page.sent.filter(e => e.type === "message_end").length, 6);
   assert.equal(f.hub.sessions.get(page.channel.id)!.subscribed.size, 0);
 });
+
+test("a focused private chat receives live text only, without replaying a partial answer", async t => {
+  const f=fixture();
+  t.after(()=>f.hub.closeAll());
+  const page=await f.open({query:"&chat=s:dm"}), denied=await f.open({cookie:"other",query:"&chat=s:dm"});
+  for (const session of ["other","dm"]) {
+    for (const type of ["text_delta","thinking_delta","tool_start"]) emit(f,{type,session,data:type+"-piece"});
+  }
+  emit(f,{type:"message_end",session:"dm",data:{role:"assistant",text:"final"}});
+  await settle();
+  const pieces=(p:typeof page)=>p.sent.filter(e=>e.type.endsWith("_delta")||e.type==="tool_start");
+  assert.deepEqual(pieces(page).map(e=>[e.session,e.chatPreview,e.data]),[["dm",true,"text_delta-piece"]]);
+  assert.deepEqual(pieces(denied),[]);
+  const replay=await f.open({query:"&chat=s:dm&since="+f.hub.epoch+":0"});
+  await settle();
+  assert.deepEqual(pieces(replay),[]);
+});

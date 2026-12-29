@@ -29,7 +29,7 @@ import { HostDeliveryGate } from "./host-delivery-gate";
 import { phaseResult } from "./delivery-evidence";
 import { renderModelText, usesModelText as sessionUsesModelText } from "./model-protocol";
 import { TaskAdvisors, MissingAdviserConfiguration, adviserModels, type AdvisorRole } from "./task-advisors";
-import { CodingAdviserGate, codingAdviserScope, isDirectoryProbe, hasCodingDesign, savedCodingDesign } from "./coding-adviser-gate";
+import { CodingAdviserGate, codingAdviserScope, isIndependentShellProbe, hasCodingDesign, savedCodingDesign } from "./coding-adviser-gate";
 import { MAIN_OWNS_CODING, AsyncCoordinator, COORDINATOR_RULES, HOST_COORDINATOR_RULES } from "./async-coordinator";
 import { completionAssociationFrame, completionCitationCandidate, COMPLETION_SOURCE_HINT, EXPLICIT_REPORT_SOURCE_HINT } from "./completion-association-hint";
 import { COMPLETION_ASSOCIATION_GUIDE } from "./coverage-submission";
@@ -58,7 +58,7 @@ import { CHROME_TOOLS, STANDALONE_TOOLS, checkArgs, toInternal } from "./public-
 import { ALIGNMENT_GUIDE, alignmentEnabled, alignmentNotice, originalRequest, supportsAlignment } from "./requirement-alignment";
 import { removeEmployeePreviews, type PreviewRef } from "./previews";
 import type { FileRef } from "./attachments";
-import { COVERAGE_GUIDE, EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, SYSTEM_TAIL, FROZEN_SYSTEM_VERSION, type DynamicSections, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, BOOST, invalidateProjectInstructions, isEmployeeChatSession, sessionFrozenToolRules } from "./prompt";
+import { COVERAGE_GUIDE, DM_REPLY_RULES, EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, SYSTEM_TAIL, FROZEN_SYSTEM_VERSION, type DynamicSections, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, BOOST, invalidateProjectInstructions, isEmployeeChatSession, sessionFrozenToolRules } from "./prompt";
 import { browserTaskCleanupNotice, buildCodeCheckpointLedger, buildPhaseExitSelfCheckNudge, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, diffGitWorktreeFiles, evaluatePhaseVerification, extractFinalPhaseText, extractOomSignal, extractPhaseCrashDigest, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isAdvisorPhaseRole, isCheckCommand, isChromeNetworkErrorOutcome, isLoginBlockedPhase, isLoginBlockedUrl, mergeEvidenceFilesChanged, phaseReceiptNext, snapshotGitWorktree, specialistSystemPrompt, UI_POLISH_TOOLS, type LoopGuardSnapshot, type PhaseRole, type PhaseVerification, type ProgressWatchdogOptions, type WatchdogSnapshot } from "./agent-phase";
 import { UiPatchRegistry } from "./ui-polish";
 import { UiSnapshotManager } from "./ui-snapshot-sandbox";
@@ -3265,7 +3265,7 @@ export class Engine {
       const hadFrozenSystem = Boolean(session.frozenSystem);
       // One-time versioned prefix upgrade for legacy sessions.
       const needsFrozenUpgrade =
-        !hadFrozenSystem ||
+        !hadFrozenSystem || (dmActor && !session.frozenSystem?.includes(DM_REPLY_RULES)) ||
         session.frozenSystemVersion !== FROZEN_SYSTEM_VERSION || session.frozenPrefixLayout !== 1;
       if (needsFrozenUpgrade) {
         const group = !session.phaseRole && worker && session.groupId && !session.taskId ? await this.groups.prompt(session.groupId, worker.employeeId) : "";
@@ -3299,6 +3299,7 @@ export class Engine {
         const epic = hadFrozenSystem ? !!session.boostFrozen : /\/variant\/niu-m$/.test(session.model || "");
         if (epic) built += "\n\n" + BOOST;
         if (empChat) built += "\n" + EMPLOYEE_CONTINUITY_RULES;
+        if (dmActor) built += "\n" + DM_REPLY_RULES;
         if (employeeIdentity || group) built += SYSTEM_TAIL + employeeIdentity + group;
         session.frozenSystem = built;
         session.frozenPrefixLayout = 1;
@@ -5438,6 +5439,31 @@ export class Engine {
             }
           }
         }
+        // A single, explicitly terminal DM dispatch needs no second model request.
+        // The task owns execution and delivery. Only the local acceptance is known here.
+        if (dmActor && dmReplyToSeq && dmHumanSeq === dmReplyToSeq && !state.steer.length &&
+            !control.signal.aborted && !stop && calls.length === 1 && !reply.error) {
+          const call = calls[0], outcome = outcomes[0], args = call.arguments;
+          const value = outcome?.value;
+          const create = call.name === "employee_task_create" && !args.continuous &&
+            args.runAt == null && args.delayMinutes == null && typeof value?.id === "string" && value.id;
+          const amend = call.name === "employee_task_manage" && ["resume","answer"].includes(args.request?.command) &&
+            value?.ok === true && !value.templateId && args.taskId;
+          const topicTaskId = create || amend;
+          const text = typeof args.replyOnSuccess === "string" ? args.replyOnSuccess.trim() : "";
+          if (topicTaskId && text && !outcome.error && !outcome.pause && !value.exists && !value.duplicate &&
+              !value.continuous && !value.error && !value.blocked && value.ok !== false) {
+            const sent = await this.store.transaction(async () => {
+              if (!await tools!.context.retirementUnchanged(historyGeneration) || state.steer.length || control.signal.aborted) return;
+              return this.store.append(key, redactMessage({role:"assistant", text, replyToSeq:dmReplyToSeq, topicTaskId}, redact));
+            });
+            if (sent) {
+              this.employeeMessage(session.employeeId!, key, sent);
+              emit("message_end", sent);
+              if (!state.steer.length) return;
+            }
+          }
+        }
         // Delivered: terminate any leftover background bash (waitable + detached) and return scene.
         const completeIdx = reply.calls.findIndex((c) => c.name === "task_complete");
         if (completeIdx >= 0 && outcomes[completeIdx]?.stop && !outcomes[completeIdx].error) {
@@ -7464,7 +7490,7 @@ export function independentRecon(calls: Call[], windows: boolean, opts: Conflict
   for (const [i, c] of calls.entries()) {
     const mcp = c.name === "mcp" ? classifyMcp(c, opts) : undefined;
     const query = mcp ? isReconMcp(c, mcp) : RECON_READS.has(c.name) ||
-      c.name === "bash" && typeof c.arguments.command === "string" && isDirectoryProbe(c.arguments.command, windows);
+      c.name === "bash" && typeof c.arguments.command === "string" && isIndependentShellProbe(c.arguments.command, windows);
     if (!query) {
       if (mcp) pendingServers.add(mcp.server);
       if (!mcp || mcp.localMutating) workspacePending = true;

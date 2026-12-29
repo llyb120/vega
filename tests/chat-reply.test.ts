@@ -166,3 +166,59 @@ test("waiting and approval chat deliveries keep the bound task card", async () =
     } finally { await engine.close(); await store.close(); }
   }
 });
+
+test("a DM accepts background work and replies in one model turn, then takes a new question", async () => {
+  const {store,engine,employee,chat} = await fixture();
+  try {
+    const replyOnSuccess = "我会把手机和桌面的耗时分开测。";
+    let rounds = 0;
+    engine.providers.chat = async (_model,system) => {
+      assert.match(system,/私聊及时回应/);
+      assert.doesNotMatch(system,/调用时不附进度话术/);
+      if (++rounds === 1) return {role:"assistant",calls:[{id:"only",name:"employee_task_create",
+        arguments:{instructions:"测量手机和桌面回复耗时",replyOnSuccess}}]};
+      return {role:"assistant",text:"首字耗时从发送算到看到第一个字。"};
+    };
+    const input = {role:"user",actorId:"owner",text:"测量手机和桌面回复耗时"};
+    await engine.run(chat.id,input);
+    const [task] = (await employee.state()).tasks;
+    const history = await store.messages(chat.id);
+    const visible = employeeChatMessages(history);
+    assert.equal(rounds,1,JSON.stringify(history.filter(m=>m.role==="tool")));
+    assert.deepEqual(visible.map((m: any)=>m.text),[input.text,replyOnSuccess]);
+    assert.equal(visible[1].replyToSeq,visible[0].seq);
+    assert.equal(visible[1].topicTaskId,task.id);
+    assert.equal(task.text,input.text);
+    assert.equal(task.workSession,undefined);
+    await engine.run(chat.id,{role:"user",actorId:"owner",text:"什么是首字耗时？"});
+    assert.equal(rounds,2);
+    assert.equal((await employee.state()).tasks.length,1);
+    assert.match((await store.messages(chat.id)).at(-1)!.text!,/第一个字/);
+  } finally {await engine.close(); await store.close();}
+});
+
+test("DM reads can explain the known part before lookup and failed dispatch cannot publish a success reply", async () => {
+  const {store,engine,chat} = await fixture();
+  try {
+    const visible:string[] = [];
+    engine.events.on("event", e => {
+      if (e.session!==chat.id) return;
+      if (e.type==="tool_start") visible.push(e.data.name);
+      if (e.type==="message_end" && e.data.text) visible.push(e.data.text);
+    });
+    let rounds=0;
+    engine.providers.chat = async () => {
+      if (++rounds===1) return {role:"assistant",text:"按这段日志，只能确定还没执行。",calls:[{id:"query",name:"employee_status",arguments:{}}]};
+      if (rounds===2) return {role:"assistant",text:"当前没有运行中的工作。"};
+      if (rounds===3) return {role:"assistant",calls:[{id:"wrong",name:"employee_task_manage",
+        arguments:{taskId:"missing",request:{command:"resume",supplement:"继续检查"},replyOnSuccess:"已接收补充。"}}]};
+      return {role:"assistant",text:"没有找到原任务，未继续。"};
+    };
+    await engine.run(chat.id,{role:"user",actorId:"owner",text:"这段日志说明什么，后台还在做吗？"});
+    assert.deepEqual(visible,["按这段日志，只能确定还没执行。","employee_status","当前没有运行中的工作。"]);
+    await engine.run(chat.id,{role:"user",actorId:"owner",text:"继续检查原任务"});
+    assert.equal(rounds,4);
+    assert.ok(!visible.includes("已接收补充。"));
+    assert.equal(visible.at(-1),"没有找到原任务，未继续。");
+  } finally {await engine.close(); await store.close();}
+});
