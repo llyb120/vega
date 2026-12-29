@@ -14,6 +14,7 @@ export type RsiStatus={
   plan:string;matter:string;direction:string;
   state:"waiting_origin"|"checking"|"working"|"waiting_scan"|"paused"|"needs_owner"|"stopped"|"authority_invalid"|"waiting_capacity"|"global_off";
   cadence:{kind:"adaptive"}|{kind:"fixed";minutes:number};
+  goalGap?:string;progress?:{acceptance:string;state:string}[];
   nextCheckAt?:number;lastCheck?:RsiLastCheck;focus?:{observation:string;next:string};
   controls?:{token:string;pause:boolean;resume:boolean;stop:boolean};
 };
@@ -70,7 +71,16 @@ export async function projectRsiStatus(store:Store,e:string,owner:string,t:Task,
  const next=state==="waiting_scan"&&checkTime(due)&&due===t.schedule?.dueAt?due:undefined;
  const check=r.lastCheck, note=r.journal?.at(-1);
  const focus=valid&&note&&note.scanId===check?.scanId?{observation:note.observation,next:note.next}:undefined;
+ const progress=valid ? work.filter(x=>x.creatorId===owner && !x.group && x.rsi?.objective)
+   .sort((a,b)=>(a.rsi?.objective?.priority??2)-(b.rsi?.objective?.priority??2)).map(x=>{
+     const {objective,watch,reviewGaps}=x.rsi!;
+     const waiting=objective?.dependsOn?.some(id=>work.some(other=>other.id===id));
+     const label=["waiting","approval","review_paused"].includes(x.status)?"需要你处理":
+       reviewGaps?"验收还有 "+reviewGaps+" 处缺口":watch?.note || (waiting?"等待前置结果":x.status==="running"?"处理中":x.status==="deferred"?"等待恢复":"等待调度");
+     return {acceptance:objective!.acceptance,state:label};
+   }) : [];
  return {plan:t.id,matter:matter.id,direction:r.handoff?.context?.scopeText??t.text,state,cadence:interval?{kind:"fixed",minutes:interval}:{kind:"adaptive"},
+   ...(valid&&r.focus&&{goalGap:r.focus}),...(progress.length&&{progress}),
    ...(focus&&{focus}),...(next&&{nextCheckAt:next}),...(check&&{lastCheck:check}),
    ...(writable&&valid&&active(t)&&{controls:{token:rsiControlToken(t,grant),pause:!rsiPaused(t),resume:rsiPaused(t)&&!!profile.rsiEnabled,stop:true}})};
 }

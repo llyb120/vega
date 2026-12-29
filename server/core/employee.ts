@@ -96,6 +96,8 @@ import { formatChainGitSnapshotContext, type GitRepoSnapshot } from "./git-sync-
 import type { GitGuardKind } from "./shell-policy";
 import type { MemoryAuditor } from "./memory-audit";
 import { cadenceAmends, contextualRsiCadence, contextRsiInterval, contextRsiWorkPending, currentRsiPlan, rsiCadenceChange, cleanRsiCadenceSource, refillRsi, rsiDirection, rsiFull, rsiPrompt, settleRsi, rsiPaused, rsiDeadline, type RsiCheckpoint, type Rsi, type RsiCadenceRevision } from "./rsi";
+import {observedHead,watchRequest,pollWatch,watchDelay,type WatchRequest} from "./rsi-watch";
+import {objectiveFor,rsiFlow,workPriority} from "./rsi-flow";
 import { applyRsiBatch, previewRsiStep, syncRsiGroups, rsiBatchPrompt, type RsiBatch } from "./rsi-batch";
 import { loadRows, loadTaskRows, baseRecord, saveRows } from "./employee-rows";
 import { deleteEmployeeSoul, initEmployeeSoul, observeTaskOutcome } from "./soul";
@@ -3195,9 +3197,46 @@ export class Employee {
         ["review","waiting","idle","blocked"].includes(note.state), "请简述实际观察和下一步核查对象");
       assert(note.afterMinutes === undefined || (note.state === "waiting" && Number.isSafeInteger(note.afterMinutes)
         && note.afterMinutes >= 2 && note.afterMinutes <= 120), "仅等待外部条件时可预估 2 到 120 分钟");
-      task.rsi.checkpoint = {state:note.state, observation, next, afterMinutes:note.afterMinutes};
+      assert(note.focus===undefined || typeof note.focus==="string" && note.focus.trim() && note.focus.length<=400,"请简述当前目标差距");
+      task.rsi.checkpoint = {focus:note.focus?.trim(),state:note.state, observation, next, afterMinutes:note.afterMinutes};
       return {value:{ok:true},stop:true};
     }, {notify:false,schedule:false});
+  }
+  async rsiWatch(taskId:string,sessionId:string,req:WatchRequest) {
+    return this.updateTask(taskId,async task=>{
+      const session=await this.store.session(sessionId);
+      assert(task.rsi?.kind==="work" && task.workSession===sessionId && session.taskId===taskId &&
+        session.employeeId===this.employeeId && !session.phaseRole && !session.readOnly && !session.relayComputer &&
+        !task.supplementPending && !task.backgroundWait && task.rsiBatch?.phase!=="leader","仅当前工作主会话可等待 PR");
+      await this.assertRsiDispatch(taskId,sessionId,session.ownerId,session.rsiGrant);
+      const plan=await this.findTask(task.rsi.planId);
+      const scope=[plan?.text,plan?.rsi?.handoff?.context?.scopeText].join("\n");
+      const rows=(await this.store.sharedMessages(sessionId)).rows;
+      const w=watchRequest(req,scope,rows,Math.max(task.cycleBoundarySeq||0,session.checkpointSeq||0),sessionId,task.revision||0,task.rsi.watch);
+      task.rsi.watch=w;
+      task.status="deferred";
+      task.nextCheckAt=Date.now()+15000;
+      return {value:{ok:true,phase:w.phase,commit:w.commit},stop:true};
+    },{notify:false,schedule:true});
+  }
+  private async pollRsiWork(task:Task){
+    const w=task.rsi!.watch!;
+    const stale=(t:Task)=>t.supplementPending || w.session!==t.workSession || (t.revision||0)!==w.revision;
+    const next=stale(task) ? undefined : await pollWatch(w);
+    return this.updateTask(task.id,async current=>{
+      if(current.status!=="running" || !current.rsi ||
+         JSON.stringify(current.rsi.watch)!==JSON.stringify(w))return false;
+      if(!next || stale(current)){
+        current.rsi.watch={...w,status:"changed",note:"要求或会话变化，原观察已失效，请核对新范围"};
+        return true;
+      }
+      await this.assertRsiDispatch(task.id,w.session,task.creatorId,task.rsi!.planId);
+      current.rsi.watch=next;
+      if(next.status!=="pending")return true;
+      current.status="deferred";
+      current.nextCheckAt=Date.now()+watchDelay(next);
+      return false;
+    },{notify:false,schedule:true});
   }
   async rsiBatch(taskId: string, sessionId: string, req: any) {
     return this.store.transaction(async () => {
@@ -3470,6 +3509,7 @@ export class Employee {
     }
     const root = this.root || this;
     let desk: Presence | undefined;
+    const blockedWork=await rsiFlow(probeTasks,this.store,this.employeeId);
     const rsiPlans = new Map(probeTasks.filter(t => t.rsi?.kind === "plan").map(t => [t.id, t]));
     const validRsi = (t: Task) => !t.rsi || currentRsiPlan(rsiPlans.get(t.rsi.planId), t, profile.ownerId, profile.instruction);
     let hasMaintenance = !!profile.rsiEnabled && (probeTasks.some(t => t.rsi && !ended(t.status) && !validRsi(t)) ||
@@ -3489,6 +3529,10 @@ export class Employee {
     }
     for (const task of probeTasks) {
       if (task.rsi && (!profile.rsiEnabled || !validRsi(task) || rsiPaused(rsiPlans.get(task.rsi.planId)))) continue;
+      if(blockedWork.has(task.id)){
+        if(blockedWork.get(task.id)==="failed")hasMaintenance=true;
+        continue;
+      }
       const session = task.side === "computer" ? task.computerSession : task.workSession;
       const marker = task.backgroundWait, live = this.suspensions.get(task.id);
       if (marker && isParked(task.status)) {
@@ -7275,7 +7319,7 @@ export class Employee {
               const task: Task = {
                 id: taskId,
                 ...(rsi && a.sharedStep && { rsiBatch: previewRsiStep(a.sharedStep, now) }),
-                ...(rsi && { rsi: { kind: "work" as const, source: rsi.source, planId: rsi.planId, item }, proactive: true }),
+                ...(rsi && { rsi: { kind: "work" as const, source: rsi.source, planId:rsi.planId,item,objective:objectiveFor(t!,s.tasks,a.objective) },proactive:true }),
                 creatorId: t ? taskCreator(t, s.ownerId) : execOpts?.actorId || s.ownerId,
                 tag: t ? t.tag : execOpts?.taskTag ?? (targetGroup ? undefined : await configuredBotTag(this.store, s)),
                 ...(a.title !== undefined ? { title: cleanTaskTitleArg(a.title) } : {}),
@@ -7489,6 +7533,14 @@ export class Employee {
                 if (run) delete run.outlineDraft;
                 t.supplementPending = false;
                 return { ok: false, supplement: t.answer, next: "Apply the user's latest supplement, update and verify the plan before completing." };
+              }
+              const watch=t.rsi?.watch;
+              if(watch && !t.approvedPartial && !a.caveats?.length){
+                const rows=(await this.store.sharedMessages(watch.session)).rows;
+                const head=observedHead(rows,t.cycleBoundarySeq||0);
+                assert(watch.status==="passed" && t.workSession===watch.session && watch.revision===(t.revision||0) &&
+                  head?.commit===watch.commit && head.tree===watch.tree,
+                  "当前版本尚无有效通过回执。请核实并重新观察，确实受阻时明确披露未交付部分。");
               }
               const { since, sinceSeq } = deliveryWindow(t);
               const phaseAudit = prePhaseAudit ?? (t.workSession ? await this.collectTaskPhaseAudit(t) : { anomalies: [] });
@@ -12191,11 +12243,23 @@ export class Employee {
           if (now - queuedAt(t) >= FOREGROUND_PREFERENCE_MS) return 1;
           return t.quantumYield || t.schedule || t.scheduleTemplateId || t.proactive ? 2 : 1;
         };
-        const ordered = [...s.tasks].sort((a, b) => rank(a) - rank(b) || queuedAt(a) - queuedAt(b)
+        const blockedWork=await rsiFlow(s.tasks,this.store,this.employeeId);
+        const ordered = [...s.tasks].sort((a, b) => rank(a) - rank(b) || workPriority(a)-workPriority(b) || queuedAt(a) - queuedAt(b)
           || Number(!!a.quantumYield) - Number(!!b.quantumYield));
         let claimed = 0;
         for (const t of ordered) {
           if (t.rsi && (!s.rsiEnabled || rsiPaused(s.tasks.find(p=>p.id===t.rsi!.planId)))) continue;
+          if(blockedWork.has(t.id)){
+            if(blockedWork.get(t.id)==="failed"){
+              t.status="failed";
+              t.finishedAt=now;
+              t.nextCheckAt=0;
+              t.result="前置工作没有通过完整验收，本项未执行。请根据实际缺口重新安排。";
+              refillRsi(s.tasks,t,now);
+              changed=true;
+            }
+            continue;
+          }
           if (isScheduleTemplate(t) && !isLegacyInFlightCycle(t)) {
             if (ended(t.status)) continue;
             if (this.activeChildOf(s, t.id)) continue;
@@ -12483,6 +12547,8 @@ export class Employee {
         schedulerPermissionRevoked = true;
         return;
       }
+      if(!computer && planned.rsi?.kind==="work" && planned.rsi.watch?.status==="pending" &&
+        !await this.pollRsiWork(planned))return;
       const cfg = await (this.runtime.configForUser ? this.runtime.configForUser(cfgOwnerId) : this.runtime.config());
       if (planned.novaVerify) {
         assert(cfgOwnerId && cfgOwnerId === initial.ownerId && !computer && !externalCoding(cfg as Config), "独立验收需要当前账户的 Vega 内置编码环境");
@@ -12837,6 +12903,10 @@ export class Employee {
         : `[热心市民任务 ${task.id}]\n${ownerSchedule ? "定时任务（按其中明确授权与当前工作原则执行）" : queryAssignment ? "派单说明（按用户实际范围核对，不是新授权）" : "原始任务（不是新授权）"}：${task.text}${scheduleNote}${scheduleHandoff}\n计划/恢复点：${snapshot}\n任务来源：${JSON.stringify({ event: task.event, group: task.group ? { name: task.group.name, requester: task.group.requester.name } : undefined })}`;
       if (task.rsi) {
         const records = task.rsi.kind === "scan" ? (await this.state({runs: false})).tasks : [await this.findTask(task.rsi.planId)].filter((t): t is Task => !!t);
+        for(const id of task.rsi.objective?.dependsOn || []){
+          const dep=await this.findTask(id);
+          if(dep)records.push(dep);
+        }
         context += rsiPrompt(task, records);
         if(task.rsi.reconcileAfterPause)context += "\n本项曾由主人暂停后恢复。必须先核对原会话、已启动命令和外部操作的实际回执；不自动重放之前提交、发送、上传或写入。无法确认是否发生时，停在需要核实处。";
         if (task.rsi.kind === "work") context += rsiBatchPrompt(task);

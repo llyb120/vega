@@ -1470,3 +1470,28 @@ test("plan-only research tasks (general or unclassified) require planner for cod
     }
   }
 });
+
+test("RSI holds an unverified candidate before external waiting and reuses the same verdict on retry",async()=>{
+  const store=await Store.open(":memory:");
+  try{
+    const root=await store.newSession({taskId:"w",employeeId:"bot",asyncCoordinator:true,codingAdvisersV1:true,codingDesignV2:true});
+    const task:Task={id:"w",workSession:root.id,workKind:"coding",status:"running",text:"实现示例",
+      rsi:{kind:"work",source:"chat",planId:"p",objective:{reason:"回归",acceptance:"禁止平行实现"}},
+      createdAt:1,profile:"lightweight",cwd:"/tmp",owner:{token:"o",name:"fixture"}};
+    store.employeeTask=async()=>({task} as any);
+    const roles:string[]=[];
+    const g=new CodingAdviserGate(store,root,async(role,q)=>{
+      roles.push(role);
+      assert.match(q,/禁止平行实现/);
+      if(role==="planner")return designAnswer;
+      return finding("deviation","","实现使用了另一条路径");
+    },new Redactor(),()=>true);
+    await g.consult(task,call("consult",{role:"planner",question:"给出方案"}),signal);
+    for(let n=0;n<2;n++){
+      const result=await g.before(task,[call("rsi_watch",{phase:"checks"})],signal);
+      assert.equal(result?.value.code,"coding_verifier_gaps");
+      assert.match(result?.value.reason,/当前会话/);
+    }
+    assert.deepEqual(roles,["planner","verifier"]);
+  }finally{await store.close();}
+});

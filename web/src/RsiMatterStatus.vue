@@ -37,6 +37,11 @@ async function act(action){
    </div>
   </div>
   <div v-if="showDirection&&status.direction" class="rsi-direction" :title="status.direction">{{status.direction}}</div>
+  <details v-if="status.goalGap||status.progress?.length" class="rsi-focus">
+   <summary>目标与验收进展<span v-if="status.progress?.length"> · {{status.progress.length}} 项</span></summary>
+   <div v-if="status.goalGap">{{status.goalGap}}</div>
+   <div v-for="(entry,i) in status.progress" :key="i"><strong>{{entry.state}}</strong> · {{entry.acceptance}}</div>
+  </details>
   <details v-if="status.focus" class="rsi-focus">
    <summary>上次查到什么，接下来查什么</summary>
    <div>{{status.focus.observation}}</div>

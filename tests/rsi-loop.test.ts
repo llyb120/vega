@@ -3,6 +3,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Employee, type Task } from "../server/core/employee";
 import { HostDeliveryGate } from "../server/core/host-delivery-gate";
+import {pollWatch,watchRequest,type WatchRequest} from "../server/core/rsi-watch";
 import { Store } from "../server/core/store";
 import { Redactor } from "../server/core/util";
 import { Vault } from "../server/core/vault";
@@ -13,7 +14,7 @@ const item = (key: string) => ({ action: "add", kind: "todo", text: "整理测�
 
 // Exercise the real settings, scheduler, persisted task transitions and delivery gate.
 // Only model turns and wall time are simulated. tick() is the only source of wakeups.
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, direction=instruction) {
   t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 27, 2) });
   const store = await Store.open(":memory:");
   await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)", "owner", "owner", "unused", "operator", 0, Date.now(), 0);
@@ -65,7 +66,7 @@ async function fixture(t: TestContext) {
     store,
     onTurn(fn: typeof turn) { turn = fn; },
     restart() { bot.close(); bot = open(); },
-    toggle: (rsiEnabled: boolean) => bot.control({ action: "settings", rsiEnabled, instruction }, undefined, true, undefined, actor),
+    toggle: (rsiEnabled: boolean) => bot.control({ action: "settings", rsiEnabled, instruction:direction }, undefined, true, undefined, actor),
     plan,
     async due() {
       const p = await plan();
@@ -514,4 +515,153 @@ test("RSI carries decisions across restart, backs off inaccessible sources and r
   assert.equal(r.lastCheck?.outcome,"empty");
   assert.equal(r.retries,0);
   assert.equal((await f.deliveries()).length,1);
+});
+
+test("RSI prioritizes ready work, serializes writers and restores accepted dependencies after restart", async t=>{
+  const f=await fixture(t);
+  await f.toggle(true);
+  const spec={acceptance:"索引可以查到",reason:"索引缺失",lane:"index"};
+  const work:string[]=[];
+  f.onTurn(async(task,prompt)=>{
+    if(task.rsi?.kind==="scan"){
+      await assert.rejects(f.bot.execute(task.id,{...item("bad"),objective:{...spec,dependsOn:[task.id]}}),/依赖/);
+      const a=(await f.bot.execute(task.id,{...item("A"),objective:{...spec,priority:3}})).value.id;
+      await f.bot.execute(task.id,{...item("B"),objective:{...spec,priority:1,dependsOn:[a]}});
+      await f.bot.execute(task.id,{...item("C"),objective:{...spec,priority:2}});
+      await f.bot.execute(task.id,{...item("D"),objective:{...spec,priority:1,lane:"other"}});
+      await f.bot.recordRsiCheckpoint(task.id,task.workSession!,{state:"review",observation:"发现缺失",next:"检查索引",focus:"确保记录都能查到"});
+      return;
+    }
+    assert.match(prompt,/索引可以查到/);
+    work.push(task.rsi!.item!);
+    if(task.rsi?.item==="B")assert.match(prompt,/已整理记录/);
+    await f.complete(task);
+  });
+  await f.tick();
+  await f.tick(Date.now(),1);
+  assert.deepEqual(work,["D"]);
+  assert.equal((await f.plan()).rsi?.focus,"确保记录都能查到");
+  await f.tick();
+  assert.deepEqual(work,["D","C"]);
+  await f.tick();
+  f.restart();
+  await f.tick();
+  assert.deepEqual(work,["D","C","A","B"]);
+});
+
+test("RSI never executes a dependent on partial delivery, and wakes the controller",async t=>{
+  const f=await fixture(t);
+  await f.toggle(true);
+  let id="",child="";
+  f.onTurn(async task=>{
+    if(task.rsi?.kind==="scan"){
+      id=(await f.bot.execute(task.id,item("A"))).value.id;
+      child=(await f.bot.execute(task.id,{...item("B"),objective:{reason:"前置",acceptance:"结果",dependsOn:[id]}})).value.id;
+    } else await f.complete(task);
+  });
+  await f.tick();
+  await f.tick();
+  await f.bot.updateTask(id,t=>{t.deliveryQuality="partial";});
+  await f.tick();
+  assert.equal((await f.bot.findTask(child))?.status,"failed");
+  assert.equal(f.runs.length,2);
+  assert.ok(await f.due()<=Date.now()+15000);
+});
+
+const sha="a".repeat(40),tree="b".repeat(40),merge="c".repeat(40);
+const request:WatchRequest={pr:"https://github.com/demo/app/pull/12",base:"main",phase:"checks",commit:sha};
+const pr={number:12,base:{repo:{full_name:"demo/app"},ref:"main",sha:tree},head:{sha},merged:false,state:"open",mergeable:true,draft:false,mergeable_state:"clean"};
+const checks=(conclusion:string|null)=>({total_count:1,check_runs:[{head_sha:sha,status:conclusion?"completed":"in_progress",conclusion}]});
+const statuses={sha,state:"pending",total_count:0,statuses:[]};
+const gitReceipt={role:"tool" as const,name:"bash",callId:"git",commandReceipt:{exit:0,git:{commit:sha,tree,workspace:"ws"}}};
+test("RSI pins remote observations to owner scope and host git evidence, separates checks, merge and deployment",async()=>{
+  const rows=[{role:"assistant" as const,seq:2,calls:[{name:"bash",id:"git",arguments:{command:"git rev-parse HEAD"}}]},
+    {...gitReceipt,seq:3}];
+  const scope="持续改进 https://github.com/demo/app";
+  for(const invalid of ["demo/application","fork/app","other/demo/app",""])assert.throws(()=>watchRequest(request,invalid,rows,0,"s",0));
+  assert.throws(()=>watchRequest(request,scope,rows,3,"s",0));
+  assert.throws(()=>watchRequest(request,scope,[rows[0],{...gitReceipt,seq:3,historicalRead:true}],0,"s",0));
+  const w=watchRequest(request,scope,rows,0,"s",0);
+  assert.equal(w.tree,tree);
+  assert.throws(()=>watchRequest({...request,phase:"merge"},scope,rows,0,"s",0,{...w,status:"failed"}));
+  assert.throws(()=>watchRequest({...request,pr:request.pr+"3"},scope,rows,0,"s",0,w));
+  const observe=(runs:any,second=pr,combined=statuses)=>{
+    let n=0;
+    return pollWatch(w,async path=>path.includes("pulls/")?(n++?second:pr):path.includes("check-runs")?runs:combined);
+  };
+  assert.equal((await observe(checks("success"))).status,"passed");
+  assert.equal((await observe(checks("neutral"))).status,"pending");
+  assert.equal((await observe({total_count:0,check_runs:[]})).status,"pending");
+  assert.equal((await observe(checks("success"),{...pr,head:{sha:merge}})).status,"changed");
+  assert.equal((await observe(checks("success"),{...pr,base:{...pr.base,sha:merge}})).status,"changed");
+  assert.equal((await observe(checks("success"),pr,{...statuses,state:"failure"})).status,"failed");
+  const merged={...pr,merged:true,merge_commit_sha:merge,state:"closed"};
+  const confirmed=await pollWatch({...w,phase:"merge"},async()=>merged);
+  assert.equal(confirmed.merge,merge);
+  assert.match(confirmed.note,/发布待核实/);
+  const deploy=(head_sha:string)=>pollWatch({...confirmed,phase:"deploy",workflow:"deploy.yml"},async path=>
+    path.includes("pulls/")?merged:{total_count:1,workflow_runs:[{head_sha,event:"push",head_branch:"main",id:1,
+      path:".github/workflows/deploy.yml",status:"completed",conclusion:"success"}]});
+  assert.equal((await deploy(sha)).status,"pending");
+  assert.equal((await deploy(merge)).status,"passed");
+  assert.match((await deploy(merge)).note,/仍须核对/);
+  assert.equal((await pollWatch({...w,errors:2},async()=>{throw Error("rate limit");})).status,"unavailable");
+});
+
+test("RSI polls without a model after restart and hands failed CI back to the original session",async t=>{
+  const f=await fixture(t,"持续从 demo/app 的待办清单找活，独立处理每项");
+  await f.toggle(true);
+  let id="",sid="",outcome:string|null=null;
+  const hits:string[]=[];
+  t.mock.method(globalThis,"fetch",async(input:string,init:RequestInit)=>{
+    assert.ok(input.startsWith("https://api.github.com/repos/demo/app/"));
+    assert.equal(init.redirect,"error");
+    hits.push(input);
+    return Response.json(input.includes("pulls/")?pr:input.includes("check-runs")?checks(outcome):statuses);
+  });
+  f.onTurn(async task=>{
+    if(task.rsi?.kind==="scan"){
+      id=(await f.bot.execute(task.id,item("test-ci"))).value.id;
+      await f.bot.recordRsiCheckpoint(task.id,task.workSession!,{state:"waiting",observation:"已有工作在跟进",next:"复查清单",afterMinutes:30});
+      return;
+    }
+    sid=task.workSession!;
+    await f.store.append(sid,{role:"assistant",calls:[{name:"bash",id:"git",arguments:{command:"git rev-parse HEAD"}}]});
+    await f.store.append(sid,gitReceipt);
+    assert.ok((await f.bot.rsiWatch(id,sid,request)).stop);
+  });
+  await f.tick();
+  await f.tick();
+  const next=async()=>(await f.bot.findTask(id))!.nextCheckAt!;
+  assert.equal((await f.bot.findTask(id))?.status,"deferred");
+  f.restart();
+  await f.tick(await next());
+  assert.equal(hits.length,4);
+  assert.deepEqual(f.runs.map(t=>t.rsi?.kind),["scan","work"]);
+  await f.toggle(false);
+  await f.tick(await next());
+  assert.equal(hits.length,4);
+  await f.toggle(true);
+  await f.tick();
+  assert.equal(hits.length,8);
+  // Re-enabling the whole BOT also requests a separate discovery pass.
+  assert.deepEqual(f.runs.map(t=>t.rsi?.kind),["scan","work","scan"]);
+  assert.equal(f.bot.busy.size,0);
+  outcome="failure";
+  f.onTurn(async(task,prompt)=>{
+    assert.equal(task.workSession,sid);
+    assert.match(prompt,/CI 未通过/);
+    await assert.rejects(f.complete(task),/有效通过回执/);
+    await f.bot.rsiWatch(id,sid,request);
+  });
+  await f.tick(await next());
+  assert.equal(f.runs.length,4);
+  outcome="success";
+  f.onTurn(async (task,prompt)=>{
+    assert.equal(task.workSession,sid);
+    assert.match(prompt,/当前可见检查通过/);
+    await f.complete(task);
+  });
+  await f.tick(await next());
+  assert.equal((await f.bot.findTask(id))?.status,"done");
 });
