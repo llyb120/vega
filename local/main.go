@@ -395,8 +395,9 @@ func executeWithStore(ctx context.Context, j job, store *bashJobStore) map[strin
 	}
 	if j.Op == "exec_poll" {
 		var raw struct {
-			JobID string `json:"jobId"`
-			Wait  *int   `json:"wait"`
+			JobID             string  `json:"jobId"`
+			Wait              *int    `json:"wait"`
+			AfterOutputCursor *uint64 `json:"afterOutputCursor"`
 		}
 		if json.Unmarshal(j.Args, &raw) != nil || strings.TrimSpace(raw.JobID) == "" {
 			return failure("jobId required")
@@ -407,7 +408,7 @@ func executeWithStore(ctx context.Context, j job, store *bashJobStore) map[strin
 			wait = *raw.Wait
 			allowZero = true
 		}
-		return store.pollWithWait(raw.JobID, wait, allowZero, ctx)
+		return store.pollWithOutput(raw.JobID, wait, allowZero, ctx, raw.AfterOutputCursor)
 	}
 	if j.Op == "exec_kill" {
 		var req execPollReq

@@ -578,6 +578,7 @@ test("hello capabilities (backgroundBash, bashIdempotentPoll, adaptiveYield) sur
     backgroundBash: true,
     bashIdempotentPoll: true,
     adaptiveYield: true,
+    bashOutputCursorV1: true,
   });
   const agent = f.hub.active(owner, details.clientId)!;
   assert.equal(agent.backgroundBash, true);
@@ -585,6 +586,7 @@ test("hello capabilities (backgroundBash, bashIdempotentPoll, adaptiveYield) sur
     backgroundBash: true,
     bashIdempotentPoll: true,
     adaptiveYield: true,
+    bashOutputCursorV1: true,
   });
 
   // 1. Plain ping (without capability fields) must NOT wipe backgroundBash or capabilities.
@@ -594,6 +596,7 @@ test("hello capabilities (backgroundBash, bashIdempotentPoll, adaptiveYield) sur
     backgroundBash: true,
     bashIdempotentPoll: true,
     adaptiveYield: true,
+    bashOutputCursorV1: true,
   });
 
   // 2. Tool result refresh must NOT wipe backgroundBash or capabilities.
@@ -606,15 +609,17 @@ test("hello capabilities (backgroundBash, bashIdempotentPoll, adaptiveYield) sur
     backgroundBash: true,
     bashIdempotentPoll: true,
     adaptiveYield: true,
+    bashOutputCursorV1: true,
   });
 
   // 3. Ping attempting to pass false capability flags cannot mutate immutable hello capabilities.
-  await f.sockets.message(socket.id, { type: "ping", backgroundBash: false, bashIdempotentPoll: false, adaptiveYield: false });
+  await f.sockets.message(socket.id, { type: "ping", backgroundBash: false, bashIdempotentPoll: false, adaptiveYield: false, bashOutputCursorV1: false });
   assert.equal(agent.backgroundBash, true);
   assert.deepEqual(agent.capabilities, {
     backgroundBash: true,
     bashIdempotentPoll: true,
     adaptiveYield: true,
+    bashOutputCursorV1: true,
   });
 
   // 4. Even after grace expiry removes the agent from hub, a live socket heartbeat rebuilds it with hello capabilities intact.
@@ -629,6 +634,7 @@ test("hello capabilities (backgroundBash, bashIdempotentPoll, adaptiveYield) sur
     backgroundBash: true,
     bashIdempotentPoll: true,
     adaptiveYield: true,
+    bashOutputCursorV1: true,
   });
 });
 

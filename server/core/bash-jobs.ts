@@ -295,11 +295,13 @@ export type BashJob = {
   killDetailed?: () => Promise<BashKillDetailedResult>;
   /** Acknowledgement invoked when a finished remote job is consumed on bashIdempotentPoll clients. */
   ackRemote?: () => void | Promise<void>;
+  /** Cursor of the latest applied remote output snapshot. */
+  remoteOutputCursor?:number;
   /** Local-client poll; when set, the process lives on the client. */
   pollRemote?: (
     waitSecs: number,
-    signal?: AbortSignal,
-  ) => Promise<{ running: boolean; output?: string; truncated?: boolean; exitCode?: number; error?: string }>;
+    signal?: AbortSignal,afterCursor?:number,
+  ) => Promise<{ running: boolean; output?: string; truncated?: boolean; exitCode?: number; error?: string;outputCursor?:number;cursorWatched?:boolean }>;
 };
 
 type Waiter = () => void;
@@ -741,6 +743,13 @@ export function appendBashOutput(job: BashJob, text: string, truncated = false) 
   emitProgress(job, text);
 }
 
+function acceptRemoteRunning(job:BashJob,result:Awaited<ReturnType<NonNullable<BashJob["pollRemote"]>>>) {
+  const cursor=result.outputCursor;
+  // A superseded snapshot cannot move the applied cursor backwards.
+  if(cursor!==undefined && cursor<(job.remoteOutputCursor??0)) return;
+  if(result.output!=null) {syncRemoteSnapshotOutput(job,result.output,!!result.truncated);job.remoteOutputCursor=cursor;}
+  else if(result.truncated) job.truncated=true;
+}
 function syncRemoteSnapshotOutput(job: BashJob, output: string, truncated: boolean) {
   const buf = getBuffer(job);
   const prevTail = buf.tail(4000), wasTruncated = job.truncated;
@@ -955,15 +964,15 @@ function startRemoteBackgroundPoller(
             // round trips without delaying completion. Keep output observers responsive.
             const watching = cursorSubs.has(job.session) || [...(progressSubs.get(job.session) || [])].some(sub => sub.jobId == null || sub.jobId === job.id);
             const requested = Math.min(watching ? waitSecs : idleWaitSecs, remaining);
-            const result = await job.pollRemote!(requested, ctrl.signal);
-            backoffMs = 200;
-            if (terminal(job)) return;
+            const cursor=watching?job.remoteOutputCursor:undefined;
+            const result=await job.pollRemote!(requested,ctrl.signal,cursor);
+            backoffMs=200;
+            if(terminal(job)||ctrl.signal.aborted||allInterrupted())return;
             if (!result.running) {
               completeBashJob(job, result);
               return;
             }
-            if (result.output != null) syncRemoteSnapshotOutput(job, result.output, !!result.truncated);
-            else if (result.truncated) job.truncated = true;
+            acceptRemoteRunning(job,result);
             // A conforming client holds this RPC until completion or its requested timeout.
             // Older/proxied implementations can return a running snapshot immediately. A
             // tight async loop here can even starve the watchdog. Pace only early returns.
@@ -972,7 +981,11 @@ function startRemoteBackgroundPoller(
             // peer may answer every call immediately with a *different* timestamp,
             // counter or real log line. All new output still goes to observers, but
             // only an actually held RPC resets early-return backoff (50ms .. 1s).
-            if (elapsed < Math.min(1000, requested * 1000)) {
+            // Native writes coalesce for 250ms at the source; do not delay terminal by adding
+            // server sleep after a negotiated progress event. Legacy pacing remains unchanged.
+            const nativeWake=result.cursorWatched===true && cursor!==undefined && result.outputCursor!==undefined &&
+              result.outputCursor>cursor && result.output!=null && elapsed>=200;
+            if (!nativeWake && elapsed < Math.min(1000, requested * 1000)) {
               const pause = Math.min(earlyRunningMs - elapsed, job.deadline - Date.now());
               if (pause > 0) await sleepAbortable(job, pause, ctrl.signal, allInterrupted);
               earlyRunningMs = Math.min(1000, earlyRunningMs * 2);
@@ -1051,10 +1064,10 @@ export async function pollBash(
       const remaining = Math.max(1, Math.ceil((job.deadline - Date.now()) / 1000));
       const effectiveWait = wait === 0 ? 0 : Math.min(wait, remaining);
       const result = await job.pollRemote(effectiveWait, signal);
-      if (!result.running) completeBashJob(job, result);
-      else {
-        if (result.output != null) syncRemoteSnapshotOutput(job, result.output, !!result.truncated);
-        else if (result.truncated) job.truncated = true;
+      signal?.throwIfAborted();
+      if(!terminal(job)) {
+        if(!result.running)completeBashJob(job,result);
+        else acceptRemoteRunning(job,result);
       }
     } else if (wait > 0) {
       const until = Math.min(job.deadline, Date.now() + wait * 1000);

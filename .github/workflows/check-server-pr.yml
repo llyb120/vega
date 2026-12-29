@@ -8,6 +8,13 @@ on:
       - 'shared/**'
       - 'web/**'
       - 'local/extension/vega-chrome/**'
+      - 'local/bash_jobs.go'
+      - 'local/process.go'
+      - 'local/main.go'
+      - 'local/direct.go'
+      - 'local/bash_*_test.go'
+      - 'local/go.mod'
+      - 'local/go.sum'
       - 'docker/cloud-exec.mjs'
       - 'package.json'
       - 'package-lock.json'
@@ -314,23 +321,67 @@ jobs:
           VEGA_MATTER_SCENARIOS=workspace-unread,workspace-unread-readonly,workspace-unread-matter node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
           VEGA_MATTER_SCENARIOS=matter-attention,matter-attention-readonly,matter-attention-member,matter-attention-session-race node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
 
+  native-shell:
+    name: Native shell output and terminal receipts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: local/go.mod
+          cache-dependency-path: local/go.sum
+      - name: Install locked dependencies
+        run: npm ci --no-fund --no-audit
+      - name: Native output, quiet lease, cancellation and legacy wire contracts
+        working-directory: local
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -o pipefail
+          go test -json -mod=readonly -run '^Test(NativeBashOutputCursorWire|OutputCursorAtomicArmAndSnapshot|CursorCancelIsNotCommandCancel|DirectHelloCapabilitiesWireOpsAndRelaySurvivesReconnect)$' -count=1 . | tee "$RUNNER_TEMP/vega-native-shell.jsonl"
+          python3 - "$RUNNER_TEMP/vega-native-shell.jsonl" <<'PYTHON'
+          import json, sys
+          expected = {"TestNativeBashOutputCursorWire", "TestOutputCursorAtomicArmAndSnapshot", "TestCursorCancelIsNotCommandCancel", "TestDirectHelloCapabilitiesWireOpsAndRelaySurvivesReconnect"}
+          with open(sys.argv[1]) as source:
+              passed = {row.get("Test") for row in map(json.loads, source) if row.get("Action") == "pass"}
+          if not expected <= passed:
+              raise SystemExit("Mandatory native tests missing: " + ", ".join(sorted(expected - passed)))
+          PYTHON
+          go test -mod=readonly -tags native_cursor_fixture -c -o "$RUNNER_TEMP/vega-bash-cursor-peer" .
+      - name: Real native and H3 event routing, stop and protocol negotiation
+        run: |
+          test -x "$RUNNER_TEMP/vega-bash-cursor-peer"
+          VEGA_NATIVE_CURSOR_PEER="$RUNNER_TEMP/vega-bash-cursor-peer" node --import tsx --test --test-timeout=60000 tests/native-bash-cursor-http.native.ts
+          set -o pipefail
+          node --import tsx --test --test-reporter=tap --test-concurrency=1 --test-name-pattern='negotiated host output cursor|hello capabilities|remote cursor does not regress' tests/local-agent.test.ts tests/client-socket.test.ts tests/bash-peek-observer.test.ts | tee "$RUNNER_TEMP/vega-native-negotiation.tap"
+          grep -Fx '# pass 3' "$RUNNER_TEMP/vega-native-negotiation.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/vega-native-negotiation.tap"
+
   # Preserve the original named status check: existing branch rules must
   # require the entire suite, not just the first parallel job. A failure,
   # cancellation or skip is never a passing regression gate.
   server:
     name: Typecheck and server task regressions
-    needs: [server-core, matter-browser]
+    needs: [server-core, matter-browser, native-shell]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Require both regression jobs to pass
+      - name: Require all regression jobs to pass
         env:
           SERVER_CORE_RESULT: ${{ needs.server-core.result }}
           MATTER_BROWSER_RESULT: ${{ needs.matter-browser.result }}
+          NATIVE_SHELL_RESULT: ${{ needs.native-shell.result }}
         run: |
-          if [[ "$SERVER_CORE_RESULT" != success || "$MATTER_BROWSER_RESULT" != success ]]; then
-            echo "Required regressions did not both pass (core=$SERVER_CORE_RESULT, matter=$MATTER_BROWSER_RESULT)." >&2
+          if [[ "$SERVER_CORE_RESULT" != success || "$MATTER_BROWSER_RESULT" != success || "$NATIVE_SHELL_RESULT" != success ]]; then
+            echo "Required regressions did not all pass (core=$SERVER_CORE_RESULT, matter=$MATTER_BROWSER_RESULT, native-shell=$NATIVE_SHELL_RESULT)." >&2
             exit 1
           fi
 

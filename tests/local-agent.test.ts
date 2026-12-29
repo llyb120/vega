@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, access } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LocalAgents, LocalAgentUnavailable } from "../server/core/local-agent";
+import { LocalAgents, LocalAgentUnavailable, localShellPoll } from "../server/core/local-agent";
 import { Store } from "../server/core/store";
 import { Auth, type Principal } from "../server/core/auth";
 import { eventAllowed } from "../server/core/http-auth";
@@ -226,4 +226,21 @@ test("a live-socket browser timeout does not suspend the client or claim reconne
   assert.equal(agent.reconnecting, false, "healthy timeout must not enter reconnect recovery");
   assert.equal(agent.transport, transport, "control channel stays bound");
   assert.equal(events.some((e) => e.data.op === "cancel"), true);
+});
+
+test("a negotiated host output cursor is sent only on scoped observation, not older devices or explicit terminal waits",async t=>{
+  const hub=new LocalAgents(),sent:any[]=[];t.after(()=>hub.close());
+  const transport=wire(sent, details.instance, job=>queueMicrotask(()=>hub.result("alice",{id:job.id,instance:details.instance,result:{running:true,output:"READY",outputCursor:3}})));
+  hub.connect("alice",{...details,backgroundBash:true,bashIdempotentPoll:true},transport);
+  const agent=hub.active("alice",details.clientId)!;
+  const legacy=await localShellPoll(hub,agent,"job-1",15,idle(),2);
+  assert.equal(sent.at(-1).data.args.afterOutputCursor,undefined);assert.equal(legacy.outputCursor,undefined);
+  hub.connect("alice",{...details,backgroundBash:true,bashIdempotentPoll:true,bashOutputCursorV1:true},transport);
+  const next=await localShellPoll(hub,agent,"job-1",15,idle(),2);
+  assert.equal(sent.at(-1).data.args.afterOutputCursor,2);assert.equal(next.outputCursor,3);assert.equal(next.cursorWatched,true);
+  await localShellPoll(hub,agent,"job-1",30,idle());assert.equal(sent.at(-1).data.args.afterOutputCursor,undefined);
+  await localShellPoll(hub,agent,"job-1",0,idle(),3);assert.equal(sent.at(-1).data.args.afterOutputCursor,undefined);
+  hub.connect("alice",{...details,backgroundBash:true,bashIdempotentPoll:true,bashOutputCursorV1:false},transport);
+  const downgraded=await localShellPoll(hub,agent,"job-1",15,idle(),3);
+  assert.equal(sent.at(-1).data.args.afterOutputCursor,undefined);assert.equal(downgraded.outputCursor,undefined);
 });

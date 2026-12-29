@@ -42,6 +42,10 @@ type limitedOutput struct {
 	tailFull  bool
 	dropped   int64
 	truncated bool
+
+	// Opaque write generation, with a lazily allocated notification.
+	outputCursor  uint64
+	outputChanged chan struct{}
 }
 
 func (b *limitedOutput) limitsLocked() (int, int) {
@@ -66,6 +70,11 @@ func (b *limitedOutput) Write(p []byte) (int, error) {
 	total := len(p)
 	if total == 0 {
 		return 0, nil
+	}
+	b.outputCursor++
+	if b.outputChanged != nil {
+		close(b.outputChanged)
+		b.outputChanged = nil
 	}
 	headCap, tailCap := b.limitsLocked()
 	rem := p
@@ -174,9 +183,27 @@ func trimLeadingUTF8Continuation(p []byte) []byte {
 }
 
 func (b *limitedOutput) Snapshot() (string, bool) {
+	text, cut, _ := b.snapshotWithCursor()
+	return text, cut
+}
+func (b *limitedOutput) snapshotWithCursor() (string, bool, uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-
+	text, cut := b.snapshotLocked()
+	return text, cut, b.outputCursor
+}
+func (b *limitedOutput) watchAfter(cursor uint64) (bool, <-chan struct{}) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.outputCursor != cursor {
+		return true, nil
+	}
+	if b.outputChanged == nil {
+		b.outputChanged = make(chan struct{})
+	}
+	return false, b.outputChanged
+}
+func (b *limitedOutput) snapshotLocked() (string, bool) {
 	if !b.truncated {
 		var buf bytes.Buffer
 		buf.Grow(len(b.head) + len(b.tail))
