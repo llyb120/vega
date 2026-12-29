@@ -163,9 +163,15 @@ test("read supports image dimensions, crop tiling (with right/bottom clamping), 
   assert.deepEqual(sniffed.value.crop, { x: 0, y: 0, width: 100, height: 100 });
   assert.equal(sniffed.images?.length, 1);
 
-  // Out-of-bounds crop origin and crop on text files are rejected.
+  // Real images retain strict crop validation; an otherwise valid crop is irrelevant to text.
   await assert.rejects(tools.read({ path: imgPath, crop: { x: 400, y: 0, width: 50, height: 50 } }), /exceeds image bounds/);
-  await assert.rejects(tools.read({ path: txtPath, crop: { x: 0, y: 0, width: 50, height: 50 } }), /only supported for image/);
+  await assert.rejects(tools.read({ path: imgPath, crop: { x: 0, y: 0, width: -1, height: 50 } }), /crop requires integer/);
+  const text = await tools.read({ path: txtPath });
+  const recovered = await tools.read({ path: txtPath, crop: { x: 0, y: 0, width: 50, height: 50 } });
+  assert.deepEqual(recovered.value, text.value);
+  assert.match(recovered.text!, /已忽略 crop：这里按文本读取，没有进行像素裁剪/);
+  assert.match(recovered.text!, /1\|hello\n2\|world/);
+  assert(!recovered.images?.length);
 });
 
 test("privateDownloadReceipt surfaces structured interruption diagnostics and actionable guidance", async t => {

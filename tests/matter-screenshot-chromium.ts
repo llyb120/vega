@@ -3,6 +3,7 @@ import {spawn} from "node:child_process";
 import {join} from "node:path";
 import {randomUUID} from "node:crypto";
 import {realpath} from "node:fs/promises";
+import sharp from "sharp";
 import type {RequestListener} from "node:http";
 import type {Readable,Writable} from "node:stream";
 import type {Store,Session} from "../server/core/store";
@@ -28,14 +29,40 @@ export async function captureFixture(store:Store,dir:string){
   async function tab(){const target=await call("Target.createTarget",{url:"about:blank"});return (await call("Target.attachToTarget",{targetId:target.targetId,flatten:true})).sessionId as string;}
   const [a,b]=await Promise.all([tab(),tab()]);const clients:Record<string,string>={a,b};
   for(const id of [a,b])await call("Emulation.setDeviceMetricsOverride",{width:320,height:150,deviceScaleFactor:1,mobile:false},id);
-  const chrome=new Chrome(store,{} as any,"");chrome.cdp=async(tag,method,params)=>call(method,params as object,clients[tag]);
+  const chrome=new Chrome(store,{} as any,"");
+ chrome.cdp=async(tag,method,params)=>{
+   const target=clients[tag];assert(target,"unknown capture target");
+   if(method==="Page.captureScreenshot"){
+     // The real extension serializes tab activation + screenshot and reveals
+     // hidden windows (worker.js ensureVisibleForShot / runWindowShot). This
+     // raw CDP fixture bypasses that transport. Restore its foreground
+     // contract *inside* Chrome.capture's visualGate; concurrently preparing
+     // two expert pages must not switch focus during another page's capture.
+     await call("Page.bringToFront",{},target);
+     const paint=await call("Runtime.evaluate",{
+       expression:"new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(document.visibilityState))))",
+       awaitPromise:true,returnByValue:true,
+     },target);
+     assert.equal(paint.result?.value,"visible","exact screenshot target must have a visible painted frame");
+   }
+   return call(method,params as object,target);
+ };
   async function capture(session:Session,index:number){
    const tag=index<100?"a":"b";
-   const color=tag==="a"?[32,69,100+index]:[160,index-75,38];
-   await call("Runtime.evaluate",{expression:"document.body.style='color:white;font:24px sans-serif;background:rgb("+color.join(",")+")';document.body.textContent='Synthetic capture "+index+"';true"},clients[tag]);
+   // Adjacent frames differ more than twice the decoder's three-level tolerance.
+   const color=tag==="a"?[32,69,20+index*11]:[160,35+(index-100)*30,38];
+   await call("Runtime.evaluate",{expression:"document.body.style='color:white;font:24px sans-serif;margin:0;background:rgb("+color.join(",")+")';document.body.textContent='Synthetic capture "+index+"';true"},clients[tag]);
    const o:any={id:randomUUID().replaceAll("-",""),images:[],tabTag:tag,frames:[],pages:[{viewport:{width:320,height:150,devicePixelRatio:1},document:"fixture"}]};
    await chrome.capture(session.id,o,{});
-   assert.equal(o.images.length,1);assert.equal(o.images[0].pixelWidth,320);return {mime:"image/webp",url:String(o.images[0].url),path:String(o.images[0].path)};
+   assert.equal(o.images.length,1);
+   assert.equal(o.images[0].pixelWidth,320);assert.equal(o.images[0].pixelHeight,150);
+   // Prove the archived image is a fresh capture of this specific expert's
+   // page, rather than a stale frame/other active tab with the same size.
+   const pixel=await sharp(String(o.images[0].path)).extract({left:319,top:149,width:1,height:1}).removeAlpha().raw().toBuffer();
+   assert.equal(pixel.length,3);
+   for(let channel=0;channel<3;channel++)assert(Math.abs(pixel[channel]-color[channel])<=3,
+     `capture ${index} channel ${channel}: expected ${color[channel]}, got ${pixel[channel]}`);
+   return {mime:"image/webp",url:String(o.images[0].url),path:String(o.images[0].path)};
   }
   return {capture,close};
  }catch(e){await close();throw e;}
