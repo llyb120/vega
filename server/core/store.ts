@@ -701,7 +701,7 @@ export class Store {
       await store.prepareSchema(mode);
       if (db.dialect === "sqlite" && !temporary) await chmod(target, 0o600);
     } catch (e) {
-      await store.close();
+      await store.close().catch(() => {}); // preserve the original database startup error
       throw e;
     }
     return store;
@@ -908,9 +908,11 @@ export class Store {
     this.settingsCache.clear();
     this.objectCache.clear();
     this.userConfigCache.clear();
-    await this.db.close();
-    // A throwaway database's files are as temporary as it is.
-    if (this.temporary) await rm(this.files.root, { recursive: true, force: true });
+    try { await this.db.close(); }
+    finally {
+      // A throwaway database's files are as temporary as it is.
+      if (this.temporary) await rm(this.files.root, { recursive: true, force: true });
+    }
   }
   /** Drop cached settings/object snapshots (test helper or manual refresh). */
   invalidateCaches() {

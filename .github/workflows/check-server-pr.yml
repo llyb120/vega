@@ -52,6 +52,7 @@ jobs:
             tests/provider-polaris-history.test.ts \
             tests/tool-argument-recovery.test.ts \
             tests/provider-length-diagnostics.test.ts \
+            tests/sqlite-tuning.test.ts \
             tests/provider-raw-response.test.ts
       - name: Task engine, coding advisers, and delivery regressions
         run: >-

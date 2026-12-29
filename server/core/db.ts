@@ -120,16 +120,42 @@ export abstract class Db {
 const SQLITE_WORKER = `
 const { parentPort, workerData } = require("node:worker_threads");
 const { DatabaseSync } = require("node:sqlite");
-const db = workerData.readOnly
-  ? new DatabaseSync(workerData.path, { readOnly: true })
-  : new DatabaseSync(workerData.path);
+let db;
+try {
+  db = workerData.readOnly
+    ? new DatabaseSync(workerData.path, { readOnly: true })
+    : new DatabaseSync(workerData.path);
+  // Install a busy handler before touching the database's journal/schema. A
+  // concurrent rollback-to-WAL upgrade can still return BUSY immediately
+  // (SQLite may skip the handler). Retry only these idempotent startup PRAGMAs,
+  // within one bounded wall-clock budget on this worker, not ordinary queries.
+  const pragmas = workerData.readOnly
+    ? ["query_only=ON", "synchronous=NORMAL", "temp_store=MEMORY", "cache_size=-32000"]
+    : ["journal_mode=WAL", "synchronous=NORMAL", "foreign_keys=ON", "temp_store=MEMORY", "cache_size=-32000"];
+  const deadline = performance.now() + 5000;
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  for (const pragma of pragmas) {
+    let delay = 20;
+    for (;;) {
+      db.exec("PRAGMA busy_timeout=" + Math.max(1, Math.min(1000, Math.ceil(deadline - performance.now()))));
+      try { db.exec("PRAGMA " + pragma); break; }
+      catch (e) {
+        const primary = Number.isInteger(e.errcode) ? e.errcode & 255 : -1;
+        const left = deadline - performance.now();
+        if ((primary !== 5 && primary !== 6) || left <= 0) throw e;
+        Atomics.wait(sleeper, 0, 0, Math.min(delay, left));
+        if (performance.now() >= deadline) throw e;
+        delay = Math.min(200, delay * 2);
+      }
+    }
+  }
+  db.exec("PRAGMA busy_timeout=5000");
+} catch (e) {
+  try { db?.close(); } catch {} // preserve the original startup error
+  throw e;
+}
 const statements = new Map();
 let lastGen = 0;
-if (workerData.readOnly) {
-  db.exec("PRAGMA query_only=ON; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000");
-} else {
-  db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000");
-}
 parentPort.postMessage({ ready: true });
 const prepare = (sql) => {
   let s = statements.get(sql);
@@ -176,8 +202,10 @@ class SqliteWorker {
   private worker: Worker;
   private pending = new Map<number, { resolve(v: any): void; reject(e: Error): void }>();
   private next = 0;
+  private failure?: Error;
+  private closing?: Promise<void>;
   isReady = false;
-  readonly ready: Promise<void>;
+  private readonly ready: Promise<void>;
   constructor(path: string, readOnly: boolean) {
     this.worker = new Worker(SQLITE_WORKER, { eval: true, workerData: { path, readOnly } });
     this.worker.unref();
@@ -188,8 +216,7 @@ class SqliteWorker {
     this.ready.catch(() => {});
     this.worker.on("message", (msg) => {
       if (msg?.ready) {
-        this.isReady = true;
-        resolveReady();
+        if (!this.failure) { this.isReady = true; resolveReady(); }
         return;
       }
       const { id, value, error } = msg;
@@ -200,33 +227,55 @@ class SqliteWorker {
       if (error) call.reject(Object.assign(new Error(error.message), { code: error.code }));
       else call.resolve(value);
     });
-    this.worker.on("error", (e) => {
-      if (!this.isReady) rejectReady(e);
+    const fail = (e: Error) => {
+      // Preserve the first error (including SQLite's numeric error code).
+      // Exit often follows an error; never let either leave future calls hung.
+      if (this.failure) return;
+      this.failure = e;
+      this.isReady = false;
+      rejectReady(e);
       for (const call of this.pending.values()) call.reject(e);
       this.pending.clear();
-    });
-    this.worker.on("exit", (code) => {
-      const err = new Error(`SQLite worker exited unexpectedly (${code})`);
-      if (!this.isReady) rejectReady(err);
-      for (const call of this.pending.values()) call.reject(err);
-      this.pending.clear();
-    });
+      this.worker.unref();
+    };
+    this.worker.on("error", fail);
+    this.worker.on("exit", (code) => fail(new Error(`SQLite worker exited unexpectedly (${code})`)));
   }
-  send(op: string, sql: string, params: unknown[], gen: number) {
+  async waitReady() {
+    if (this.failure) throw this.failure;
+    if (!this.isReady) {
+      this.worker.ref();
+      try { await this.ready; }
+      finally { if (!this.pending.size) this.worker.unref(); }
+    }
+    if (this.failure) throw this.failure;
+  }
+  send(op: string, sql: string, params: unknown[], gen: number): Promise<any> {
+    if (this.failure) return Promise.reject(this.failure);
+    if (!this.isReady) return this.waitReady().then(() => this.send(op, sql, params, gen));
     return new Promise<any>((resolve, reject) => {
       const id = ++this.next;
       // The worker keeps the process alive only while a statement is in flight.
       if (!this.pending.size) this.worker.ref();
       this.pending.set(id, { resolve, reject });
-      this.worker.postMessage({ id, op, sql, params: params.map((p) => (p === undefined ? null : p)), gen });
+      try { this.worker.postMessage({ id, op, sql, params: params.map((p) => (p === undefined ? null : p)), gen }); }
+      catch (e) {
+        this.pending.delete(id);
+        if (!this.pending.size) this.worker.unref();
+        reject(e);
+      }
     });
   }
-  async close() {
-    try {
-      await this.send("close", "", [], 0);
-    } finally {
-      await this.worker.terminate();
-    }
+  close() {
+    return this.closing ??= (async () => {
+      try {
+        if (!this.failure) await this.send("close", "", [], 0);
+      } catch (e) {
+        if (!this.failure) throw e;
+      } finally {
+        await this.worker.terminate();
+      }
+    })();
   }
 }
 
@@ -252,7 +301,7 @@ export class Sqlite extends Db {
     return this.main.send(op, sql, params, this.schemaGen);
   }
   private async sendReader(sql: string, params: unknown[]) {
-    if (!this.main.isReady) await this.main.ready;
+    if (!this.main.isReady) await this.main.waitReady();
     if (this.closing) throw new Error("Database is closed");
     if (!this.reader) this.reader = new SqliteWorker(this.path, true);
     return this.reader.send("all", sql, params, this.schemaGen);
@@ -270,8 +319,8 @@ export class Sqlite extends Db {
       // Close the reader first so the writer is the final handle to checkpoint and clean up WAL files.
       const reader = this.reader;
       this.reader = undefined;
-      if (reader) await reader.close();
-      await this.writer.run(() => this.main.close());
+      try { if (reader) await reader.close(); }
+      finally { await this.writer.run(() => this.main.close()); }
     })();
     return this.closing;
   }
