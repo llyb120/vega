@@ -28,6 +28,7 @@ import { employeeMoodWeather } from "../../core/soul";
 import { userExperienceGraph } from "../../core/experience-access";
 import { isReportSave,saveArtifactReview } from "../../core/artifact-annotations";
 import { DELIVERY,type ArtifactReview } from "../../../shared/artifact-annotations";
+import {matterBrowserShots,shotPosition,privateCapturePath} from "../../core/matter-browser-shots";
 import { historicalStepId } from "../../core/bot-artifact-archive";
 import { retiredContext,RETIRED_TASK_HISTORY } from "../../core/retired-task-history";
 import { isFinalDeliveryVersionStatus } from "../../../shared/delivery-version-history";
@@ -1141,7 +1142,7 @@ export default defineEventHandler(async (event) => {
       let resolved: { file: string; parts: string[] };
       try { resolved = store.files.fromHttpParts(path.slice(1)); } catch { throw new AuthError(404, "File not found"); }
       check(store.files.isHttpAccessible(resolved.file, resolved.parts) && await auth.canFile(user, resolved.parts), 404, "File not found");
-      return await sendArchiveFile(event, store, resolved.file, resolved.parts, "private, max-age=31536000, immutable");
+      return await sendArchiveFile(event, store, resolved.file, resolved.parts, privateCapturePath(resolved.parts) ? "private, no-store" : "private, max-age=31536000, immutable");
     }
     if (path[0] === "blobs" && method === "GET") {
       check(await auth.canBlob(user, path[1]), 404, "Blob not found");
@@ -1636,6 +1637,18 @@ export default defineEventHandler(async (event) => {
           store.afterCommit(()=>{engine.emit({type:"employee_changed",targetUser:user.id,data:{employeeId:employee.employeeId}});});
           return {ok:true};
         });
+      }
+      if(path[2]==="tasks"&&path.length===5&&path[4]==="execution-images"&&method==="GET"){
+        setHeader(event,"Cache-Control","private, no-store");
+        check(access.mine,404,"截图不可用");
+        const anchor=query.get("anchor"),image=query.get("image")??undefined,before=query.get("before")??undefined;
+        check(!!anchor&&anchor.length<=128&&[...query.keys()].every(k=>["anchor","before","image"].includes(k)&&query.getAll(k).length===1)&&
+          !(image!==undefined&&before!==undefined)&&[image,before].every(v=>v===undefined||!!shotPosition(v)),400,"Invalid screenshot request");
+        const scoped=await store.transaction(()=>matterBrowserShots(store,auth,user,{employee:base.id,task:path[3],anchor},{image,before}));
+        const live=await auth.user(user.id),p=await employee.profile();
+        check(scoped&&live&&!live.disabled&&!employee.deleting&&live.role===user.role&&p.ownerId===base.ownerId&&p.ownerId===live.id,404,"截图不可用");
+        if(scoped.type==="file")return await sendArchiveFile(event,store,scoped.file,scoped.parts,"private, no-store");
+        return {matter:scoped.matter,task:scoped.task,images:scoped.images,...(scoped.before?{before:scoped.before}:{})};
       }
       // Unified directory is read-only; archive references are not executable matter IDs.
       if(path[2]==="matters"&&path.length===3&&method==="GET"&&query.has("view")){

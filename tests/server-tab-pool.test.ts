@@ -142,11 +142,30 @@ test("native Chromium: available capacity after host restart is based on actual,
 test("operator example: seven separate physical Chromium profiles hold 20 pages; the 21st dispatch waits for an actual close",{
   skip:!process.env.VEGA_POOL_TEST_CHROME || process.env.VEGA_POOL_TEST_TWENTY!=="1",timeout:75000,
 },async t=>{
-  const {dir}=await dbFile(t),db=await Store.open(":memory:");t.after(()=>db.close());
-  const p=new ServerTabPool(db,20,"example",35);t.after(()=>p.close());
+  const dir=await mkdtemp(join(tmpdir(),"vega-pool-"));
+  const db=await Store.open(":memory:").catch(async error=>{await rm(dir,{recursive:true,force:true});throw error;});
+  const p=new ServerTabPool(db,20,"example",35);
+  const nativeClosers:(()=>Promise<void>)[]=[], openings:Promise<string>[]=[];
+  // One cleanup hook, with dependent resources released in order. Node skips
+  // later after hooks when an earlier one rejects; deleting live Chrome
+  // profiles first can hide the original failure and leave seven processes.
+  t.after(async()=>{
+    const failures:unknown[]=[];
+    const attempt=async(close:()=>void|Promise<void>)=>{try{await close();}catch(error){failures.push(error);}};
+    await attempt(()=>p.close());
+    // Let any in-flight CDP sends finish or reject before closing their ledger.
+    for(const result of await Promise.allSettled(nativeClosers.map(close=>Promise.resolve().then(close)))){
+      if(result.status==="rejected")failures.push(result.reason);
+    }
+    await Promise.allSettled(openings);
+    await attempt(()=>db.close());
+    // Browser exit and its stdio closure are confirmed before removing profiles.
+    await attempt(()=>rm(dir,{recursive:true,force:true}));
+    if(failures.length)throw new AggregateError(failures,"20+1 managed browser fixture cleanup failed");
+  });
   const profiles:{cdp:Awaited<ReturnType<typeof chromium>>;owner:string;inventory:()=>Promise<string[]>}[]=[];
   for(let i=0;i<7;i++) {
-    const cdp=await chromium(t,join(dir,"profile-"+i)), owner="synthetic-owner-"+i;
+    const cdp=await chromium(t,join(dir,"profile-"+i),{gracefulCleanup:true,registerCleanup:close=>nativeClosers.push(close)}), owner="synthetic-owner-"+i;
     const inventory=async()=>(await cdp("Target.getTargets")).targetInfos.filter((x:any)=>x.type==="page").map((x:any)=>x.targetId) as string[];
     assert.equal((await inventory()).length,1);
     p.attach(owner,{inventory,active:()=>true});
@@ -154,9 +173,12 @@ test("operator example: seven separate physical Chromium profiles hold 20 pages;
   }
   let dispatched=0;
   const open=(idx:number,key:string)=>{const {owner,cdp}=profiles[idx]!;
-    return p.open(opts(owner,key),async()=>{
+    const opening=p.open(opts(owner,key),async()=>{
       dispatched++;return (await cdp("Target.createTarget",{url:"about:blank"})).targetId;
     });
+    // The original Promise.all/await assertions still propagate rejection.
+    // Retain every request so an earlier assertion failure cannot strand it.
+    openings.push(opening);void opening.catch(()=>{});return opening;
   };
   const all=await Promise.all(Array.from({length:13},(_,i)=>open(i%7,"initial"+i)));
   const counts=await Promise.all(profiles.map(async s=>(await s.inventory()).length));
