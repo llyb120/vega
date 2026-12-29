@@ -203,6 +203,9 @@ export type Message = {
   acpRejected?: number[] | "all";
   /** Model-only citation label for new parallel observations. Old prompt prefixes stay unchanged. */
   batchReceiptV1?: "main" | "phase";
+  /** Host-bound asynchronous observation. The original wire call already received a pending acknowledgement. */
+  asyncObservation?: { batch: number; index: number };
+  asyncPending?: Message["asyncObservation"];
   seq?: number;
   role: string;
   text?: string;

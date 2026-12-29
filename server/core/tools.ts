@@ -476,6 +476,7 @@ export type Outcome = {
   coverageRecorded?: boolean;
   /** Host-only: wait for a coordinator event after committing this batch's receipts. */
   awaitCoordinator?: true;
+  asyncPending?: Message["asyncObservation"];
   historicalRead?: true;
   consultation?: import("./task-advisors").Consultation;
   phaseWork?: Work;
@@ -585,7 +586,7 @@ function sniffImageBytes(data: Buffer): boolean {
   return false;
 }
 
-const AFTER_PARAM_DESCRIPTION = "本批更早调用序号（1-based，不含自身），无依赖省略";
+const AFTER_PARAM_DESCRIPTION = "只列本批直接前置序号（从1计）。如第3项等[1]、第4项等[2]、第5项汇合等[3,4]。无依赖省略，需读取结果决定参数时分轮调用。";
 /** Strictly standalone tools that never participate in _after dependency chains (task_complete keeps _after for closeout batches). */
 const OMIT_AFTER_TOOLS = new Set([
   "rsi_watch", "rsi_batch", "rsi_checkpoint", "rsi_propose",
@@ -2748,14 +2749,13 @@ export class Tools {
     if (call.name === "bash") {
       assert(!(a.background === true && a.detach === true), "background 和 detach 不能同时为 true");
       const endpoint = resolvedEndpoint!;
-      const batchYield = this.batchYield;
-      // Explicit background / detach requests keep their own short probe. Normal commands
-      // in a coordinated batch get a full independent window on both cloud and local hosts.
+      const batchYield = this.batchYield?.forCall(call);
+      const windowMs = bashYieldSecs(this.session) * 1000;
       const waitOpt = a.detach || a.background ? undefined
-        : this.session.asyncCoordinator ? { yieldMsOverride: bashYieldSecs(this.session) * 1000 }
-        : !batchYield ? undefined
-        : batchYield.isShrunk ? { yieldMsOverride: batchYield.graceMs }
-        : { onShrink: (cb: (graceMs: number) => void) => batchYield.registerShrink(cb) };
+        : batchYield?.isShrunk ? { yieldMsOverride: Math.min(windowMs, batchYield.graceMs) }
+        : { yieldMsOverride: windowMs, ...(batchYield && {
+            onShrink: (cb: (graceMs: number) => void) => batchYield.registerShrink(cb),
+          }) };
       const gitIdentityEnv = await this.gitIdentityEnvironment(String(a.command), endpoint);
       const localArgs = endpoint.agent && gitIdentityEnv
         ? { ...a, command: wrapLocalCommandWithEnv(String(a.command), gitIdentityEnv, endpoint.windows) }
@@ -2816,8 +2816,11 @@ export class Tools {
         const value = { jobId: result.jobId, output: result.text, exitCode: result.exitCode, killed: true };
         return { value, text: formatBashText(value), error: false };
       }
-      const wait = a.wait ?? 0;
-      assert(Number.isInteger(wait) && wait >= 0 && wait <= 600, "wait must be 0–600");
+      const requestedWait = a.wait ?? 0;
+      assert(Number.isInteger(requestedWait) && requestedWait >= 0 && requestedWait <= 600, "wait must be 0–600");
+      // Never pin a mixed turn to one job. The event loop delivers its terminal receipt.
+      const wait = this.session.asyncCoordinator && ((this.batchCalls?.length ?? 1) > 1 || this.coordinator?.busy)
+        && bashJob(jobId)?.waitable ? 0 : requestedWait;
       if (this.yieldBackground && this.batchCalls?.length === 1 && wait > 0) {
         const background = backgroundBashResult(this.session.id, jobId, true);
         if (background) {

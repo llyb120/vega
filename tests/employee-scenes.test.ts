@@ -2731,3 +2731,48 @@ for (const mode of ["fields", "page", "mixed"] as const) {
     assert.equal(hostAcceptance(job).semantic,"not_performed");
   });
 }
+
+test("a fast branch drives the next model decision while a slow read and its dependent stay in flight", {timeout:20000}, async t => {
+  const {engine, store, add, segment} = await fixture();
+  let slowDone!: () => void;
+  const slowEvent = new Promise<void>(resolve => { slowDone = resolve; });
+  const log: string[] = [];
+  const read = Tools.prototype.read;
+  t.mock.method(Tools.prototype, "read", async function(this: Tools, args: any) {
+    if (!args.path.startsWith("/fixture/")) return read.call(this, args);
+    const key = args.path.slice("/fixture/".length);
+    log.push(key);
+    if (key === "slow") await waitForFixtureSignal(slowEvent, this.signal, t.signal);
+    if (key === "next") slowDone();
+    return {value:{text:"data-"+key}};
+  });
+  let turn = 0;
+  const query = (id:string, after?:number[]) => ({id,name:"read",arguments:{path:"/fixture/"+id, ...(after && {_after:after})}});
+  const snapshots: string[] = [];
+  try {
+    engine.providers.chat = async (_model, _system, rows) => {
+      snapshots.push(JSON.stringify(rows));
+      switch (++turn) {
+        case 1: return {role:"assistant",calls:[query("slow"),query("fast"),query("child",[1]),query("sibling",[2])]};
+        case 2: return {role:"assistant",calls:[query("next")]};
+        default:
+          if (turn>7) throw Error("unexpected extra polling");
+          if (!rows.some(r=>r.text?.includes("data-child"))) return {role:"assistant",text:"等待剩余查询"};
+          return completed(rows);
+      }
+    };
+    const job = await segment(await add("核对两组配置"), true);
+    assert.match(snapshots[1], /data-sibling/);
+    assert.doesNotMatch(snapshots[1], /data-slow/);
+    assert.deepEqual(log.slice().sort(), ["child","fast","next","sibling","slow"]);
+    assert(log.indexOf("next") < log.indexOf("child"));
+    const rows = await store.messages(job.workSession!);
+    assert.equal(rows.filter(r=>r.asyncObservation).length,2);
+    assert(rows.filter(r=>r.asyncObservation).every(r=>isSuccessfulObservation(r,true)));
+    assert(rows.filter(r=>!r.asyncObservation && ["child","slow"].includes(r.callId||"")).every(r=>!isSuccessfulObservation(r,true)));
+    const view = JSON.parse(snapshots.at(-1)!);
+    assert.equal(view.filter((r:any)=>r.role==="tool" && r.callId==="slow").length,1);
+    assert.equal(view.filter((r:any)=>r.role==="user" && r.text?.includes("data-slow")).length,1);
+    assert.equal(job.status,"done",JSON.stringify(rows.slice(-2)).slice(-1000));
+  } finally { slowDone(); await engine.close(); await store.close(); }
+});
