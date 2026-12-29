@@ -4,6 +4,8 @@ import type { EmployeeProfile, Task } from "./employee";
 import type { Message, Session, Store } from "./store";
 import { modelHistoryMessage, modelHistoryRows } from "./retired-task-history";
 import { assert, clip, type Obj } from "./util";
+import {intentId} from "./matter-intent-projection";
+import {preservesUnannotatedBlocks} from "../../shared/intent-annotations";
 import { alignmentEnabled } from "../../shared/requirement-alignment";
 export { alignmentEnabled };
 
@@ -132,16 +134,31 @@ export function addUnderstanding(task: Task, value: Understanding, question?: st
   const revision = task.revision || 0;
   const fields = ["goal", "finding", "constraints", "assumptions", "acceptance", "counterexample", "preview", "change"] as const;
   const data = Object.fromEntries(fields.flatMap(k => value[k]?.trim() ? [[k, value[k]!.trim()]] : [])) as Understanding;
+  const mark=task.intentAnnotationBasis;
+  const pinned=mark&&mark.taskId===task.id&&mark.revision===revision?mark:undefined;
+  if(pinned){
+    const base=task.requirementHistory?.find(v=>intentId(v)===pinned.source);
+    assert(base,"这次批注对应的原意图已变化，请重新核对当前版本。");
+    for(const k of ["goal","constraints","assumptions","acceptance","counterexample","preview","finding","change"] as const){
+      const ranges=pinned.ranges.filter(n=>n.field===k);
+      if(!ranges.length){
+        if(base[k]===undefined)delete data[k];else (data as Record<string,string>)[k]=base[k]!;
+      }else if(base[k]!==data[k]){
+        assert(preservesUnannotatedBlocks(base[k]||"",data[k]||"",ranges),"请只更正批注对应的段落，保留"+({goal:"目标",constraints:"限制条件",assumptions:"前提假设",acceptance:"验收标准",counterexample:"反例",preview:"预览",finding:"新发现",change:"本次调整"}[k])+"中其他段落原文。");
+      }
+    }
+  }
   assert(data.goal && data.acceptance && data.counterexample, "需求理解须包含目标、可观察的验收方式和反例");
   if (data.finding && [data.goal, data.change, data.acceptance, data.counterexample].includes(data.finding)) delete data.finding;
   const next = { ...data, ...(question && { question: clip(question, 400) }), version: (previous?.version || 0) + 1, at: Date.now(), revision };
-  if (previous && previous.question === next.question && fields.every(k => previous[k] === next[k] || (k === "change" && !next.change))) {
+  if (!pinned && previous && previous.question === next.question && fields.every(k => previous[k] === next[k] || (k === "change" && !next.change))) {
     // A reminder or unrelated answer can advance the host revision without changing scope.
     previous.revision = revision;
     return;
   }
   // Keep this bounded on the task row, independent of the lifetime of the worker transcript.
   task.requirementHistory = [...(task.requirementHistory || []).slice(-19), next];
+  if(mark&&(!pinned||!question))delete task.intentAnnotationBasis;
   return next;
 }
 

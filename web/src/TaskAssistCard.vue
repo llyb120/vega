@@ -88,6 +88,9 @@ const needsDetail = computed(() =>
 );
 
 const hasStructuredInput = computed(() => options.value.length > 0 || fields.value.length > 0);
+// All of these choices already reply immediately. Keep the explicit button
+// for multi-select, additional text/fields, dangerous or partial delivery.
+const instantOptionsOnly=computed(()=>props.directChoice&&assist.value?.allowCustom===false&&!assist.value.multiSelect&&!fields.value.length&&options.value.length>0&&options.value.every(o=>!o.needsDetail&&!o.partialDelivery&&o.tone!=="danger"));
 const isVerificationOnly = computed(() => kind.value === "verification" && !hasStructuredInput.value);
 const isQuickOnly = computed(() =>
   !hasStructuredInput.value && !isVerificationOnly.value && quickActions.value.length > 0,
@@ -482,7 +485,7 @@ onBeforeUnmount(() => {
           ></textarea>
         </template>
         <p v-if="validationError" class="error" role="alert">{{ validationError }}</p>
-        <div class="actions end">
+        <div v-if="!instantOptionsOnly" class="actions end">
           <button class="primary" :disabled="busy">
             <Icon name="check" :size="15" />{{ options.length && !fields.length ? '确认选择并继续' : '提交并继续' }}
           </button>

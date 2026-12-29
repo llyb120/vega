@@ -5,7 +5,7 @@ import { taskDisplayTitle } from "./conversation.js";
 import { taskActivityTime } from "./task-activity.js";
 import { isEnded, isPartialDelivery, shortTime, taskDisplayStatus, taskLabel, taskTone } from "./task-status.js";
 
-const props = defineProps({ task: { type: Object, required: true }, current: Boolean, activity: Object, selectable: {type:Boolean,default:true} });
+const props = defineProps({ task: { type: Object, required: true }, current: Boolean, activity: Object, statusHeading: Boolean, selectable: {type:Boolean,default:true} });
 const emit = defineEmits(["select"]);
 const name = computed(() => taskDisplayTitle(props.task));
 const status = computed(() => taskDisplayStatus(props.task));
@@ -51,10 +51,10 @@ const note = computed(() => {
       <span v-else class="status-core"></span>
     </span>
     <span class="chain-item-content">
-      <span class="title">{{ name }} <small v-if="activity?.tag" class="row-tag">#{{activity.tag}}</small></span>
+      <span class="title" :class="statusHeading?['state',tone]:[]">{{ statusHeading ? label : name }} <small v-if="activity?.tag" class="row-tag">#{{activity.tag}}</small></span>
       <span v-if="note" class="chain-item-note" :title="note.kind + '：' + note.text"><span>{{ note.kind }}：</span>{{ note.text }}</span>
       <span class="chain-item-meta">
-        <span :class="['state', tone]">{{ label }}</span>
+        <span v-if="!statusHeading" :class="['state', tone]">{{ label }}</span>
         <span v-if="current" class="current-label">当前查看</span>
         <time v-if="at" :datetime="new Date(at.value).toISOString()">{{ at.label }} {{ shortTime(at.value) }}</time>
       </span>

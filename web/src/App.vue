@@ -742,6 +742,12 @@ const personalAttentionCount = computed(()=>personalAttentionEntry.value?.needsA
 const personalTaskAttention = task => canExecute.value&&!employee.value.readOnly&&
   (task.status==="waiting"||task.status==="approval")&&personalAttentionIds.value.has(task.id);
 const attentionTasks = computed(() => activeTasks.value.filter(personalTaskAttention));
+// A reminder reflects this reader's live request; never repeat the initiating prompt.
+const attentionExpanded=ref(false);
+watch([selectedEmployee,()=>attentionTasks.value.map(t=>t.id).join("|")],()=>{attentionExpanded.value=false;});
+const attentionReason=t=>t.status==="approval"?"等待你确认":({credential:"等待你授权",qr_login:"等待你登录",verification:"等待你核验",browser_action:"等待你操作网页"})[t.waitingAssist?.kind]||"等待你补充";
+function attentionCaption(t){const title=typeof t.title==="string"?t.title.trim():"";return title&&title!==String(t.text||"").trim()&&Array.from(title).length<=28&&!/[\r\n\/\\]|https?:|@|[a-f0-9]{16}/i.test(title)?title:"";}
+function openAttentionTask(t){if(!attentionTasks.value.some(x=>x.id===t.id))return;attentionExpanded.value=false;void openChatMatterSource(t.id);}
 const runningTasks = computed(() => activeTasks.value.filter((task) => isRunningTask(task)));
 const waitingTasks = computed(() => activeTasks.value.filter((task) => isWaitingTask(task)||needsAttention(task)&&!personalTaskAttention(task)));
 const visibleEmployeeTasks = computed(() =>
@@ -3940,9 +3946,12 @@ const unread = useUnread(
             class="employee-chat-layout"
           >
             <div class="chat-main">
-              <button v-if="attentionTasks.length" type="button" class="attention-strip" @click="showTasks('attention')">
-                <Icon name="hand" :size="16" /><span><strong>{{ personalAttentionCount }} 项需要关注</strong><span class="truncate">{{ attentionTasks[0].text }}</span></span><Icon name="right" :size="16" />
-              </button>
+              <div v-if="attentionTasks.length" class="attention-notice">
+               <button type="button" class="attention-strip" :aria-expanded="attentionTasks.length>1?attentionExpanded:undefined" @click="attentionTasks.length>1?attentionExpanded=!attentionExpanded:openAttentionTask(attentionTasks[0])">
+                <Icon name="hand" :size="15"/><span><strong>{{ personalAttentionCount }} 项需要关注</strong><span v-if="attentionTasks.length===1" class="truncate">{{attentionReason(attentionTasks[0])}}{{attentionCaption(attentionTasks[0])?' · '+attentionCaption(attentionTasks[0]):''}}</span></span><Icon :name="attentionTasks.length>1?'down':'right'" :size="14"/>
+               </button>
+               <ul v-if="attentionExpanded&&attentionTasks.length>1" class="attention-choices"><li v-for="(t,i) in attentionTasks" :key="t.id"><button type="button" @click="openAttentionTask(t)"><span>{{attentionCaption(t)||'事项 '+(i+1)}}</span><small>{{attentionReason(t)}}</small><Icon name="right" :size="14"/></button></li></ul>
+              </div>
               <EmployeeChat
                 :compact="chatCompact"
                 :shared="employee.mine === false" :tag="employee.taskTag" :has-history="employee.hasHistory"
@@ -4244,6 +4253,12 @@ const unread = useUnread(
 .takeover-body { margin: 0; color: var(--text-2); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow-y: auto; }
 .takeover-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .attention-strip { display: flex; align-items: center; justify-content: flex-start; gap: 10px; flex: none; width: calc(100% - 24px); max-width: 796px; height: auto; min-height: 44px; margin: 10px auto 0; padding: 8px 12px; border: 1px solid var(--warn-border); border-radius: var(--r-lg); background: var(--warn-soft); color: var(--warn); text-align: left; }
+.attention-notice{flex:none;width:calc(100% - 24px);max-width:796px;margin:6px auto 0;min-width:0}
+.attention-notice .attention-strip{width:100%;max-width:none;margin:0;min-height:40px;border:0;border-radius:8px;padding:5px 10px}
+.attention-notice .attention-strip>span{display:flex;align-items:baseline;gap:9px;overflow:hidden}.attention-strip strong{flex:none}
+.attention-choices{list-style:none;margin:2px 0 0;padding:0 8px;max-height:180px;overflow:auto}
+.attention-choices button{width:100%;height:auto;min-height:40px;display:flex;align-items:center;gap:6px;border:0;border-bottom:1px solid var(--border);border-radius:0;background:var(--surface);color:var(--text-2);text-align:start}
+.attention-choices button span{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.attention-choices small{flex:none}
 .attention-strip:hover:not(:disabled) { border-color: var(--warn); background: var(--warn-soft); }
 .attention-strip > span { display: grid; flex: 1; min-width: 0; gap: 1px; }
 .attention-strip strong { font-size: 13px; }

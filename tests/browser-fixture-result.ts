@@ -12,7 +12,7 @@ import { setTimeout as sleep } from "node:timers/promises";
  */
 export async function browserFixtureResult(
   browser: string, url: string, profile: string,
-  opts: { width?: number; height?: number; timeoutMs?: number; screenshot?: string; touch?: boolean; screenshotPath?: string; allowPopups?: boolean; reducedMotion?: boolean; allowFixtureEscape?: boolean; allowFixtureTab?: boolean; allowFixtureKey?: boolean; matterDiagnostics?: boolean } = {},
+  opts: { width?: number; height?: number; timeoutMs?: number; screenshot?: string; touch?: boolean; screenshotPath?: string; allowPopups?: boolean; reducedMotion?: boolean; allowFixtureEscape?: boolean; allowFixtureTab?: boolean; allowFixtureTap?: boolean; allowFixtureKey?: boolean; matterDiagnostics?: boolean } = {},
 ): Promise<string> {
   const address = new URL(url);
   if (address.protocol !== "http:" || address.hostname !== "127.0.0.1")
@@ -106,6 +106,13 @@ export async function browserFixtureResult(
           if (!pressedEscape) {
             pressedEscape=true;
             for (const type of ["rawKeyDown","keyUp"]) await call("Input.dispatchKeyEvent",{type,key:"Escape",code:"Escape",windowsVirtualKeyCode:27},sessionId);
+          }
+        } else if(opts.allowFixtureTap&&opts.touch&&typeof result==="string"&&/^tap-fixture:[0-9]{1,4},[0-9]{1,4}$/.test(result)){
+          if(!pressedTabs.has(result)){
+            pressedTabs.add(result);const [x,y]=result.slice("tap-fixture:".length).split(",").map(Number);
+            if(x<0||x>=width||y<0||y>=height)throw Error("fixture tap outside emulated viewport");
+            await call("Input.dispatchTouchEvent",{type:"touchStart",touchPoints:[{x,y}]},sessionId);
+            await call("Input.dispatchTouchEvent",{type:"touchEnd",touchPoints:[]},sessionId);
           }
         } else if(opts.allowFixtureTab&&typeof result==="string"&&/^press-tab:[a-z0-9-]+$/.test(result)){
           if(!pressedTabs.has(result)){

@@ -58,6 +58,8 @@ import { verificationVideoAnchors } from "../../shared/verification-media";
 import { ATTACHMENT_BYTES, ATTACHMENTS_BYTES, ATTACHMENTS_MAX, fileRefKey, safeFileName, type FileRef } from "./attachments";
 import { archiveTasks, deletedTasks, dmDispatchReceipt, dmSourceSeq, latestUserInput, previousRsiOwnerInput, updateBusinessLink } from "./task-routing";
 import { compactMatterLaunch } from "./matter-launch-context";
+import {effectiveIntent,intentId} from "./matter-intent-projection";
+import {intentNoteAnchorsMatch,intentCorrectionSummary,type IntentNote,type IntentAnchor} from "../../shared/intent-annotations";
 import {currentIntentCorrection,intentCorrectionAudience,type ActiveIntentCorrectionRef} from "./bot-active-intents";
 import { ensureTaskMatter, matterForNewTask, matterForRedispatch,bindMatterReply,currentMatterReply,type MatterReplyBinding, type MatterReplyRef, type MatterContext } from "./matters";
 import { modelHistoryRows, modelHistoryMessage, RETIRED_TASK_HISTORY, retiredContext, retireTaskHistory, deliveryOwnerBinding } from "./retired-task-history";
@@ -290,7 +292,7 @@ export type ScheduleAuditActor = {
   /** Host route guard, never an HTTP/model argument or action grant. */
   liveAmendment?: true;
   /** Exact human correction from the authenticated active-intent surface. */
-  intentCorrection?: ActiveIntentCorrectionRef & {clientMessageId:string};
+  intentCorrection?: ActiveIntentCorrectionRef & {clientMessageId:string;annotations?:IntentNote[]};
   expectedWorkSession?: string;
   /** Internal exact-step authorization, provided only by the authenticated HTTP route. */
   authorizeMatterDecision?: (task:Task)=>Promise<void>;
@@ -353,6 +355,9 @@ export type Task = Obj & TaskChainFields & {
   querySource?: QuerySource;
   queryExecution?: QueryExecution;
   requirementHistory?: import("./requirement-alignment").RequirementVersion[];
+  /** One authenticated annotation batch, consumed on the next aligned version.
+   * Only field offsets survive on the task, not additional quotes or directions. */
+  intentAnnotationBasis?: {taskId:string;revision:number;source:string;ranges:IntentAnchor[]};
   memoryFeedback?: { id: string; version: number }[];
   cwd: string;
   /** Cloud task-chain workspace id (root task id). Inherited across follow_up/retry/fork/subtask; undefined for legacy/local/custom tasks. */
@@ -8952,7 +8957,17 @@ export class Employee {
             const previous=await this.store.clientMessage(dialog,actor,ref.clientMessageId);
             if(previous)return previous.taskControlEcho&&previous.clientMessageHash===hash?{ok:true,duplicate:true}:{ok:false,code:"intent_changed"};
             if(!await currentIntentCorrection(this.store,this.employeeId,s.ownerId,actor,dialog,ref))return {ok:false,code:"intent_changed"};
+            const source=ref.annotations?effectiveIntent(t):undefined;
+            if(ref.annotations&&!intentNoteAnchorsMatch(source,ref.annotations))return {ok:false,code:"intent_changed"};
+            // Bind the execution input to the exact Markdown version INSIDE
+            // the writer, after the retry key and original grant are verified.
+            if(source&&ref.annotations){
+              const bound=intentCorrectionSummary(ref.annotations,source);
+              if(bound.length>8000)return {ok:false,code:"intent_changed"};
+              a={...a,text:bound};
+            }
             const message=await this.store.append(dialog,{role:"user",actorId:actor,text:a.text,taskControlEcho:true,
+              ...(source&&ref.annotations&&{intentAnnotation:{taskId:t.id,version:source.version,revision:ref.revision,notes:ref.annotations}}),
               taskRefs:[{id:t.id,title:t.title||t.text}],clientMessageId:ref.clientMessageId,clientMessageHash:hash});
             audit.requirementSource={session:dialog,seq:message.seq!};
             this.store.afterCommit(()=>this.runtime.emit("message_end",message,dialog));
@@ -9271,9 +9286,15 @@ export class Employee {
                 ? updateStandingAnswer(reviewAnswer(target), standing.before, standing.after)
                 : reviewAnswer(target) + "\n用户补充：" + rawText;
               delete target.reviewReminder;
+              const noteSource=audit?.intentCorrection?.annotations&&effectiveIntent(target);
               target.supplementPending = true;
               clearTurnNudges(target);
               target.revision = (target.revision || 0) + 1;
+              delete target.intentAnnotationBasis;
+              if(noteSource&&audit?.intentCorrection?.annotations){
+                target.intentAnnotationBasis={taskId:target.id,revision:target.revision,source:intentId(noteSource),
+                  ranges:audit.intentCorrection.annotations.map(n=>({field:n.field,start:n.start,length:n.quote.length}))};
+              }
               delete target.protocolRepeat;
               delete target.hostAcceptance;
               if(audit?.source==="model_chat"&&audit.requirementSource&&audit.actorId&&s.ownerId&&!owner.token&&a.action!=="annotate")
