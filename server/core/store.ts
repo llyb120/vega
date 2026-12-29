@@ -1022,7 +1022,7 @@ export class Store {
     const fields=["id","title","employeeId","matterId","creatorId","createdAt","status","tag","group","schedule","silent","scheduleTemplateId","spawnedFromScheduleTemplateId","rsi","novaVerify"];
     if(kinds.includes("step"))fields.push("stepOutputs");
     if(kinds.includes("report")||kinds.includes("rsi")||kinds.includes("rsi-owner"))fields.push("owner");
-    if(kinds.includes("rsi"))fields.push("text","chatSource");
+    if(kinds.includes("rsi"))fields.push("text","chatSource","scheduleStats","nextCheckAt");
     if(kinds.some(k=>k!=="step"&&k!=="rsi"&&k!=="rsi-owner"&&k!=="intent-current"))fields.push("deliveryVersions","revision");
     if(kinds.includes("intent"))fields.push("requirementHistory","supplementPending");
     if(kinds.includes("decision"))fields.push("waiting","approval","attentionSeq");

@@ -4253,7 +4253,7 @@ export class Engine {
         if (rsiPlan) {
           dmCreatedIds.add(rsiPlan.continuing||rsiPlan.id);
           mayHaveActed = true;
-          reply = { role: "assistant", text: rsiPlan.regrant?"已在原事项记录新的持续委托。旧委托保持停止，后续只按这次授权核查和交付。":rsiPlan.cadenceMinutes?"继续原来这件事。每批工作完成后，等 "+rsiPlan.cadenceMinutes+" 分钟再检查；有新的就续做，无新的就静默。可随时在 BOT 设置里暂停。":rsiPlan.continuing?"继续原来这件事，不重开这一批。原任务交付后，我会按你刚说的范围持续跟进。":"已记下这条持续委托。我会按你指定的范围找活，逐项核验后交付。可随时在 BOT 设置里关闭 RSI 暂停。" };
+          reply = { role: "assistant", text: rsiPlan.regrant?"已在原事项记录新的持续委托。旧委托保持停止，后续只按这次授权核查和交付。":rsiPlan.cadenceMinutes?"继续原来这件事。每批工作完成后，等 "+rsiPlan.cadenceMinutes+" 分钟再检查；有新的就续做，无新的就静默。可在这件事项或意图中暂停、继续或停止。":rsiPlan.continuing?"继续原来这件事，不重开这一批。原任务交付后，我会按你刚说的范围持续跟进。":"已记下这条持续委托。我会按你指定的范围找活，逐项核验后交付。可在这件事项或意图中暂停、继续或停止。" };
           emit("message_start", { scene: session.scene });
         }
         for (let attempt = 0; !cadenceChange && !rsiPlan && attempt <= 5; attempt++) {

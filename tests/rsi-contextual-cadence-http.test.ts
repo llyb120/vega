@@ -76,6 +76,14 @@ test("contextual recurring owner DM remains scoped", {timeout:60000},async t=>{
   clock.mock.timers.enable({apis:["Date"],now:Date.now()});
   const wait=async(fn:()=>boolean|Promise<boolean>,label:string)=>{const end=performance.now()+10000;while(!await fn()&&performance.now()<end)await new Promise(r=>setTimeout(r,10));assert(await fn(),label);};
   const scans=()=>x.employee.state({runs:false}).then(s=>s.tasks.filter(q=>q.rsi?.kind==="scan"));
+  const livingStatus=async()=>{
+    const feed=await call(x.base+"/tasks/"+a.row.id+"/matter-feed?lane=timeline");
+    const card=(await call(x.base+"/active-intents")).cards.find((q:any)=>q.task===p.id);
+    assert(card?.rsiStatus);assert.deepEqual(feed.rsiStatuses,[card.rsiStatus]);
+    return card.rsiStatus;
+  };
+  assert.equal((await livingStatus()).state,"waiting_origin");
+  assert.equal((await livingStatus()).nextCheckAt,undefined);
   const scanIds=new Set<string>(),workIds=new Set<string>();
   let allowWork!:()=>void;const gate=new Promise<void>(r=>allowWork=r);
   let workEntered=false;
@@ -111,6 +119,10 @@ test("contextual recurring owner DM remains scoped", {timeout:60000},async t=>{
     // deadline the next scheduler pass starts the newly scoped scan.
     const due=(await state())!.schedule!.dueAt;
     assert.equal(due,prior.finishedAt!+30*60_000);
+    assert.equal((await state())?.rsi?.handoff?.releasedVersion,prior.deliveryVersions!.at(-1)!.id);
+    assert.equal((await store.object<any>("rsi-handoff-released",p.id))?.version,prior.deliveryVersions!.at(-1)!.id);
+    const eligible=await livingStatus();assert.equal(eligible.state,"waiting_scan");assert.equal(eligible.nextCheckAt,due);
+    assert.deepEqual(eligible.cadence,{kind:"fixed",minutes:30});
     await tick(due-1);await drained();assert.equal((await scans()).length,0);
     await tick(due);await drained();assert.equal(scanIds.size,1);
     await tick();await wait(()=>workEntered,"actual scoped work is running");
@@ -158,6 +170,44 @@ test("contextual recurring owner DM remains scoped", {timeout:60000},async t=>{
      const independent=(await plans(x)).filter(v=>v.id!==old.id);
      assert.equal(independent.length,1);assert(!independent[0].rsi?.handoff&&independent[0].matterId!==old.matterId,"a genuinely independent resource can still be delegated");
    }
+ });
+ await t.test("verified predecessor releases before any polling, including grants created after it finished",async()=>{
+  for(const before of [true,false]){
+    const x=await bot(before?"发布前授权":"发布后授权");const a=await ordinary(x,"调研 vega 仓库有哪些可改动/可改进的内容");
+    let calls=0,entered=false,release!:()=>void;const gate=new Promise<void>(r=>release=r);
+    engine.providers.chat=async(_m,_s,history,tools,_signal,_emit,thread)=>{
+      const session=thread&&await store.session(thread);
+      if(session&&session.taskId===a.row.id&&tools.some(d=>d.name==="task_complete")&&!history.some(m=>m.role==="tool"&&m.callId==="antecedent-done")){
+        calls++;entered=true;await gate;
+        return {role:"assistant",text:"本地合成核查完成。",calls:[{id:"antecedent-done",name:"task_complete",arguments:{summary:"本地合成核查完成。",evidence:"仅验证本机交付，未访问外部数据。",deliverableRefs:[]}}]};
+      }
+      return {role:"assistant",text:"本地合成核查结束。"};
+    };
+    await x.employee.tick();const expiry=performance.now()+8000;
+    while(!entered&&performance.now()<expiry)await new Promise(r=>setTimeout(r,10));assert(entered);
+    const phrase="做完不要停着，过上半个小时再看看有没有新的要做的";
+    try{
+      if(before){
+        await send(x,phrase,a.ref);
+        const [p]=await plans(x);
+        assert(!p.rsi?.handoff?.releasedVersion);
+        const feed=await call(x.base+"/tasks/"+a.row.id+"/matter-feed?lane=timeline");
+        assert.equal(feed.rsiStatuses[0].state,"waiting_origin");assert.equal(feed.rsiStatuses[0].nextCheckAt,undefined);
+      }
+      // No intervening scheduler tick; a genuine final publication alone wakes the exact registered grant.
+      release();assert(await x.employee.waitIdle(10000));
+      const done=await x.employee.findTask(a.row.id);assert.equal(done?.status,"done");const version=done.deliveryVersions?.at(-1)?.id;assert(version);
+      if(!before)await send(x,phrase,a.ref);
+      const [p]=await plans(x);assert.equal(p.rsi?.handoff?.releasedVersion,version);
+      assert.equal((await store.object<any>("rsi-handoff-released",p.id))?.version,version);
+      const due=Math.max(p.createdAt,done.finishedAt!)+30*60_000;
+      assert.equal(p.schedule?.dueAt,due);
+      const feed=await call(x.base+"/tasks/"+a.row.id+"/matter-feed?lane=timeline"),r=feed.rsiStatuses[0];
+      assert.equal(r.state,"waiting_scan");assert.equal(r.nextCheckAt,due);
+      assert.deepEqual((await call(x.base+"/active-intents")).cards.find((q:any)=>q.task===p.id)?.rsiStatus,r);
+      assert.equal(calls,1);assert(!(await x.employee.state({runs:false})).tasks.some(q=>q.rsi?.kind==="scan"));
+    }finally{release();assert(await x.employee.waitIdle(10000));}
+  }
  });
  await t.test("unsafe or unbound cadence cannot open a model-proposed loop or one-shot task",async()=>{
    for(const [text,minutes] of [

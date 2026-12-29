@@ -577,8 +577,12 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
       assert.equal(card.title,userText);assert(!card.older&&!card.newer);const exact=url+"?exact="+encodeURIComponent(card.key);
       assert.equal((await get(exact)).card.title,userText);assert(!JSON.stringify(card).includes("proof"));
       headers=readHeaders;assert(!(await get(url)).cards.some((c:any)=>c.task===grantId));await get(exact,404);
-      headers=ownerHeaders;await settings(false);assert(!(await get(url)).cards.some((c:any)=>c.task===grantId));await get(exact,404);
-      await settings(true);await employee.control({action:"stop",id:grantId},undefined,true,undefined,actor);
+      headers=ownerHeaders;await settings(false);
+      const paused=(await get(url)).cards.find((c:any)=>c.task===grantId);
+      assert.equal(paused?.key,card.key);assert.equal(paused.rsiStatus.state,"global_off");assert.equal(paused.rsiStatus.nextCheckAt,undefined);
+      assert.deepEqual((await get(exact)).card.rsiStatus,paused.rsiStatus);
+      headers=readHeaders;assert(!(await get(url)).cards.some((c:any)=>c.task===grantId));await get(exact,404);
+      headers=ownerHeaders;await settings(true);await employee.control({action:"stop",id:grantId},undefined,true,undefined,actor);
       assert(!(await get(url)).cards.some((c:any)=>c.task===grantId));await get(exact,404);
     }finally{headers=ownerHeaders;await settings(false);}
   });

@@ -2,6 +2,7 @@
 import {computed,nextTick,onBeforeUnmount,onMounted,ref,shallowRef,watch} from "vue";
 import Icon from "./Icon.vue";
 import {generateClientMessageId} from "./use-outbox.js";
+import RsiMatterStatus from "./RsiMatterStatus.vue";
 import RevisionButtons from "./RevisionButtons.vue";
 import IntentDetail from "./IntentDetail.vue";
 import MessageText from "./MessageText.vue";
@@ -298,9 +299,10 @@ const fileURL=(card,i)=>"/api/employees/"+E(props.employeeId)+"/tasks/"+E(card.t
       <div v-else class="artifact-item">
        <button type="button" class="artifact-opening" :aria-expanded="slot===rowKey(card)" @click="slot===rowKey(card)?close():open(card)">
         <span class="artifact-title" :title="card.title">{{card.title}}<Icon :name="slot===rowKey(card)?'down':'right'" :size="15"/></span>
-        <span v-if="slot!==rowKey(card)" class="artifact-summary">{{intentSynopsis(card)}}</span>
+        <span v-if="slot!==rowKey(card)&&!card.rsiStatus" class="artifact-summary">{{intentSynopsis(card)}}</span>
        </button>
-       <div class="artifact-meta"><span class="intent-live-status">{{taskLabel(card.status)}}</span><span v-if="card.taskTitle&&card.taskTitle!==card.matter.title" class="artifact-source">{{card.taskTitle}}</span><span>{{shortTime(card.at)}}</span><span v-if="card.tag" class="item-tag">#{{card.tag}}</span><span v-if="card.archived" class="archived-label">归档</span><RevisionButtons v-if="slot===rowKey(card)&&detail" class="intent-inline-versions" :older="detail.card.older" :newer="detail.card.newer" :busy="reading" label="切换意图版本" :caption="detail.card.current?'当前':'历史'" @select="key=>open(card,key)"/></div>
+       <RsiMatterStatus v-if="card.rsiStatus" :status="card.rsiStatus" :employee-id="employeeId" :api="api" :read-only="readOnly" :show-direction="card.rsiStatus.direction!==card.title" @refresh="load()"/>
+       <div class="artifact-meta"><span v-if="!card.rsiStatus" class="intent-live-status">{{taskLabel(card.status)}}</span><span v-if="card.taskTitle&&card.taskTitle!==card.matter.title" class="artifact-source">{{card.taskTitle}}</span><span v-if="!card.rsiStatus">{{shortTime(card.at)}}</span><span v-if="card.tag" class="item-tag">#{{card.tag}}</span><span v-if="card.archived" class="archived-label">归档</span><RevisionButtons v-if="slot===rowKey(card)&&detail" class="intent-inline-versions" :older="detail.card.older" :newer="detail.card.newer" :busy="reading" label="切换意图版本" :caption="detail.card.current?'当前':'历史'" @select="key=>open(card,key)"/></div>
        <div v-if="intent&&slot===rowKey(card)" class="artifact-opened">
         <p v-if="reading" role="status" class="artifact-notice">正在读取这一版…</p>
         <IntentDetail v-if="detail" :card="detail.card"/>
