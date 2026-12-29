@@ -291,11 +291,22 @@ test("Tools.read natively parses .xlsx workbooks, filters by sheet, and material
     );
     await store.grantBlob(xlsxBlobId, session.id);
     const blobRead = await tools.execute(
-      { id: "r-blob-xlsx", name: "read", arguments: { path: `/api/blobs/${xlsxBlobId}`, sheet: "1" } },
+      { id: "r-blob-xlsx", name: "read", arguments: { path: `/api/blobs/${xlsxBlobId}`, sheet: "1", crop: {x:2,y:1,width:3,height:4} } },
       model,
     );
     assert.equal(blobRead.value.format, "xlsx");
     assert.equal(blobRead.value.imageCount, 3);
+    assert.match(blobRead.text!, /已忽略 crop/);
+    assert.match(blobRead.text!, /读取.*图片/);
+    const genericId = await store.blob("application/zip",Buffer.from(xlsxBytes));
+    await store.grantBlob(genericId,session.id);
+    const genericArgs = {path:`/api/blobs/${genericId}`,crop:{x:2,y:1,width:3,height:4}};
+    await assert.rejects(tools.execute({id:"wrong-sheet",name:"read",arguments:{...genericArgs,sheet:"nonexistent"}},model),/Worksheet.*not found/);
+    const partial = await tools.execute({id:"sheet-lines",name:"read",arguments:{...genericArgs,sheet:"2",ranges:[{offset:1,limit:1}]}},model);
+    assert.deepEqual(partial.value.selectedSheets,["月度走查"]); assert.match(partial.text!,/已忽略 crop/);
+    assert.equal(partial.value.slices[0].endLine,1);
+    const fakePath = join(dir,"fake.xlsx"); await writeFile(fakePath,"not a workbook");
+    await assert.rejects(tools.execute({id:"fake-sheet",name:"read",arguments:{...genericArgs,path:fakePath}},model),/ZIP|xlsx/i);
   } finally {
     await engine.close();
     await store.close();

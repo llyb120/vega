@@ -1,5 +1,11 @@
 import { inflateSync } from "fflate";
 
+// Only this case means a sniffed ZIP should fall back to its non-workbook
+// reader. An invalid sheet, malformed workbook or failed source read must surface.
+export class NotWorkbookArchive extends Error {
+  constructor() { super("ZIP archive is not an .xlsx workbook (missing xl/workbook.xml)"); }
+}
+
 export interface XlsxImageRef {
   row: number; // 1-based; 0 means sheet-level / unanchored
   col: number; // 1-based; 0 means sheet-level / unanchored
@@ -1160,7 +1166,7 @@ export async function parseXlsxSource(
   await loadPaths(["xl/workbook.xml", relsPathFor("xl/workbook.xml")]);
   const workbookXml = getText("xl/workbook.xml");
   if (!workbookXml) {
-    throw Error("ZIP archive is not an .xlsx workbook (missing xl/workbook.xml)");
+    throw new NotWorkbookArchive();
   }
   const date1904 = /<(?:\w+:)?workbookPr\b[^>]*\bdate1904="(?:1|true)"/i.test(workbookXml);
   const workbookRels = getRels("xl/workbook.xml");
@@ -1378,7 +1384,7 @@ export function parseXlsxBuffer(input: Uint8Array, options?: ParseXlsxOptions): 
 
   const workbookXml = getText("xl/workbook.xml");
   if (!workbookXml) {
-    throw Error("ZIP archive is not an .xlsx workbook (missing xl/workbook.xml)");
+    throw new NotWorkbookArchive();
   }
 
   const date1904 = /<(?:\w+:)?workbookPr\b[^>]*\bdate1904="(?:1|true)"/i.test(workbookXml);

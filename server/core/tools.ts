@@ -101,6 +101,7 @@ import {
   formatXlsxMarkdown,
   isXlsxExtension,
   isZipBuffer,
+  NotWorkbookArchive,
   parseXlsxSource,
   type MaterializedXlsxImage,
   type XlsxByteSource,
@@ -514,6 +515,7 @@ function parseImageCrop(raw: unknown): ImageCrop | undefined {
   const obj = raw as Obj;
   const keys = Object.keys(obj);
   if (!keys.length) return undefined;
+  assert(keys.every(k => ["x", "y", "width", "height"].includes(k)), "Unknown crop field; expected x, y, width, height");
   if (
     (obj.x === undefined || obj.x === null || obj.x === 0)
     && (obj.y === undefined || obj.y === null || obj.y === 0)
@@ -533,13 +535,45 @@ function parseImageCrop(raw: unknown): ImageCrop | undefined {
   return { x, y, width, height };
 }
 
-// Some structured-output providers fill every optional media field with its
-// schema minimum. Ignore this sentinel only after identifying a text source.
-function checkTextCrop(raw: unknown) {
-  const crop = parseImageCrop(raw);
-  assert(!crop || (crop.x === 0 && crop.y === 0 && crop.width === 1 && crop.height === 1),
-    "crop is only supported for image files");
+// Only add this host note to the formatted receipt. Source bytes, line numbers,
+// cursor, image refs and adaptive evidence metadata stay exactly as in an ordinary read.
+function ignoredCropNote(raw: unknown, workbook = false): string {
+  if (!parseImageCrop(raw)) return "";
+  return workbook
+    ? "[已忽略 crop：这里返回工作表，不是图片。如需裁剪表内图片，请读取对应的图片引用。]\n\n"
+    : "[已忽略 crop：这里按文本读取，没有进行像素裁剪。]\n\n";
 }
+
+function decodeReadText(data: Uint8Array, crop: unknown): string {
+  const binaryHint = "Not a UTF-8 text file；请先提取文本，或将要查看的页面转为图片再读取。";
+  let text: string;
+  try { text = new TextDecoder("utf-8", { fatal: true }).decode(data); } catch { throw Error(binaryHint); }
+  assert(!text.includes("\0"), binaryHint);
+  if (crop != null && parseImageCrop(crop)) {
+    // Valid UTF-8 without NUL also admits binary wire records. Inspect the whole
+    // decoded buffer with a linear, non-allocating scan; keep ordinary whitespace.
+    assert(!/[\u0001-\u0008\u000e-\u001f\u007f-\u009f]/.test(text),
+      "文件包含非文本控制字符，不能视为可裁剪的图片或可读正文；请使用对应格式的读取工具。");
+    // A printable PDF stream is not a rendered page, even if mislabeled as text.
+    assert(!/^%PDF-\d\.\d/.test(text), "PDF 页面不能直接按像素裁剪；请先将目标页转为图片再读取。");
+  }
+  return text;
+}
+
+function readTextLines(path: string, content: string, args: Obj, options: {url?: string; adaptive?: boolean} = {}): Outcome {
+  const source = options.url ? {path, url: options.url} : {path};
+  const note = ignoredCropNote(args.crop);
+  if (Array.isArray(args.ranges) && args.ranges.length > 0) {
+    const multi = textMultiSlice(content, args.ranges);
+    return {value: {...source, ...multi}, text: note + formatMultiReadText(multi)};
+  }
+  const sliced = textSlice(content, args.offset, args.limit);
+  return {value: {...source, ...sliced}, text: note + formatReadText(sliced, args.offset),
+    ...(options.adaptive && {adaptiveObservation:{kind:sliced.truncated || sliced.hasMore || (args.offset ?? 1) !== 1
+      ? "partial" as const : content.trim() ? "source" as const : "empty" as const}})};
+}
+
+const MAX_READ_IMAGE_BYTES = 128 << 20;
 
 function sniffImageBytes(data: Buffer): boolean {
   if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return true; // JPEG
@@ -1200,7 +1234,7 @@ export class Tools {
           },
           crop: {
             type: "object",
-            description: "Optional pixel region to crop when reading an image or a single animated/video frame (coordinates in original pixel space). Right/bottom edges beyond bounds are clamped.",
+            description: "Optional pixel region to crop when reading an image or a single animated/video frame (coordinates in original pixel space). Right/bottom edges beyond bounds are clamped. Omit for text and workbooks; use offset/limit or ranges instead.",
             properties: {
               x: { type: "integer", minimum: 0 },
               y: { type: "integer", minimum: 0 },
@@ -4748,24 +4782,32 @@ export class Tools {
       const blob = await this.engine.store.blobData(match[1]);
       assert(blob, "Archived blob missing");
       await this.engine.store.grantBlob(match[1], this.session.id);
-      if (blob.mime === "application/json") {
-        const sliced = archiveSlice(JSON.parse(Buffer.from(blob.data).toString("utf8")), a.offset, a.limit);
-        return { value: { path: `/api/blobs/${match[1]}`, ...sliced }, text: formatReadText(sliced, a.offset, 12 * 1024) };
+      const data = Buffer.from(blob.data.buffer, blob.data.byteOffset, blob.data.byteLength);
+      const mime = blob.mime.split(";", 1)[0].trim().toLowerCase();
+      if (mime === "application/json" || mime.endsWith("+json")) {
+        const sliced = archiveSlice(JSON.parse(decodeReadText(data, a.crop)), a.offset, a.limit);
+        return { value: { path: `/api/blobs/${match[1]}`, ...sliced }, text: ignoredCropNote(a.crop) + formatReadText(sliced, a.offset, 12 * 1024) };
       }
-      if (blob.mime === "text/plain") {
-        const sliced = textSlice(Buffer.from(blob.data).toString("utf8"), a.offset, a.limit);
-        return { value: { path: `/api/blobs/${match[1]}`, ...sliced }, text: formatReadText(sliced, a.offset) };
+      if (mime.startsWith("text/")) {
+        return readTextLines(`/api/blobs/${match[1]}`, decodeReadText(data, a.crop), a);
       }
-      if (blob.mime.startsWith("image/")) {
-        return this.readImageData(Buffer.from(blob.data), a.path, a.crop, {
+      // Generic binary archives ordinarily return an original-file reference.
+      // If a crop was actually requested, decode supported image bytes as pixels;
+      // do not reinterpret a contradictory, specific MIME as an image.
+      if (mime === "application/octet-stream" && parseImageCrop(a.crop) && sniffImageBytes(data)) {
+        assert(data.byteLength <= MAX_READ_IMAGE_BYTES, "Image exceeds 128MiB");
+        return this.readImageData(data, a.path, a.crop, undefined, { frame: a.frame, frames: a.frames, startFrame: a.startFrame, endFrame: a.endFrame, maxFrames: a.maxFrames });
+      }
+      if (mime.startsWith("image/")) {
+        return this.readImageData(data, a.path, a.crop, {
           blobId: match[1],
           mime: blob.mime,
           url: `/api/blobs/${match[1]}`,
         }, { frame: a.frame, frames: a.frames, startFrame: a.startFrame, endFrame: a.endFrame, maxFrames: a.maxFrames });
       }
-      if (isVideoMime(blob.mime) || sniffVideoBytes(Buffer.from(blob.data))) {
-        return this.readVideoData(Buffer.from(blob.data), a.path, a, {
-          mime: isVideoMime(blob.mime) ? blob.mime : sniffVideoBytes(Buffer.from(blob.data)) || "video/mp4",
+      if (isVideoMime(blob.mime) || sniffVideoBytes(data)) {
+        return this.readVideoData(data, a.path, a, {
+          mime: isVideoMime(blob.mime) ? blob.mime : sniffVideoBytes(data) || "video/mp4",
           url: `/api/blobs/${match[1]}`,
         });
       }
@@ -4775,12 +4817,12 @@ export class Tools {
         ((blob.mime === "application/zip" || blob.mime === "application/octet-stream") && isZipBuffer(blob.data))
       ) {
         try {
-          return await this.readXlsxData(Buffer.from(blob.data), `/api/blobs/${match[1]}`, a);
+          return await this.readXlsxData(data, `/api/blobs/${match[1]}`, a);
         } catch (err) {
-          if (blob.mime !== "application/zip" && blob.mime !== "application/octet-stream") throw err;
+          if ((blob.mime !== "application/zip" && blob.mime !== "application/octet-stream") || (a.crop != null && !(err instanceof NotWorkbookArchive))) throw err;
         }
       }
-      assert(!parseImageCrop(a.crop), "crop is only supported for image files");
+      assert(!parseImageCrop(a.crop), `此归档（${blob.mime}）只提供原文件引用，不支持像素裁剪；如需查看指定区域，请先将目标内容转为图片。原文件：/api/blobs/${match[1]}`);
       return {
         value: { path: a.path, url: `/api/blobs/${match[1]}` },
         text: `Read file [${blob.mime}]\npath: ${a.path}\nurl: /api/blobs/${match[1]}`,
@@ -4818,36 +4860,31 @@ export class Tools {
           try {
             return await this.readXlsxData(data, fileUrl, a);
           } catch (err) {
-            if (isXlsxExtension(ext)) throw err;
+            if (isXlsxExtension(ext) || !(err instanceof NotWorkbookArchive)) throw err;
           }
         }
         if (files.inside(path, files.root)) {
           attachment = path;
         } else {
-          checkTextCrop(a.crop);
-          const rawText = data.toString("utf8");
-          if (Array.isArray(a.ranges) && a.ranges.length > 0) {
-            const multi = textMultiSlice(rawText, a.ranges);
-            return { value: { path, url: fileUrl, ...multi }, text: formatMultiReadText(multi) };
+          if (sniffImageBytes(data)) {
+            assert(data.length <= MAX_READ_IMAGE_BYTES, "Image exceeds 128MiB");
+            return this.readImageData(data, path, a.crop, undefined, { frame: a.frame, frames: a.frames, startFrame: a.startFrame, endFrame: a.endFrame, maxFrames: a.maxFrames });
           }
-          const sliced = textSlice(rawText, a.offset, a.limit);
-          return { value: { path, url: fileUrl, ...sliced }, text: formatReadText(sliced, a.offset) };
+          return readTextLines(path, decodeReadText(data, a.crop), a, {url: fileUrl});
         }
       }
       // Paged like a text file so records larger than one tool result stay fully readable.
       else {
-        checkTextCrop(a.crop);
-        const rawText = data.toString("utf8");
+        const rawText = decodeReadText(data, a.crop);
         if (extname(path).toLowerCase() === ".txt") {
-          const sliced = textSlice(rawText, a.offset, a.limit);
-          return { value: { path, ...sliced }, text: formatReadText(sliced, a.offset) };
+          return readTextLines(path, rawText, a);
         }
         try {
           const sliced = archiveSlice(JSON.parse(rawText), a.offset, a.limit);
-          return { value: { path, ...sliced }, text: formatReadText(sliced, a.offset, 12 * 1024) };
-        } catch {
-          const sliced = textSlice(rawText, a.offset, a.limit);
-          return { value: { path, ...sliced }, text: formatReadText(sliced, a.offset) };
+          return { value: { path, ...sliced }, text: ignoredCropNote(a.crop) + formatReadText(sliced, a.offset, 12 * 1024) };
+        } catch (err) {
+          if (!(err instanceof SyntaxError)) throw err;
+          return readTextLines(path, rawText, a);
         }
       }
     }
@@ -4863,10 +4900,9 @@ export class Tools {
     assert(st.isFile(), "Regular file required");
     const extension = extname(path).toLowerCase();
     const isImageExt = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".jfif"].includes(extension);
-    const MAX_IMAGE_FILE_BYTES = 128 << 20;
     const MAX_XLSX_FILE_BYTES = 512 << 20;
     if (isImageExt) {
-      assert(st.size <= MAX_IMAGE_FILE_BYTES, "Image exceeds 128MiB");
+      assert(st.size <= MAX_READ_IMAGE_BYTES, "Image exceeds 128MiB");
       if (!local && !cloud && st.size > (25 << 20)) {
         return this.readImageData({ filePath: path, fileSize: st.size }, path, a.crop, undefined, { frame: a.frame, frames: a.frames, startFrame: a.startFrame, endFrame: a.endFrame, maxFrames: a.maxFrames });
       }
@@ -4951,7 +4987,7 @@ export class Tools {
             await fh.close();
           }
         }
-        if (!cloud && head && st.size <= MAX_IMAGE_FILE_BYTES && sniffImageBytes(head)) {
+        if (!cloud && head && st.size <= MAX_READ_IMAGE_BYTES && sniffImageBytes(head)) {
           return this.readImageData(local?.data || { filePath: path, fileSize: st.size }, path, a.crop, undefined, { frame: a.frame, frames: a.frames, startFrame: a.startFrame, endFrame: a.endFrame, maxFrames: a.maxFrames });
         }
         const sniffedVideo = head ? sniffVideoBytes(head) : undefined;
@@ -4972,19 +5008,11 @@ export class Tools {
     if (isZipBuffer(rawData)) {
       try {
         return await this.readXlsxData(rawData, path, a);
-      } catch {}
+      } catch (err) {
+        if (!(err instanceof NotWorkbookArchive)) throw err;
+      }
     }
-    checkTextCrop(a.crop);
-    const content = new TextDecoder("utf-8", { fatal: true }).decode(rawData);
-    assert(!content.includes("\0"), "Not a UTF-8 text file");
-    if (Array.isArray(a.ranges) && a.ranges.length > 0) {
-      const multi = textMultiSlice(content, a.ranges);
-      return { value: { path, ...multi }, text: formatMultiReadText(multi) };
-    }
-    const sliced = textSlice(content, a.offset, a.limit);
-    return { value: { path, ...sliced }, text: formatReadText(sliced, a.offset),
-      ...(this.session.adaptiveQueryV2 && {adaptiveObservation:{kind:sliced.truncated || sliced.hasMore || (a.offset ?? 1)!==1
-        ? "partial" as const : content.trim() ? "source" as const : "empty" as const}}) };
+    return readTextLines(path, decodeReadText(rawData, a.crop), a, {adaptive: this.session.adaptiveQueryV2});
   }
   private async saveMediaImage(mime: string, data: Uint8Array): Promise<{ mime: string; path: string; url: string }> {
     const ext = extForMime(mime, ".png");
@@ -5031,7 +5059,7 @@ export class Tools {
     path: string,
     a: Obj,
   ): Promise<Outcome> {
-    assert(!parseImageCrop(a.crop), "crop is only supported for image files; inspect an extracted /api/blobs/... image ref instead");
+    const note = ignoredCropNote(a.crop, true);
     // `sheet="*"` means "list every sheet plus a text index" — the full-workbook mode, with media deferred on big books.
     const rawSheet = typeof a.sheet === "string" ? a.sheet.trim() : "";
     const sheetQuery = rawSheet === "*" ? "" : rawSheet;
@@ -5098,7 +5126,7 @@ export class Tools {
           imageCount: formatted.imageCount,
           ...multi,
         },
-        text: formatMultiReadText(multi),
+        text: note + formatMultiReadText(multi),
       };
     }
     const sliced = textSlice(formatted.text, a.offset, a.limit);
@@ -5111,7 +5139,7 @@ export class Tools {
         imageCount: formatted.imageCount,
         ...sliced,
       },
-      text: formatReadText(sliced, a.offset),
+      text: note + formatReadText(sliced, a.offset),
     };
   }
   private async readImageData(

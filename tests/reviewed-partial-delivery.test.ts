@@ -520,7 +520,7 @@ test("recovery: a rejected coding batch retains its detailed deliverable across 
   assert.equal((await f.task()).deliverable,detailed);
 });
 
-test("read tolerates the structured-output 1x1 placeholder on source files only",async t=>{
+test("read tolerates structured-output crop on source ranges without broadening the selected lines",async t=>{
   const f=await fixture(false);
   t.after(f.cleanup);
   const dir=await mkdtemp(join(tmpdir(),"vega-source-"));
@@ -532,5 +532,7 @@ test("read tolerates the structured-output 1x1 placeholder on source files only"
   const read=await tools.read(args);
   assert.match(read.text!,/line two/);
   assert.doesNotMatch(read.text!,/line one/);
-  await assert.rejects(tools.read({...args,crop:{...args.crop,width:2}}),/crop is only supported/);
+  const wider=await tools.read({...args,crop:{...args.crop,width:2}});
+  assert.deepEqual(wider.value,read.value);
+  assert.match(wider.text!,/已忽略 crop/);
 });

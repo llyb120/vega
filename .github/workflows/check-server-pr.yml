@@ -54,6 +54,10 @@ jobs:
             tests/provider-length-diagnostics.test.ts \
             tests/sqlite-tuning.test.ts \
             tests/provider-raw-response.test.ts
+      - name: Native read crop recovery through sessions, archives, and workbooks
+        run: |
+          node --import tsx --test --test-timeout=30000 tests/read-crop-recovery.test.ts
+          node --import tsx --test --test-timeout=30000 tests/xlsx-read.test.ts
       - name: Task engine, coding advisers, and delivery regressions
         run: >-
           node --import tsx --test --test-timeout=30000
