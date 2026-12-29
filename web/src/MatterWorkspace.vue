@@ -1,6 +1,5 @@
 <script setup vapor>
 import {computed,nextTick,onBeforeUnmount,onMounted,ref,shallowRef,watch} from "vue";
-import MatterExecutionImages from "./MatterExecutionImages.vue";
 import IntentAnnotatedDetail from "./IntentAnnotatedDetail.vue";
 import TaskChainItem from "./TaskChainItem.vue";
 import MatterDecisionActions from "./MatterDecisionActions.vue";
@@ -105,6 +104,12 @@ const pendingRequest=task=>(choice.value?.attention?.requests||[]).find(r=>r.tas
 const chronological=computed(()=>{
  const extra=[...Object.values(outsideDecisions.value).filter(Boolean),...Object.values(outsideActivities.value).filter(c=>!cards.value.some(x=>x.activity?.task===c.task))];
  const all=[...new Map([...extra,...cards.value].map(c=>[c.key,c])).values()];
+ // Linked work can predate registration of the matter itself.
+ const created=choice.value?.createdAt;
+ if(!cursor.value&&created>0){
+  const title=choice.value.historical?"原记录建立":all.some(c=>c.at<created)?"登记事项":"事项开始";
+  all.push({kind:"start",at:created,key:"",title});
+ }
  const activity=new Map(all.filter(c=>c.activity).map(c=>[c.activity.task,c.activity]));
  const decisions=new Set(all.filter(c=>c.kind==="decision").map(c=>c.task));
  // A current need for input and the corresponding current waiting state
@@ -120,7 +125,24 @@ const stateTone=c=>{
  return nodeDone(c)||["done","completed"].includes(status)?"done":"";
 };
 const stateText=c=>c.activity?.partial?"部分交付":({done:"已完成",completed:"已完成",failed:"失败",stopped:"已停止",cancelled:"已取消",sealed:"已封存",waiting:"待你补充",approval:"待确认",running:"执行中",recovering:"恢复中",queued:"排队中",pending:"排队中",review_pending:"核验中",review_paused:"等待核验"})[c.activity?.status]||"";
-const timeText=c=>shortTime(c.at)||relative(c.at);
+const eventIcons={intent:"target",clarification:"edit",revision:"clock",report:"file",step:"file",archive_report:"archive",archive_step:"archive",decision:"hand"};
+function eventLabel(item){
+ switch(item.kind){
+  case "start":return item.title;
+  case "intent":return (item.current?"当前意图":"历史意图")+(item.intentVersion?" V"+item.intentVersion:"");
+  case "activity":return ({finished:"执行结束",progress:"事项进展",created:"建立任务"})[item.activity.when]||"事项进展";
+  case "decision":return "需要你决定";
+  case "clarification":return item.title==="意图批注"?"意图批注":"你补充了要求";
+  case "report":return item.previous?"结论已更新":"发布结论";
+  case "step":return item.previous?"更新产物":"发布产物";
+  case "revision":return "历史版本";
+  default:return label(item);
+ }
+}
+const timestamp=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",hourCycle:"h23",hour:"2-digit",minute:"2-digit",second:"2-digit"});
+const calendar=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",year:"numeric",month:"long",day:"numeric"});
+const day=at=>calendar.format(at);
+const sameDay=(a,b)=>b&&day(a)===day(b);
 
 const workspaceRoot=ref(null),detailHeading=ref(null),detailScroll=ref(null),directoryScroll=ref(null),menu=ref(false),drafts=ref({}),replyNotice=ref("");
 let directoryPosition=0,detailPosition=0,resumeAnchor="",observer;
@@ -151,11 +173,12 @@ async function sendMatterReply(){const c=choice.value,content=draft.value.trim()
 const outcomeLabel=item=>({history_edge:item?.title||"历史续作",archive_report:"归档报告",archive_step:"归档产物",report:item?.previous?"结论已更新":"结论报告已发布",step:item?.previous?"产物已更新":"产物已发布",intent:item?.current?"当前意图已确认":"意图有调整",clarification:"你补充了要求",decision:"等待你的决定"})[item?.kind]||"暂无已记录的进展";
 const oneLine=(v,limit=48)=>typeof v==="string"&&v.trim()&&!/[\r\n]/.test(v)&&Array.from(v.trim()).length<=limit?v.trim():"";
 function preview(item){if(!item)return "";if(item.kind==="archive_report"||item.kind==="history_edge")return oneLine(item.title,compact.value?36:48)||outcomeLabel(item);return oneLine(item.text,compact.value?36:48)|| (item.kind==="step"?oneLine(item.title)||outcomeLabel(item):item.kind==="intent"?oneLine(item.title)||outcomeLabel(item):outcomeLabel(item));}
-function latest(item){return cards.value.find(c=>c.kind!=="intent"||c.current)||item?.recent;}
 function summary(item){const entry=item?.recent;return entry?(shortTime(entry.at)?shortTime(entry.at)+"：":"")+preview(entry):item?.historical?"历史成果与原始记录可查看":statusLabel(item);}
-function relative(at){const diff=Math.max(0,Date.now()-Number(at));if(diff<60000)return "刚刚";if(diff<3600000)return Math.floor(diff/60000)+" 分钟前";if(diff<86400000)return Math.floor(diff/3600000)+" 小时前";if(diff<7*86400000)return Math.floor(diff/86400000)+" 天前";return shortTime(at);}
-function entryTitle(item){if(item.kind==="history_edge"||item.kind==="archive_report")return item.title||outcomeLabel(item);if(item.kind==="step")return item.title||outcomeLabel(item);if(item.kind==="intent")return item.title||outcomeLabel(item);return outcomeLabel(item);}
-function nodeDone(item){return ["report","step","clarification","history_edge","archive_report"].includes(item.kind)||item.kind==="intent"&&!item.current;}
+function entryTitle(item){
+ if((item.kind==="report"||item.kind==="clarification")&&item.text)return item.text;
+ return item.title||outcomeLabel(item);
+}
+function nodeDone(item){return ["report","step","clarification","history_edge","archive_report","archive_step","start"].includes(item.kind)||item.kind==="intent"&&!item.current;}
 function openEntry(item){if(item.historical){void showArchive();return;}detailPosition=detailScroll.value?.scrollTop||0;void open(item.key);}
 async function closeEntry(){detailAbort?.abort();busyDetail.value=false;detailRootKey="";detail.value=null;inline.value=null;await nextTick();if(detailScroll.value)detailScroll.value.scrollTop=detailPosition;}
 
@@ -452,7 +475,9 @@ async function open(key,summary=false){
  const req=(detailAbort?.abort(),detailAbort=new AbortController()),c=choice.value,bot=props.employeeId,token=generation,validity=intentReadFence,startProjection=projectionEpoch;
  if(!c)return;busyDetail.value=true;problem.value="";
  const current=()=>!dead&&props.active&&token===generation&&!req.signal.aborted&&props.employeeId===bot&&choice.value?.id===c.id&&choice.value.anchor===c.anchor;
- const visible=source=>!!source&&cards.value.some(x=>x.key===source);
+ // History links carry no publication identity. A late exact response
+ // still needs the original authorization recheck after a refresh.
+ const visible=source=>!!source&&cards.value.some(x=>x.key===source&&x.kind!=="revision");
  let source=visible(key)?key:detailRootKey;
  try{
  let result=await readExactCard(c,bot,key,req.signal);
@@ -624,41 +649,48 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
        <button v-if="archiveCursor" type="button" class="ghost" :disabled="busyDetail" @click="showArchive(true)">更早的原件</button>
       </section>
       <template v-else-if="loaded">
-       <div class="timeline-toolbar"><h3 class="timeline-heading">时间线</h3><button type="button" class="section-action" @click="showExecutions">全部执行记录 <Icon name="right" :size="13"/></button></div>
+       <div class="timeline-toolbar"><h3 class="timeline-heading timeline-date">{{chronological.length?day(chronological[0].at):'时间线'}}</h3><button type="button" class="section-action" @click="showExecutions">全部执行记录 <Icon name="right" :size="13"/></button></div>
        <ol aria-label="事项时间线" class="feed unified-timeline">
-        <li v-for="item in chronological" :key="item.key" :data-timeline-key="item.key" :data-at="item.at"  :data-kind="item.kind" :data-current-intent="item.kind==='intent'&&item.current?'true':undefined" :data-record-only="item.recordOnly?'true':undefined" :data-activity-task="item.activity?.task" :data-status="item.activity?.status" :class="{'recent-result':item.key===recentResult}">
-         <span class="milestone-dot" :class="stateTone(item)" aria-hidden="true"><Icon v-if="stateTone(item)==='done'" name="check" :size="14"/><Icon v-else-if="stateTone(item)==='failed'" name="close" :size="13"/><Icon v-else-if="stateTone(item)==='stopped'" name="stop" :size="12"/><span v-else class="dot-core"/></span>
+        <li v-for="(item,index) in chronological" :key="item.key" :data-timeline-key="item.key" :data-at="item.at"  :data-kind="item.kind" :data-current-intent="item.kind==='intent'&&item.current?'true':undefined" :data-record-only="item.recordOnly?'true':undefined" :data-activity-task="item.activity?.task" :data-status="item.activity?.status" :class="{'recent-result':item.key===recentResult}">
+         <div v-if="index>0&&!sameDay(item.at,chronological[index-1]?.at)" class="timeline-date">{{day(item.at)}}</div>
+         <span class="milestone-dot" :class="stateTone(item)" aria-hidden="true">
+          <Icon v-if="eventIcons[item.kind]" :name="eventIcons[item.kind]" :size="13"/>
+          <Icon v-else-if="stateTone(item)==='done'" name="check" :size="14"/>
+          <Icon v-else-if="stateTone(item)==='failed'" name="close" :size="13"/>
+          <Icon v-else-if="stateTone(item)==='stopped'" name="stop" :size="12"/>
+          <span v-else class="dot-core"/>
+         </span>
          <div class="milestone-content">
+          <div class="event-label">
+           <time :datetime="new Date(item.at).toISOString()" :title="day(item.at)">{{timestamp.format(item.at)}}</time>
+           <strong>{{eventLabel(item)}}</strong>
+           <span v-if="item.kind==='report'&&item.activity" class="completion-label" :class="stateTone(item)">{{stateText(item)}}</span>
+          </div>
           <template v-if="item.kind==='activity'">
-           <TaskChainItem class="timeline-activity" :task="{id:item.activity.task,title:item.title,status:item.activity.status}" :activity="item.activity" :status-heading="item.title===(title||choice.title)" :selectable="item.activity.recordCount>0" @select="openActivity"/>
+           <TaskChainItem class="timeline-activity" hide-time :task="{id:item.activity.task,title:item.title,status:item.activity.status}" :activity="item.activity" :status-heading="item.title===(title||choice.title)" :selectable="item.activity.recordCount>0" @select="openActivity"/>
            <div v-if="pendingRequest(item.task)&&!readOnly" class="attention-request personal-requests" :aria-label="'需要关注：'+attentionText(choice)">
             <button type="button" class="special-decision" @click="emit('open-task',item.task)">{{pendingRequest(item.task).kind==='approval'?'查看原审批':'打开原问题'}} <Icon name="right" :size="13"/></button>
            </div>
           </template>
           <template v-else-if="item.kind==='decision'">
-           <div class="event-label"><strong>需要你决定</strong><time>{{timeText(item)}}</time></div>
            <div v-if="!readOnly" class="personal-requests attention-request" :aria-label="'需要关注：'+attentionText(choice)">
             <MatterDecisionActions v-if="item.decision" :key="item.decision.binding" :card="item" show-question :busy="!!decisionPosting" @decide="decide"/>
             <button v-else type="button" class="special-decision" @click="emit('open-task',item.task)">{{pendingRequest(item.task)?.kind==='approval'?'查看原审批':'打开原问题'}} <Icon name="right" :size="13"/></button>
            </div>
           </template>
-          <template v-else>
-           <button class="milestone-link" :class="{'content-link':['report','step','archive_report','archive_step'].includes(item.kind),'intent-link':item.kind==='intent'}" type="button" :aria-label="entryTitle(item)+' · 查看详情'" :disabled="busyDetail" @click="openEntry(item)">
-            <span class="event-label"><span v-if="item.kind==='intent'" class="intent-context">{{item.current?'当前意图':'历史意图'}}</span><span v-else-if="item.kind==='step'||item.kind==='archive_step'" class="event-kind">产物</span><span v-if="item.activity" class="completion-label" :class="stateTone(item)">{{stateText(item)}}</span><time :datetime="new Date(item.at).toISOString()">{{timeText(item)}}</time></span>
+          <template v-else-if="item.kind!=='start'">
+           <button class="milestone-link" :class="{'content-link':['report','step','archive_report','archive_step'].includes(item.kind),'intent-link':item.kind==='intent'}" type="button" :aria-label="eventLabel(item)+' · '+entryTitle(item)+' · 查看详情'" :disabled="busyDetail" @click="openEntry(item)">
             <span class="milestone-title"><span>{{entryTitle(item)}}</span><Icon name="right" :size="14"/></span>
             <span v-if="item.activity&&item.activity.title!==(title||choice.title)" class="event-task-title">{{item.activity.title}}</span>
-            <span v-if="item.text" class="milestone-preview" :class="{'chain-item-note':item.activity&&item.kind==='report'}"><span v-if="item.activity&&item.kind==='report'">结果：</span>{{item.text}}</span>
+            <span v-if="item.text&&item.text!==entryTitle(item)" class="milestone-preview">{{item.text}}</span>
             <span v-if="item.tag&&item.tag!==choice.tag" class="item-tag milestone-tag">#{{item.tag}}</span>
            </button>
           </template>
-          <div v-if="item.older||item.activity?.recordCount>0" class="event-actions">
-           <button v-if="item.older" type="button" class="section-action older-version" :disabled="busyDetail" @click="openEntry({...item,key:item.older})">历史版本 <Icon name="right" :size="12"/></button>
-           <button v-if="item.kind!=='activity'&&item.activity?.recordCount>0" type="button" class="section-action event-record" @click="openActivity(item.activity.task)">执行记录 <Icon name="right" :size="12"/></button>
-           <MatterExecutionImages v-if="item.activity?.recordCount>0" :key="item.activity.task" :api="api" :employee="employeeId" :matter="choice.id" :anchor="choice.anchor" :records="[item.activity]" attached/>
+          <div v-if="item.kind!=='activity'&&item.activity?.recordCount>0" class="event-actions">
+           <button type="button" class="section-action event-record" @click="openActivity(item.activity.task)">执行记录 <Icon name="right" :size="12"/></button>
           </div>
          </div>
         </li>
-        <li v-if="!cursor&&choice.createdAt>0" class="start-row"><span class="milestone-dot done" aria-hidden="true"><Icon name="check" :size="13"/></span><div class="milestone-content"><div class="event-label"><h3>{{choice.historical?'原记录建立':'事项开始'}}</h3><time :title="shortTime(choice.createdAt)">{{shortTime(choice.createdAt)}}</time></div></div></li>
        </ol>
        <button v-if="cursor" :disabled="busy" class="ghost earlier" @click="load(true)">更早的进展</button>
        <p v-if="!chronological.length&&!cursor&&!choice.createdAt" class="empty">暂无事项记录。</p>
@@ -774,26 +806,35 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .timeline-toolbar{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0 4px}
 .timeline-toolbar .timeline-heading{margin:0;font-size:14px;font-weight:600;line-height:1.4}
 .unified-timeline{margin:0;gap:0}
-.unified-timeline>li{padding:7px 0;grid-template-columns:18px minmax(0,1fr);column-gap:9px}
-.unified-timeline>li:not(:last-child):before{left:8px;width:1px;top:28px;bottom:-8px}
-.unified-timeline .milestone-dot{width:17px;height:17px;border:1px solid var(--border-strong);margin:3px 0 0;background:var(--surface);color:var(--muted)}
+.unified-timeline>li{padding:7px 0;grid-template-columns:20px minmax(0,1fr);column-gap:9px}
+.unified-timeline>li:not(:last-child):before{left:9.5px;width:1px;top:12px;bottom:-18px}
+.unified-timeline .milestone-dot{width:20px;height:20px;border:1px solid var(--border-strong);margin:0;background:var(--surface);color:var(--muted)}
 .unified-timeline .milestone-dot.done{color:var(--ok);background:var(--ok-soft);border-color:color-mix(in srgb,var(--ok) 30%,var(--border))}
 .unified-timeline .milestone-dot.working{color:var(--accent-text);background:var(--accent-soft)}.unified-timeline .milestone-dot.waiting{color:var(--warn);background:var(--warn-soft)}.unified-timeline .milestone-dot.failed{color:var(--danger);background:var(--danger-soft,var(--surface-2))}
 .dot-core{width:5px;height:5px;border-radius:50%;background:currentColor}
 .unified-timeline .milestone-content{min-width:0;gap:3px;justify-items:stretch;justify-content:stretch}
-.unified-timeline .milestone-link{display:grid;border:0;background:none;border-radius:6px;text-align:start;padding:4px 0;gap:4px;width:100%;min-height:44px;color:var(--text);justify-content:stretch;justify-items:stretch;align-items:start;grid-template-columns:minmax(0,1fr);white-space:normal}
+.unified-timeline .milestone-link{position:relative;display:grid;border:0;background:none;border-radius:6px;text-align:start;padding:2px 0;gap:4px;width:100%;min-height:32px;color:var(--text);justify-content:stretch;justify-items:stretch;align-items:start;grid-template-columns:minmax(0,1fr);white-space:normal}
+.unified-timeline .milestone-link:before{content:"";position:absolute;inset:-12px 0 0}
 .unified-timeline .milestone-title{font-size:14px;font-weight:500;line-height:1.45}.unified-timeline .milestone-title>span{flex:1}
 .unified-timeline .milestone-preview{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:13px;color:var(--text-2);line-height:1.45;overflow-wrap:anywhere}
-.event-label{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;font-size:12px;color:var(--muted);line-height:1.4}.event-label time{margin-inline-start:auto;color:var(--muted);font-size:12px;white-space:nowrap}
-.event-kind{color:var(--muted)}.event-task-title{font-size:12px;color:var(--muted);overflow-wrap:anywhere}.event-label .intent-context{font-size:12px;color:var(--accent-text)}
+.unified-timeline .timeline-date{position:relative;grid-column:1/-1;background:var(--surface);font-size:12px;font-weight:550;color:var(--text-2);padding:6px 0 10px}
+.event-label{display:flex;align-items:baseline;min-height:20px;gap:3px 9px;flex-wrap:wrap;min-width:0;font-size:12px;color:var(--muted);line-height:20px}
+.event-label time{white-space:nowrap;font-variant-numeric:tabular-nums}
+.event-label strong{color:var(--text-2);font-weight:500}
+.unified-timeline [data-kind=intent] .event-label strong{color:var(--accent-text)}
+.unified-timeline [data-kind=intent] .milestone-dot{color:var(--accent-text);background:var(--accent-soft);border-color:var(--border)}
+.unified-timeline [data-kind=decision] .event-label strong{color:var(--warn)}
+.unified-timeline [data-kind=clarification] .milestone-dot{color:var(--text-2);background:var(--surface-2);border-color:var(--border)}
+.unified-timeline .milestone-title>span{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.unified-timeline [data-kind=revision] .milestone-title{font-size:13px;color:var(--text-2)}
+.event-task-title{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
 .completion-label{color:var(--muted);font-weight:500}.completion-label.done{color:var(--ok)}.completion-label.failed{color:var(--danger)}.completion-label.waiting{color:var(--warn)}
 .unified-timeline .timeline-activity{grid-template-columns:minmax(0,1fr) 13px;padding:2px 0;border:0;background:none;min-height:44px}
 .unified-timeline .timeline-activity :deep(.chain-status-icon){display:none}
 .unified-timeline .timeline-activity :deep(.chain-item-content){gap:4px}.unified-timeline .timeline-activity :deep(.title){font-size:14px}
 .event-actions{display:flex;flex-wrap:wrap;align-items:center;gap:0 14px;min-width:0}
-.unified-timeline .older-version,.unified-timeline .event-record{justify-content:flex-start;min-height:36px;color:var(--accent-text);padding:2px 0;display:inline-flex}
-.unified-timeline .matter-execution-images{min-width:0;margin:0}.unified-timeline .matter-execution-images:has(.shots-content){flex-basis:100%}.unified-timeline .matter-execution-images :deep(.shots-trigger){min-height:36px;padding:1px 0}
-@media(max-width:480px){.event-actions{gap:0 12px}.unified-timeline .older-version,.unified-timeline .event-record,.unified-timeline .matter-execution-images :deep(.shots-trigger){min-height:44px}}
+.unified-timeline .event-record{justify-content:flex-start;min-height:36px;color:var(--accent-text);padding:2px 0;display:inline-flex}
+@media(max-width:480px){.event-actions{gap:0 12px}.unified-timeline .event-record{min-height:44px}}
 .unified-timeline .personal-requests{margin:4px 0 0;padding:5px 0 5px 9px;border-inline-start:2px solid var(--warn-border)}
-.unified-timeline .start-row h3{font-size:13px;font-weight:500}.unified-timeline .start-row .event-label{padding:2px 0}
+
 </style>

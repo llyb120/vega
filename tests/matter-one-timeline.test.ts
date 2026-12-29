@@ -124,12 +124,21 @@ test("one real matter chronology: media version, correction, new release, late o
   for(let i=0;i<40;i++){pageKeys.push(...p.cards.map((c:any)=>c.key));if(!p.before)break;p=await read(p.before);}
   assert.deepEqual(pageKeys,head.cards.map((c:any)=>c.key));assert.equal(new Set(pageKeys).size,pageKeys.length);
   const current=await get(route+"&exact="+encodeURIComponent(reports[0].key),ownH);assert.equal(current.card.version,f.latest);
+  const markers=head.cards.filter((c:any)=>c.kind==="revision");
+  assert.deepEqual(markers,[{kind:"revision",key:current.card.older,at:f.priorAt,title:"结论报告"}]);
+  const note=head.cards.find((c:any)=>c.kind==="clarification");
+  assert.equal(note.text,"这里改用港币");
+  assert.match((await get(route+"&exact="+encodeURIComponent(note.key),ownH)).card.detail,/原文：.*人民币/);
+  assert.deepEqual(head.cards.filter((c:any)=>c.kind==="intent").map((c:any)=>c.intentVersion),[2,1]);
+  assert(markers[0].at<=note.at&&note.at<=reports[0].at);
+  const classic=await get(route.replace("&unified=1",""),ownH);
+  assert(!classic.cards.some((c:any)=>c.kind==="revision"||c.key===markers[0].key));
   assert(current.card.older);const previous=await get(route+"&exact="+encodeURIComponent(current.card.older),ownH);assert.equal(previous.card.version,f.prior);
   const oldReport=await get(f.base+"/tasks/"+f.task+"/delivery-versions/"+f.prior,ownH),newReport=await get(f.base+"/tasks/"+f.task+"/delivery-versions/"+f.latest,ownH);
   const imageIndex=oldReport.files.findIndex((f:any)=>f.name==="首版原图.png");assert(imageIndex>=0);assert(!newReport.files?.some((f:any)=>f.name==="首版原图.png"));
   const bytes=await fetch(origin+"/api"+f.base+"/tasks/"+f.task+"/delivery-versions/"+f.prior+"/files/"+imageIndex,{headers:ownH});
   assert.equal(bytes.status,200);assert.equal(Buffer.from(await bytes.arrayBuffer()).toString("base64"),"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jSioAAAAASUVORK5CYII=");
-  const shared=await get(route,viewH);assert(!shared.cards.some((c:any)=>c.kind==="decision"||c.recordOnly||c.activity?.recordCount>0));assert(!JSON.stringify(shared).includes(question));
+  const shared=await get(route,viewH);assert(!shared.cards.some((c:any)=>c.kind==="decision"||c.recordOnly||c.activity?.recordCount>0));assert(!JSON.stringify(shared).includes(question));assert(!JSON.stringify(shared).includes("这里改用港币"));
   const active=await get(f.base+"/active-intents",ownH);assert(!active.cards.some((c:any)=>c.task===f.task));return head;
  };
  const h=await make("http"),page=await get(h.base+"/active-intents",ownH),row=page.cards.find((c:any)=>c.task===h.task);assert(row);

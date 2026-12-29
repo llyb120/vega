@@ -232,7 +232,7 @@ export async function indexMatterReport(store:Store,e:string,owner:string,t:Task
 }
 
 export type ReadView={user:string;mine:boolean;writable:boolean;alignment:boolean;share?:BotShare;grant?:string};
-type Card={intentKey?:string;decision?:InlineDecision;key:string;at:number;kind:Kind|"history_edge"|"archive_report"|"archive_step"|"activity";activity?:MatterActivity;recordOnly?:true;title:string;tag?:string;text?:string;detail?:string;older?:string;newer?:string;previous?:{key:string;at:number;title:string;text?:string};task?:string;sourceTask?:string;stepSource?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;previewUnavailable?:true;urls?:{name:string;url:string}[]};
+type Card={intentKey?:string;intentVersion?:number;decision?:InlineDecision;key:string;at:number;kind:Kind|"history_edge"|"archive_report"|"archive_step"|"activity"|"revision";activity?:MatterActivity;recordOnly?:true;title:string;tag?:string;text?:string;detail?:string;older?:string;newer?:string;previous?:{key:string;at:number;title:string;text?:string};task?:string;sourceTask?:string;stepSource?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;previewUnavailable?:true;urls?:{name:string;url:string}[]};
 function publicCard(card:Card){
  if(card.kind!=="intent")return card;
  const {task:_,...safe}=card;return safe;
@@ -312,7 +312,7 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
    if(r.kind!=="intent"||!view.alignment||r.rsiGrant||r.privateIntent||t.deliveryVersions?.at(-1)?.ownerOnly)continue;
    const matching=(t.requirementHistory||[]).filter(v=>validIntent(v)&&intentId(v)===r.src&&v.at===r.at);if(matching.length!==1)continue;
    const effective=isActive(t)&&intent(t);if(effective&&intentId(effective)===r.src)continue;
-   const v=matching[0];out.push({key:id,kind:"intent",title:v.goal,text:v.acceptance,at:r.at,current:false,...(full&&{detail:intentDetail(v)})});continue;
+   const v=matching[0];out.push({key:id,kind:"intent",title:v.goal,text:v.acceptance,at:r.at,current:false,...(timeline&&{intentVersion:v.version}),...(full&&{detail:intentDetail(v)})});continue;
   }
   if(r.kind==="step"){
    const found=(t.stepOutputs||[]).filter((s:Step)=>stepId(s)===r.src);if(found.length!==1)continue;
@@ -335,12 +335,20 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
    const c=r.clarification;if(!timeline||!c||c.actor!==view.user||c.text&&digest(c.text.replace(/\r\n?/g,"\n").trim())!==c.sourceDigest)continue;
    const gkey=digest([c.actor,c.dialog]);if(!grants.has(gkey))grants.set(gkey,await historyPublicationGrant(store,employee,record.scope.ownerId,c.actor,c.dialog));
    const grant=grants.get(gkey);if(!grant||digest(grant)!==c.grant)continue;
+   let correction:string|undefined;
    if(c.source){
     const row=await modelHistoryMessage(store,c.source.session,c.source.seq);
     if(!row||row.role!=="user"||(row.actorId&&row.actorId!==c.actor)||(row.author&&(row.author.kind!=="user"||row.author.id!==c.actor))||row.actorId!==c.actor&&!(row.author?.kind==="user"&&row.author.id===c.actor)||
        row.privateResultRef||row.retiredContextReceipt||digest(typeof row.text==="string"?row.text.replace(/\r\n?/g,"\n").trim():"")!==c.sourceDigest)continue;
+    // Summarize only the authenticated, displayable message. Keep the
+    // precise original coordinates and full comments in its exact view.
+    const a=row.intentAnnotation;
+    if(c.text&&row.taskControlEcho&&a?.taskId===t.id&&Array.isArray(a.notes)&&a.notes.length&&
+       a.notes.every(n=>n&&typeof n.comment==="string"&&n.comment&&c.text!.includes(n.comment))){
+     correction=a.notes.map(n=>n.comment).join(" · ");
+    }
    }
-   out.push({...base,older:undefined,title:"用户补充",...(c.text&&{text:c.text}),...(full&&c.text&&{detail:c.text})});
+   out.push({...base,older:undefined,title:correction?"意图批注":"用户补充",...(c.text&&{text:correction||c.text}),...(full&&c.text&&{detail:c.text})});
   }else{
    if(!isActive(t)||(!view.mine&&t.deliveryVersions?.at(-1)?.ownerOnly))continue;
    if(r.kind==="intent"){
@@ -351,7 +359,7 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
     const matching=(t.requirementHistory||[]).filter(v=>validIntent(v)&&intentId(v)===r.src&&v.version<=active.version&&v.revision<=active.revision);
     if(matching.length!==1)continue;const v=matching[0];
     const current=intentId(active)===r.src;
-    out.push({...base,older:undefined,current,task:t.id,title:v.goal,text:v.acceptance,...(full&&{detail:intentDetail(v)})});
+    out.push({...base,older:undefined,current,...(timeline&&{intentVersion:v.version}),task:t.id,title:v.goal,text:v.acceptance,...(full&&{detail:intentDetail(v)})});
    }else{
     if(!view.writable||record.scope.actorId!==view.user)continue;
     const scoped=await taskMatterScope(store,employee,record.scope.ownerId,t,t.chatSource?.session||(record.scope.kind==="dm"?record.scope.dialogId:undefined));
@@ -894,7 +902,7 @@ async function hiddenArchiveFamilies(store:Store,e:string,matter:MatterRecord,vi
 async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecord|undefined,view:ReadView,limit:number,before?:string,exact?:string,grant?:RsiMatterGrant,archived?:{id:string;anchor:string;title:string},unified=false){
  const matterId=matter?.id||archived!.id,name=matter?.title||archived!.title,anchor=matter?.anchorTaskId||matter?.rootTaskId||archived!.anchor;
  const outcomes=matter?kindFor(matter,"outcomes"):"",intents=matter?kindFor(matter,"intents"):"";
- const scope=(water:number,legacyWater:number,archiveWater:number,cutoff:number,activityWater=0,activityStamp="")=>digest([e,matterId,matter?scopeKey(matter.scope):["archive",anchor,owner],view.user,view.mine,view.writable,view.alignment,view.mine?null:view.share,view.grant??null,"timeline",water,legacyWater,archiveWater,cutoff,...(unified?["unified",activityWater,activityStamp]:[]),...(grant?["rsi",grant.binding,grant.authority]:[])]).slice(0,24);
+ const scope=(water:number,legacyWater:number,archiveWater:number,cutoff:number,activityWater=0,activityStamp="")=>digest([e,matterId,matter?scopeKey(matter.scope):["archive",anchor,owner],view.user,view.mine,view.writable,view.alignment,view.mine?null:view.share,view.grant??null,"timeline",water,legacyWater,archiveWater,cutoff,...(unified?["unified-revisions",activityWater,activityStamp]:[]),...(grant?["rsi",grant.binding,grant.authority]:[])]).slice(0,24);
  const historyView={employee:e,owner,user:view.user,mine:view.mine,alignment:view.alignment,share:view.share};
  const legacy=!grant&&view.alignment?new HistoryCatalog(store,historyView):null;
  // Independent caches prevent parallel archive and intent projections from
@@ -1034,13 +1042,26 @@ async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecor
   for(const c of p.cards)observedActivity.set(c.key,c);
   const raw=[...a,...b].sort((x,y)=>x.id===y.id?0:x.id>y.id?-1:1),native=raw.slice(0,size);
   const nativeMore=raw.length>size||a.length===size||b.length===size;
-  const refs=native.flatMap(row=>{const r=JSON.parse(row.data) as EventRef;return r.seq<=ceiling&&(r.kind==="intent"||!r.replaced||r.replaced>ceiling)?[{id:row.id,ref:r}]:[];});
+  const refs=native.flatMap(row=>{
+   const r=JSON.parse(row.data) as EventRef;
+   const publication=unified&&(r.kind==="step"||r.kind==="report");
+   return r.seq<=ceiling&&(publication||r.kind==="intent"||!r.replaced||r.replaced>ceiling)?[{id:row.id,ref:r}]:[];
+  });
   for(const x of refs)eventRefs.set(x.id,x.ref);
   const nativeCards:Card[]=matter?await project(store,e,matter,view,refs,false,true,grant):[],nativeCurrent=new Set(nativeCards.filter(c=>c.kind==="intent"&&c.current).map(c=>c.task));
   if(includeHistory&&matter){
    const seen=new Set(nativeCards.map(c=>c.key));
    const old=await project(store,e,matter,view,refs.filter(r=>r.ref.kind==="intent"&&!seen.has(r.id)),false,true,undefined,undefined,true);
    nativeCards.push(...old.map(c=>({...c,recordOnly:true as const})));
+  }
+  // A superseded publication keeps its own place in time. Only after
+  // projecting it with the same access checks as an exact read, reduce
+  // it to a link. Never copy current status, summary or files onto it.
+  if(unified)for(const [i,card] of nativeCards.entries()){
+   const replaced=eventRefs.get(card.key)?.replaced;
+   if(replaced&&replaced<=ceiling&&(card.kind==="report"||card.kind==="step")){
+    nativeCards[i]={kind:"revision",key:card.key,at:card.at,title:card.kind==="report"?"结论报告":card.title};
+   }
   }
   const folded=matter&&p.cards.length?await foldedActivityReports(store,e,matter,view,p.cards,ceiling,grant):new Map<string,string>();
   const executionCards:Card[]=p.cards.filter(r=>!folded.has(r.key)).map(({key,activity})=>({key,at:activity.at!,kind:"activity",title:activity.title,activity,task:activity.task,...(activity.tag&&{tag:activity.tag})}));
