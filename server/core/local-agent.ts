@@ -5,6 +5,7 @@ import {
   BASH_YIELD_SECS,
   appendBashOutput,
   backgroundBashMessage,
+  captureBashPeek,
   bashOutputTail,
   consumeBashJob,
   completeBashJob,
@@ -545,6 +546,7 @@ export async function localShell(
     appendBashOutput(job, String(r.output || ""), !!r.truncated);
     const message = backgroundBashMessage(job.id, timeout, detach, bashOutputTail(job, 4000), background && !detach);
     return {
+      ...(job.waitable && {bashPeek:captureBashPeek(job)}),
       value: {
         jobId: job.id,
         running: true,

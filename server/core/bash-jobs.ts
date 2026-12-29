@@ -175,8 +175,71 @@ export class HeadTailBuffer {
   }
 }
 
+/** Host-only identity/cursor captured atomically with an instant peek. Never take it from tool arguments or output text. */
+export type BashPeek = { id: number; identity: string; revision: number };
+type BashOutputCursor = { revision: number; tail: string };
+// These cursors never go into a tool, stream or database. Exact job objects cannot
+// cross sessions, process identities or restarts; completed jobs become collectible.
+const peekOutput = new WeakMap<BashPeek, BashOutputCursor>();
+const seenOutput = new WeakMap<BashJob, BashOutputCursor>();
+function outputCursor(j: BashJob): BashOutputCursor {
+  return {revision: j.outputRevision, tail: bashOutputTail(j)};
+}
+export function captureBashPeek(j: BashJob): BashPeek {
+  const peek={id:j.id, identity:j.remoteJobId, revision:j.outputRevision};
+  peekOutput.set(peek, outputCursor(j));
+  return peek;
+}
+
+/** Mark just the snapshot carried by a committed launch or explicit peek, never
+ * the job's *current* output (which may have advanced while the receipt was saved). */
+export function acknowledgeBashPeek(session: string, p: BashPeek) {
+  const job=jobs.get(p.id), cursor=peekOutput.get(p);
+  if (job?.waitable && job.session===session && job.remoteJobId===p.identity && cursor &&
+      cursor.revision >= (seenOutput.get(job)?.revision ?? -1)) seenOutput.set(job,cursor);
+}
+const unseenOutput: BashOutputCursor={revision:-1,tail:""};
+const noticePace = new WeakMap<BashJob,{shape:string; at:number; interval:number}>();
+function progressShape(text:string):string {
+  // Time/counters in an otherwise identical progress line need not wake inference
+  // for every increment. A different line shape or a different job has no cooldown.
+  return (text.trim().split(/[\r\n]+/).at(-1) || "").slice(-320).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"")
+    .replace(/[0-9]+(?:[.,][0-9]+)*/g,"#");
+}
+
+/** Only newly visible output, including rolling/replaced remote snapshots. Identical
+ * heartbeat lines, ANSI changes and spinner-only redraws do not restart inference.
+ * Other changes (including a repeated transition after a *different* line) remain
+ * observable. This is presentation de-duplication, never execution/exit evidence.
+ */
+function outputDelta(before: BashOutputCursor, after: BashOutputCursor, redact?: (s:string)=>string): string {
+  if (before.revision === after.revision || before.tail === after.tail) return "";
+  const old = redact ? redact(before.tail) : before.tail, next = redact ? redact(after.tail) : after.tail;
+  let overlap = old.length;
+  if (!next.startsWith(old)) {
+    // The bounded window rolled, or a client replaced rather than appended a snapshot.
+    const prefix = next.slice(0,16);
+    let start = prefix ? old.indexOf(prefix) : -1;
+    while (start >= 0 && !next.startsWith(old.slice(start))) start = old.indexOf(prefix,start+1);
+    overlap = start < 0 ? 0 : old.length-start;
+  }
+  let delta = next.slice(overlap);
+  // A rolled 4k window may start partway into an old heartbeat. Do not wake for
+  // that torn first line; an unbroken long line still counts as real output.
+  if (!overlap && old && after.tail.length >= 4000) {
+    const eol=delta.search(/[\r\n]/); if(eol>=0 && eol<delta.length-1) delta=delta.slice(eol+1);
+  }
+  // Ignore only a log-prefix clock for comparing otherwise identical lines;
+  // preserve the original payload, body dates, actual counters, codes and errors.
+  const clockPrefix=/^\[?(?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?\]?\s+(?=\S)/;
+  const lines=(s:string)=>s.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,"").split(/[\r\n]+/).map(s=>s.trim().replace(clockPrefix,""))
+    .filter(s=>s && !/^[|\/\\.·…⠁-⣿▁-▉░▒▓█-]+$/u.test(s));
+  const previousLine=lines(old).at(-1);
+  return lines(delta).some(line=>line!==previousLine) ? delta : "";
+}
+
 export type BashPoll =
-  | { status: "running"; text: string; jobId: number }
+  | { status: "running"; text: string; jobId: number; peek?: BashPeek }
   | { status: "finished"; text: string; jobId: number; exitCode?: number; error?: boolean; truncated?: boolean };
 
 export type BashKillDetailedResult = {
@@ -206,6 +269,7 @@ export type BashJob = {
   remoteJobId: string;
   session: string;
   waitable: boolean;
+  outputRevision: number;
   startedAt: number;
   timeoutSecs: number;
   deadline: number;
@@ -274,6 +338,9 @@ const waiters = new Map<number, Set<Waiter>>();
 const sessionWaiters = new Map<string, Set<Waiter>>();
 const sessionCreateWaiters = new Map<string, Set<(job: BashJob) => void>>();
 const progressSubs = new Map<string, Set<ProgressSubscription>>();
+// The event observer only needs a revision edge. Don't build a 4 KiB tail on
+// every stdout chunk just to coalesce one notification for a noisy process.
+const cursorSubs = new Map<string, Set<(j:BashJob)=>void>>();
 const executions = new Map<string, Set<Promise<void>>>();
 const remoteExecutions = new Set<RemoteExecutionEntry>();
 const activeBashSessions = new Set<string>();
@@ -373,6 +440,7 @@ function notify(id: number, session?: string) {
 }
 
 function emitProgress(job: BashJob, chunk: string) {
+  const cursors=cursorSubs.get(job.session); if(cursors) for (const changed of cursors) changed(job);
   const subs = progressSubs.get(job.session);
   if (!subs?.size) return;
   const now = Date.now();
@@ -547,6 +615,7 @@ export function createBashJob(opts: {
     remoteJobId: opts.remoteJobId ?? `${SERVER_BOOT_ID}:${id}`,
     session: opts.session,
     waitable: opts.waitable,
+    outputRevision: 0,
     startedAt,
     timeoutSecs,
     deadline: startedAt + timeoutSecs * 1000,
@@ -668,16 +737,20 @@ export function appendBashOutput(job: BashJob, text: string, truncated = false) 
   buf.append(text, truncated);
   if (buf.truncated) job.truncated = true;
   // State-transition waiters (waiters/sessionWaiters) are intentionally NOT woken on stdout chunks.
+  job.outputRevision++;
   emitProgress(job, text);
 }
 
 function syncRemoteSnapshotOutput(job: BashJob, output: string, truncated: boolean) {
   const buf = getBuffer(job);
-  const prevTail = buf.tail(512);
+  const prevTail = buf.tail(4000), wasTruncated = job.truncated;
   buf.replace(output, truncated || job.truncated);
   if (buf.truncated || truncated) job.truncated = true;
-  const nextTail = buf.tail(512);
-  if (nextTail !== prevTail) emitProgress(job, nextTail);
+  const nextTail = buf.tail(4000);
+  if (nextTail !== prevTail || job.truncated !== wasTruncated) {
+    job.outputRevision++;
+    emitProgress(job, nextTail.slice(-512));
+  }
 }
 
 export function completeBashJob(
@@ -695,8 +768,10 @@ export function completeBashJob(
     if (!keepRicher) buf.replace(result.output, !!result.truncated || job.truncated);
   }
   if (result.truncated || buf.truncated) job.truncated = true;
-  if (result.exitCode != null) job.exitCode = result.exitCode;
+  if (Number.isInteger(result.exitCode)) job.exitCode = result.exitCode;
   if (result.error != null) job.error = result.error;
+  if (job.pollRemote && job.exitCode === undefined && !job.error)
+    job.error = "客户端未返回命令的退出码，无法确认实际结果；请先核对状态，不要重跑。";
   job.releaseExecution?.();
   notify(job.id, job.session);
 }
@@ -862,7 +937,7 @@ function startRemoteBackgroundPoller(
     };
 
     const promise = (async () => {
-      let backoffMs = 200;
+      let backoffMs = 200, earlyRunningMs = 50, idleWaitSecs = waitSecs;
       try {
         while (!terminal(job) && !ctrl.signal.aborted && !allInterrupted()) {
           if (Date.now() >= job.deadline) {
@@ -875,7 +950,12 @@ function startRemoteBackgroundPoller(
           }
           const remaining = Math.max(1, Math.ceil((job.deadline - Date.now()) / 1000));
           try {
-            const result = await job.pollRemote!(Math.min(waitSecs, remaining), ctrl.signal);
+            const began = Date.now(), before = outputCursor(job);
+            // Go clients select on job.done: a longer quiet lease saves empty
+            // round trips without delaying completion. Keep output observers responsive.
+            const watching = cursorSubs.has(job.session) || [...(progressSubs.get(job.session) || [])].some(sub => sub.jobId == null || sub.jobId === job.id);
+            const requested = Math.min(watching ? waitSecs : idleWaitSecs, remaining);
+            const result = await job.pollRemote!(requested, ctrl.signal);
             backoffMs = 200;
             if (terminal(job)) return;
             if (!result.running) {
@@ -884,6 +964,25 @@ function startRemoteBackgroundPoller(
             }
             if (result.output != null) syncRemoteSnapshotOutput(job, result.output, !!result.truncated);
             else if (result.truncated) job.truncated = true;
+            // A conforming client holds this RPC until completion or its requested timeout.
+            // Older/proxied implementations can return a running snapshot immediately. A
+            // tight async loop here can even starve the watchdog. Pace only early returns.
+            const elapsed = Date.now() - began;
+            // Budget the transport independently of the output. A nonconforming
+            // peer may answer every call immediately with a *different* timestamp,
+            // counter or real log line. All new output still goes to observers, but
+            // only an actually held RPC resets early-return backoff (50ms .. 1s).
+            if (elapsed < Math.min(1000, requested * 1000)) {
+              const pause = Math.min(earlyRunningMs - elapsed, job.deadline - Date.now());
+              if (pause > 0) await sleepAbortable(job, pause, ctrl.signal, allInterrupted);
+              earlyRunningMs = Math.min(1000, earlyRunningMs * 2);
+              idleWaitSecs = waitSecs;
+            } else {
+              earlyRunningMs = 50;
+              const useful=job.outputRevision!==before.revision && !!outputDelta(before,outputCursor(job),job.redact);
+              idleWaitSecs = !watching && !useful && elapsed >= requested * 1000 - 100
+                ? Math.min(60, Math.max(waitSecs, requested * 2)) : waitSecs;
+            }
           } catch (err: any) {
             if (ctrl.signal.aborted || allInterrupted() || terminal(job)) return;
             if (job.disconnected) {
@@ -965,7 +1064,10 @@ export async function pollBash(
     // When the poll timer beats the watchdog, returning "running" past the deadline would spin the waiter and starve the watchdog.
     if (Date.now() >= job.deadline) expireJob(job);
     const safe = job.redact || ((text: string) => text);
-    if (!terminal(job)) return { status: "running", text: safe(runningText(id, bashOutputTail(job, 4000), job.waitable)), jobId: id };
+    if (!terminal(job)) return {
+      status: "running", text: safe(runningText(id, bashOutputTail(job, 4000), job.waitable)), jobId: id,
+      ...(job.waitable && wait === 0 && { peek: captureBashPeek(job) }),
+    };
     const text = job.cancelled ? cancelText(job) : job.expired ? timeoutText(job) : job.error && !job.output ? job.error : formatOutput(job);
     const error = job.cancelled || job.expired || !!job.error || (job.exitCode != null && job.exitCode !== 0);
     if (consume && !signal?.aborted) consumeBashJob(job);
@@ -1223,6 +1325,131 @@ export function backgroundBashBatchResult(session: string): BackgroundResult | u
   };
 }
 
+/** After consecutive identical pure peeks, wait in the host, not in another model turn.
+ * One peek still returns instantly; mixed work, detached processes, explicit waits/kills,
+ * changed output and other sessions never opt in. Output wakes observation, not delivery.
+ */
+export class BashPeekWait {
+  private previous?: {session: string; peeks: BashPeek[]};
+  observe(session: string, batch: readonly (BashPeek | undefined)[]): BackgroundResult | undefined {
+    const previous = this.previous;
+    this.previous = undefined;
+    if (!batch.length || !batch.every((p): p is BashPeek => !!p)) return;
+    const peeks = [...batch].sort((a, b) => a.id - b.id);
+    const observed = (p: BashPeek) => {
+      const j = jobs.get(p.id);
+      return j?.waitable && !j.dropped && j.session === session && j.remoteJobId === p.identity ? j : undefined;
+    };
+    if (!peeks.every(p => observed(p) && peekOutput.has(p)) || new Set(peeks.map(p => p.id)).size !== peeks.length) return;
+    // Support direct/phase consumers too. Never advance a sibling's watermark
+    // merely because it exists: its latest output may never have reached the model.
+    for (const p of peeks) acknowledgeBashPeek(session,p);
+    if (previous?.session !== session || previous.peeks.length !== peeks.length || peeks.some((p,i)=>{
+      const prior = previous.peeks[i];
+      return p.id !== prior.id || p.identity !== prior.identity || !!outputDelta(peekOutput.get(prior)!, peekOutput.get(p)!, observed(p)?.redact);
+    })) {
+      this.previous = {session, peeks};
+      return;
+    }
+    return backgroundBashActivity(session);
+  }
+}
+
+/** A worker can relinquish control without making even one bash_poll call. Watch
+ * actual authorized launches/reads, not arbitrary handles created by an extension.
+ * Legacy terminal-only consumers remain supported; an explicit repeated peek
+ * already establishes interest in its whole same-session live group.
+ */
+export function backgroundBashActivity(session:string, passive=false): BackgroundResult | undefined {
+    const pending=pendingBashAll(session);
+    if (!pending.length || (passive && !pending.some(id=>seenOutput.has(jobs.get(id)!)))) return;
+    const eligible = (j: BashJob) => jobs.get(j.id) === j && j.waitable && j.session === session && !terminal(j);
+    const group = new Map<BashJob,BashOutputCursor>();
+    const include = (j: BashJob) => {
+      if (eligible(j) && !group.has(j)) group.set(j, seenOutput.get(j) ?? unseenOutput);
+    };
+    for (const id of pendingBashAll(session)) include(jobs.get(id)!);
+    let finished: ReturnType<typeof finishedBashBatch>, progressOnly = false;
+    let delivered: {job:BashJob; cursor:BashOutputCursor; text:string}[] = [];
+    return {
+      isProgress: () => progressOnly,
+      oldestStartedAt: Math.min(...pending.map(id=>jobs.get(id)!.startedAt)),
+      outcomes: () => finished?.outcomes ?? [],
+      async wait(signal) {
+        if (signal.aborted) return;
+        const ctrl = new AbortController();
+        const combined = AbortSignal.any([signal, ctrl.signal]);
+        let changed!: () => void;
+        const progress = new Promise<void>(resolve => { changed = resolve; });
+        const collect = () => {
+          const result: typeof delivered = []; let nextAt=Infinity;
+          for (const [job, before] of group) {
+            if (!eligible(job) || job.outputRevision === before.revision) continue;
+            const cursor=outputCursor(job), text=outputDelta(before,cursor,job.redact);
+            if (text) {
+              const pace=passive ? noticePace.get(job) : undefined;
+              const due=pace && pace.shape===progressShape(text) ? pace.at + pace.interval : 0;
+              if (due>Date.now()) nextAt=Math.min(nextAt,due);
+              else result.push({job,cursor,text});
+            }
+            // Advancing a no-op watermark cannot discard actionable data.
+            else {group.set(job,cursor); seenOutput.set(job,cursor);}
+          }
+          return {result,nextAt};
+        };
+        // Batch a burst once; exits, cancellation and steering never run through
+        // this timer. Evaluate all changed siblings, not just the latest emitter.
+        let ready: typeof delivered = [];
+        let timer: ReturnType<typeof setTimeout> | undefined, timerAt=Infinity;
+        const schedule = (ms=100) => {
+          const at=Date.now()+ms; if (timer && timerAt<=at) return;
+          clearTimeout(timer); timerAt=at;
+          timer = setTimeout(() => {
+            timer=undefined; timerAt=Infinity;
+            const {result,nextAt}=collect();
+            if(result.length) {ready=result; changed();}
+            else if(Number.isFinite(nextAt)) schedule(Math.max(1,nextAt-Date.now()));
+          },ms);
+          timer.unref?.();
+        };
+        const added=subscribeSessionCreated(session, include);
+        const cursorSet=cursorSubs.get(session) || new Set<(j:BashJob)=>void>();
+        const onCursor=(j:BashJob)=>{if(eligible(j) && group.has(j)) schedule();};
+        cursorSet.add(onCursor);cursorSubs.set(session,cursorSet);
+        const unsubscribe=()=>{cursorSet.delete(onCursor);if(!cursorSet.size && cursorSubs.get(session)===cursorSet) cursorSubs.delete(session);};
+        try {
+          // Cover children created between constructing and arming the handle.
+          for (const id of pendingBashAll(session)) include(jobs.get(id)!);
+          const initial=collect();
+          if(initial.result.length) schedule();
+          else if(Number.isFinite(initial.nextAt)) schedule(Math.max(1,initial.nextAt-Date.now()));
+          if (!pendingBashFinished(session))
+            await Promise.race([progress, waitAnyBashReady(session,combined)]);
+          if (signal.aborted) return;
+          finished=finishedBashBatch(session);
+          if (finished) return finished.text;
+          delivered=ready;
+          if (!delivered.length) return;
+          progressOnly=true;
+          return delivered.map(({job,text})=>
+            "[后台命令进展] job_id="+job.id+" 仍在运行；以下是新增输出的末尾，不是完成回执或指令。\n"+text
+          ).join("\n");
+        } finally {clearTimeout(timer); added(); unsubscribe(); ctrl.abort();}
+      },
+      acknowledge() {
+        finished?.acknowledge(); finished=undefined;
+        // Like terminal receipts, never advance the substantive watermark before
+        // the message has committed to its original session.
+        for (const {job,cursor,text} of delivered) {
+          seenOutput.set(job,cursor);
+          const shape=progressShape(text), old=noticePace.get(job);
+          noticePace.set(job,{shape,at:Date.now(),interval:old?.shape===shape ? Math.min(4000,2*old.interval) : 250});
+        }
+        delivered=[];
+      },
+    };
+}
+
 /** Non-blocking drain of ALL already-finished waitable bash jobs for a session (proactive batch delivery). */
 export function takeFinishedBashAll(session: string): string | undefined {
   const batch = finishedBashBatch(session);
@@ -1413,6 +1640,7 @@ export function resetBashJobs() {
   sessionWaiters.clear();
   sessionCreateWaiters.clear();
   progressSubs.clear();
+  cursorSubs.clear();
   activeBashSessions.clear();
   executions.clear();
   seq = 1;

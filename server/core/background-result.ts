@@ -8,6 +8,8 @@ export type JobOutcome = { id: number; identity: string; exit: number | null };
 /** A tool's result handle. Abort stops observation, not the operation; observing must never replay it. */
 export type BackgroundResult = {
   outcomes?(): JobOutcome[];
+  /** True only for a host notification about changed output, never terminal proof. */
+  isProgress?(): boolean;
   wait(signal: AbortSignal): Promise<string | undefined>;
   /** Drop the receipt only after it has been saved to the original session. */
   acknowledge?(): void;
@@ -24,7 +26,7 @@ export function backgroundResultText(text?: string) {
 
 export type TaskSuspensionKind = "background" | "quantum" | "backoff";
 
-export type TaskSuspension = Pick<BackgroundResult, "acknowledge" | "format" | "outcomes"> & {
+export type TaskSuspension = Pick<BackgroundResult, "acknowledge" | "format" | "outcomes" | "isProgress"> & {
   kind?: TaskSuspensionKind;
   /** Preserve the host receipt marker if a contended task resumes outside the engine. */
   backgroundReceipt?: boolean;
@@ -54,6 +56,7 @@ export function raceBackgroundResults(handles: BackgroundResult[], coalesceMs = 
   let winners: Array<{ handle: BackgroundResult; text: string }> = [];
   return {
     oldestStartedAt,
+    ...(handles.some(h=>h.isProgress) && {isProgress:()=>winners.length>0 && winners.every(w=>w.handle.isProgress?.())}),
     outcomes: () => winners.flatMap(w => w.handle.outcomes?.() || []),
     format: (text?: string) => text ?? backgroundResultText(),
     wait: async (signal: AbortSignal): Promise<string | undefined> => {
@@ -95,6 +98,9 @@ export function raceBackgroundResults(handles: BackgroundResult[], coalesceMs = 
         winners = [];
         return undefined;
       }
+      // Never label progress and terminal evidence as the same receipt. True
+      // results win; unacknowledged progress is still visible to the next wait.
+      if (winners.some(w=>!w.handle.isProgress?.())) winners=winners.filter(w=>!w.handle.isProgress?.());
       const formatted = winners.map(({ handle, text }) =>
         handle.format ? handle.format(text) : backgroundResultText(text),
       );
