@@ -1,5 +1,6 @@
 <script setup vapor>
 import {computed,onBeforeUnmount,shallowRef,ref,watch} from "vue";
+import MatterExecutionImages from "./MatterExecutionImages.vue";
 import TaskChainItem from "./TaskChainItem.vue";
 import Icon from "./Icon.vue";
 import {activityPreview,publishedActivityNotes} from "./matter-activity-notes.js";
@@ -41,6 +42,7 @@ onBeforeUnmount(()=>{dead=true;generation++;abort?.abort();refresh.cancel();});
     <TaskChainItem :task="{id:item.task,title:item.title,status:item.status}" :activity="activity(item)" :selectable="item.recordCount>0" @select="emit('open',$event)"/>
    </li>
   </ol>
+  <MatterExecutionImages :api="api" :employee="employee" :matter="matter" :anchor="anchor" :records="rows"/>
   <p v-if="error" role="alert" class="activity-note">{{error}} <button type="button" class="ghost" @click="read('reset')">重试</button></p>
   <p v-else-if="!rows.length&&busy" role="status" class="activity-note">正在读取进展…</p>
   <button v-if="cursor" type="button" class="ghost activity-more" :disabled="busy" @click="read('more')">更早的执行进展 <Icon name="right" :size="14"/></button>
