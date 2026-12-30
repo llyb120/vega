@@ -169,3 +169,9 @@ docker image inspect vega-ci-image:tested --format '{{.Id}} {{index .Config.Labe
 ```
 
 上述命令只下载/载入并检查镜像，不启动或替换正在运行的服务。镜像中没有实际部署密码、数据库与用户工作区；后续部署继续使用各自现有的配置与持久卷。
+
+## 可选：每用户一个独立 Docker 执行容器（单机）
+
+原来单容器的隔离 UID/GID 方式是默认配置，原 `docker run`、SQLite、MySQL Compose 以及 `.env.docker` 不需要改。只有显式选择 `VEGA_CLOUD_BACKEND=owner-docker` 并启动独立 manager 才会使用新方式。此次不支持 Kubernetes，也不修改现有任务与会话归属。
+
+详细配置、迁移、回退和新模式网络限制见 [每用户 Docker 执行后端](owner-docker.md)。

@@ -32,7 +32,7 @@ import { TaskAdvisors, MissingAdviserConfiguration, adviserModels, type AdvisorR
 import { CodingAdviserGate, codingAdviserScope, isIndependentShellProbe, hasCodingDesign, savedCodingDesign } from "./coding-adviser-gate";
 import { MAIN_OWNS_CODING, AsyncCoordinator, COORDINATOR_RULES, HOST_COORDINATOR_RULES } from "./async-coordinator";
 import { AbortableSlotQueue } from "./slot-queue";
-import { cloudFor, cloudEnabled } from "./cloud";
+import { cloudFor, cloudEnabled, ownerDockerEnabled } from "./cloud";
 import { NEW_SESSION_NOTICE, NEW_TASK_NOTICE } from "./new-session";
 import { Groups } from "./groups";
 import { ClientOfflineWaitError, formatExecutionNodesPrompt, listAvailableClients } from "./execution-router";
@@ -131,6 +131,7 @@ import { sortChainTasks } from "../../shared/task-chain";
 import { formatScheduleConflictNotice, scheduleDigest } from "./work-intake";
 import { EmployeeBrowsers } from "./employee-browsers";
 import { NetworkRelay } from "./network-relay";
+import { relayShellEnvironment } from "./relay-proxy";
 import { LocalBrowsers } from "./local-browsers";
 import { TaskBrowserTabs } from "./task-browser-tabs";
 import { Vault } from "./vault";
@@ -1014,7 +1015,8 @@ export class Engine {
     const cloud = cloudFor({ ownerId: session.ownerId });
     const cwd = cloud && session.localAgent ? "" : session.cwd;
     const oauth = session.employeeId ? createMcpOAuthRuntime(this.store, session.employeeId) : undefined;
-    const client = new MCP(config.mcp, cwd, cloud, oauth, session.employeeId ? JSON.stringify([session.ownerId, session.employeeId, side, oauthVersion]) : undefined);
+    const client = new MCP(config.mcp, cwd, cloud, oauth, session.employeeId ? JSON.stringify([session.ownerId, session.employeeId, side, oauthVersion]) : undefined,
+      ownerDockerEnabled()&&cloud?async()=>relayShellEnvironment(await this.relay.proxy(cloud.owner),this.store.files.root,cloud,await this.relay.httpProxy(cloud.owner)):undefined);
     this.mcpSessions.set(mapKey, {
       key,
       employeeId: session.employeeId,
@@ -1319,7 +1321,7 @@ export class Engine {
     this.browsers = new EmployeeBrowsers(
       store,
       chrome.pageScript,
-      undefined,
+      ownerDockerEnabled() ? async id=>{const owner=await browserOwner(id);return owner?this.relay.browserProxy(owner):undefined;} : undefined,
       async (id) => cloudEnabled() ? cloudFor({ ownerId: await browserOwner(id) }) : undefined,
       () => this.taskTabs?.retry(),
       async (id) => {

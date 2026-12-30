@@ -1,0 +1,48 @@
+# Opt-in single-host profile. Stop the legacy app before selecting these
+# exact original volumes. Existing .env.docker and DB settings stay intact.
+services:
+  owner-manager:
+    image: ${VEGA_OWNER_MANAGER_IMAGE:-vega-owner-manager:local}
+    network_mode: none
+    restart: unless-stopped
+    environment:
+      VEGA_OWNER_WORKER_IMAGE: ${VEGA_OWNER_WORKER_IMAGE:-vega-owner-worker:local}
+      VEGA_OWNER_DEPLOYMENT: ${VEGA_OWNER_DEPLOYMENT:-vega}
+      VEGA_OWNER_DATA_VOLUME: ${VEGA_OWNER_DATA_VOLUME:?select existing data volume}
+      VEGA_OWNER_WORKSPACE_VOLUME: ${VEGA_OWNER_WORKSPACE_VOLUME:?select existing workspace volume}
+      VEGA_OWNER_CONTROL_VOLUME: ${VEGA_OWNER_CONTROL_VOLUME:?create dedicated control volume}
+      VEGA_OWNER_MEMORY_MB: ${VEGA_OWNER_MEMORY_MB:-2048}
+      VEGA_OWNER_CPU: ${VEGA_OWNER_CPU:-2}
+      VEGA_OWNER_PIDS: ${VEGA_OWNER_PIDS:-512}
+      VEGA_OWNER_MAX_CONTAINERS: ${VEGA_OWNER_MAX_CONTAINERS:-32}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - vega-data:/data
+      - vega-workspace:/workspace
+      - owner-control:/run/vega-control
+  vega:
+    image: ${VEGA_APP_IMAGE:-vega:local}
+    restart: unless-stopped
+    shm_size: 1g
+    depends_on:
+      owner-manager: { condition: service_healthy }
+    env_file: ${VEGA_ENV_FILE:-../.env.docker}
+    environment:
+      VEGA_CLOUD_ISOLATION: "1"
+      VEGA_CLOUD_BACKEND: owner-docker
+      VEGA_CLOUD_SOCKET: /run/vega-control/service/cloud.sock
+    ports: ["127.0.0.1:8080:8080"]
+    volumes:
+      - vega-data:/data
+      - vega-workspace:/workspace
+      - owner-control:/run/vega-control
+volumes:
+  vega-data:
+    external: true
+    name: ${VEGA_OWNER_DATA_VOLUME:?select existing data volume}
+  vega-workspace:
+    external: true
+    name: ${VEGA_OWNER_WORKSPACE_VOLUME:?select existing workspace volume}
+  owner-control:
+    external: true
+    name: ${VEGA_OWNER_CONTROL_VOLUME:?create dedicated control volume}

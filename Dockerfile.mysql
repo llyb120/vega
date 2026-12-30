@@ -29,6 +29,9 @@ RUN set -eu; mkdir -p /out; \
     done
 
 FROM node:24-bookworm-slim AS build
+# Build-stage only. Do not change the runtime heap or local debug builds.
+ARG VEGA_BUILD_HEAP_MB=1536
+ENV VEGA_CONTAINER_BUILD=1 NODE_OPTIONS="--max-old-space-size=${VEGA_BUILD_HEAP_MB}"
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
@@ -75,7 +78,7 @@ ENV NODE_ENV=production \
 COPY --from=build /app/.output /app/.output
 COPY --from=build /app/local/extension/vega-chrome /app/extension
 COPY docker /app/docker
-COPY shared/cloud-wire.mjs shared/headless-downloads.mjs /app/shared/
+COPY shared/cloud-wire.mjs shared/headless-downloads.mjs shared/owner-docker.mjs /app/shared/
 COPY docker/chromium-policy.json /etc/chromium/policies/managed/vega.json
 COPY docker/fonts.conf /etc/fonts/local.conf
 RUN fc-cache -f

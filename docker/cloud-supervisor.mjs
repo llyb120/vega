@@ -5,6 +5,8 @@ import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { frames, send, decode, encode } from "../shared/cloud-wire.mjs";
+import { ownerDockerEnabled, MANAGER_SOCKET } from "../shared/owner-docker.mjs";
+import { cloudRequest } from "../shared/cloud-wire.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ownerPattern = /^[a-zA-Z0-9_-]{1,100}$/;
@@ -26,7 +28,7 @@ export function tenantEnvironment(identity, extra = {}) {
   }
   return env;
 }
-const dropPrivileges = (identity) => ["--reuid=" + identity.uid, "--regid=" + identity.uid, "--clear-groups", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all", "--ambient-caps=-all", "--"];
+export const dropPrivileges = (identity) => ["--reuid=" + identity.uid, "--regid=" + identity.uid, "--clear-groups", "--no-new-privs", "--bounding-set=-all", "--inh-caps=-all", "--ambient-caps=-all", "--"];
 export function execCommand(command, args, options = {}) {
   return new Promise((resolve) => {
     execFile(
@@ -43,7 +45,7 @@ export function execCommand(command, args, options = {}) {
     );
   });
 }
-async function system(command, args, run = execCommand) {
+export async function system(command, args, run = execCommand) {
   const result = await run(command, args, { timeout: 10000, env: { PATH: "/usr/sbin:/usr/bin:/bin", LANG: "C.UTF-8" } });
   if (result.error || result.status !== 0) throw Error(`${command} failed: ${result.error?.message || result.stderr}`);
   return result.stdout;
@@ -53,7 +55,7 @@ async function lookup(kind, key, run = execCommand) {
   if (result.error || (result.status !== 0 && result.status !== 2)) throw Error("Cannot inspect system identities");
   return result.status === 0 ? result.stdout.trim().split(":") : undefined;
 }
-async function directory(path, uid, gid, mode) {
+export async function directory(path, uid, gid, mode) {
   let created = false;
   try { await mkdir(path, { mode }); created = true; } catch (error) { if (error.code !== "EEXIST") throw error; }
   const st = await lstat(path);
@@ -196,6 +198,10 @@ export class CloudSupervisor {
         identity = await this.ensure(request.owner);
         if (socket.destroyed) return;
         if (request.kind === "ensure") { send(socket, { identity }); return socket.end(); }
+        if (request.kind === "loopback" && this.loopback) {
+          await this.loopback(request, identity);
+          send(socket, { healthy: true }); return socket.end();
+        }
         if (!["fs", "exec"].includes(request.kind)) throw Error("Invalid cloud operation");
         const filesystem = request.kind === "fs";
         executing = !filesystem;
@@ -241,15 +247,25 @@ export class CloudSupervisor {
 }
 
 async function main() {
-  const supervisor = new CloudSupervisor();
-  await supervisor.start();
+  if(process.env.VEGA_CLOUD_BACKEND&&!["uid","owner-docker"].includes(process.env.VEGA_CLOUD_BACKEND))
+    throw Error("Unknown cloud backend; refusing fallback");
+  const external = ownerDockerEnabled();
+  const supervisor = external ? undefined : new CloudSupervisor();
+  if (external) {
+    if (process.env.VEGA_CLOUD_ISOLATION !== "1") throw Error("Owner Docker backend requires cloud isolation");
+    // No manager, no local-UID fallback. The trusted manager is responsible
+    // for the same original data/UID directories before this service starts.
+    if (process.env.VEGA_CLOUD_SOCKET && process.env.VEGA_CLOUD_SOCKET !== MANAGER_SOCKET)
+      throw Error("Owner Docker backend uses its fixed private manager socket");
+    if (!await cloudRequest(MANAGER_SOCKET,{kind:"health"})) throw Error("Owner Docker manager unavailable");
+  } else await supervisor.start();
   // The web service remains UID 1000. Only this fixed launcher retains identity-management privileges.
   const app = spawn("/usr/bin/setpriv", [...dropPrivileges({ uid: 1000 }), process.execPath, join(here, "start.mjs")], {
-    env: { ...serviceEnvironment(), VEGA_CLOUD_ISOLATION: "1", VEGA_CLOUD_SOCKET: supervisor.socket }, stdio: "inherit",
+    env: { ...serviceEnvironment(), VEGA_CLOUD_ISOLATION: "1", VEGA_CLOUD_SOCKET: external ? MANAGER_SOCKET : supervisor.socket }, stdio: "inherit",
   });
   const stop = () => app.kill("SIGTERM");
   process.on("SIGTERM", stop); process.on("SIGINT", stop);
   const code = await new Promise((yes) => { app.once("exit", (code) => yes(code ?? 1)); app.once("error", () => yes(1)); });
-  await supervisor.close(); process.exitCode = code;
+  await supervisor?.close(); process.exitCode = code;
 }
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) main().catch((error) => { console.error("[Vega] cloud isolation startup failed:", error.message); process.exitCode = 1; });

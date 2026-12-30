@@ -21,7 +21,7 @@ const timer = setTimeout(() => stop("Cloud executor startup timed out"), 30000);
 socket.on("connect", () => send(socket, request));
 socket.on("error", (error) => stop(error.message));
 socket.on("close", () => { if (!finished) stop("Cloud executor disconnected; command was not retried"); });
-for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => stop());
+for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => stop(process.env.VEGA_CLOUD_BACKEND==="owner-docker"?"Owner worker command cancelled; no success receipt":undefined));
 frames(socket, (message) => {
   if (message.error) return stop(message.error);
   if (message.ready && !started) {
