@@ -1,3 +1,5 @@
+import { recoveryDecision } from "../server/core/recovery-decision";
+import { assistChoicePayload, assistPromptKey, LEGACY_SETTLE_CHOICE } from "../shared/task-assist";
 import { HostDeliveryGate } from "../server/core/host-delivery-gate";
 import { Redactor } from "../server/core/util";
 import { test } from "node:test";
@@ -294,22 +296,67 @@ test("批准只针对已展示的未完成步骤，之后新增取消步骤仍�
   } finally { employee.close(); await store.close(); }
 });
 
+// The still-reachable legacy computer closeout is separate from the modern
+// exhausted-recovery prompt. Let the actual worker publish the old question
+// and then hand its result to the main task, rather than synthesizing a waiver
+// by sending a bare "1" to an ownerless, unbound recovery task.
+const planOwner = {source:"ui_control" as const,actorId:"owner"};
+async function legacyPlanQuestion(employee:Employee,runtime:EmployeeRuntime,store:Store,id:string,steps:typeof plan){
+  await employee.update(s=>{
+    const t=employee.task(s,id);
+    t.side="computer";t.settlePreferred=true;t.status="running";t.plan=steps;
+  });
+  employee.busy.set(id,{computer:true,session:""});
+  runtime.run=async()=>{};
+  await employee.run((await employee.findTask(id))!);
+  const task=(await employee.findTask(id))!;
+  assert.equal(task.status,"waiting");
+  assert(task.attentionSeq&&task.computerSession);
+  assert(task.waiting.startsWith("任务尚未正式交付。")&&task.waiting.endsWith(LEGACY_SETTLE_CHOICE));
+  const workRows=await store.messages(task.computerSession);
+  const question=workRows.findLast(m=>m.text?.includes(LEGACY_SETTLE_CHOICE));
+  assert(question,"the real legacy question is persisted in its execution transcript");
+  return task;
+}
+async function legacyPlanHandoff(employee:Employee,runtime:EmployeeRuntime,store:Store,id:string){
+  await employee.update(s=>{employee.task(s,id).status="running";});
+  employee.busy.set(id,{computer:true,session:""});
+  runtime.run=async session=>{await store.append(session,{role:"assistant",model:"fixture/model",text:"已核对第一份需求材料，其余仍待处理。"});};
+  await employee.run((await employee.findTask(id))!);
+  const task=(await employee.findTask(id))!;
+  assert.equal(task.side,"work");
+  assert.equal(task.status,"queued");
+  return task;
+}
+
 test("恢复选择只授权展示过的待完成步骤；选择继续不会变成接受部分交付", async () => {
-  const { store, employee, id } = await fixture();
+  const { store, employee, runtime, id } = await fixture(true);
   try {
-    await employee.update((state) => {
-      const t = employee.task(state, id);
+    await employee.updateTask(id,t=>{
+      t.status="running";
       t.plan = [plan[0], { ...plan[1], status: "blocked" }];
-      for (let i = 0; i < 4; i++) employee.recover(t, "连接受阻", 1000);
+      for(let i=0;i<4;i++) employee.recover(t,"连接受阻",1000);
       assert.match(t.waiting, /@创建人澄清/);
     });
-    await employee.control({ action: "answer", id, text: "2" });
-    assert.equal((await employee.state()).tasks[0].settlePreferred, false);
-    await employee.update((state) => {
-      const t = employee.task(state, id);
-      for (let i = 0; i < 4; i++) employee.recover(t, "仍受阻", 2000);
-    });
-    await employee.control({ action: "answer", id, text: "1" });
+    const pending=(await employee.findTask(id))!;
+    const recovery=await recoveryDecision(store,employee.employeeId,"owner",pending);
+    assert(recovery&&pending.attentionSeq);
+    assert.equal(recovery.assist.options?.length,1,"没有报告时只可继续");
+    await assert.rejects(employee.control({action:"answer",id,text:"1"},undefined,true,undefined,planOwner),/暂无可核对的报告/);
+    assert(!(await employee.findTask(id))?.approvedPartial);
+    await employee.control({action:"answer",id,text:"继续原步骤",
+      expectedPrompt:assistPromptKey(recovery.task),assistChoice:assistChoicePayload(recovery.task,{selectedOptions:[0],customText:"继续原步骤"})},
+      undefined,true,undefined,planOwner);
+    const resumed=(await employee.findTask(id))!;
+    assert.equal(resumed.settlePreferred,false);
+    assert(!resumed.approvedPartial&&!resumed.completion,"现代恢复继续不是部分交付接受");
+    const legacy=await legacyPlanQuestion(employee,runtime,store,id,[plan[0],{...plan[1],status:"blocked"}]);
+    assert.match(legacy.waiting,/@创建人澄清/);
+    await employee.control({action:"answer",id,text:"1",expectedPrompt:assistPromptKey(legacy)},undefined,true,undefined,planOwner);
+    const approved=(await employee.findTask(id))!;
+    assert.deepEqual(JSON.parse(approved.approvedPartial!).steps,[{index:2,content:plan[1].content}]);
+    const handoff=await legacyPlanHandoff(employee,runtime,store,id);
+    assert.equal(handoff.approvedPartial,approved.approvedPartial,"legacy stored exact scope survives the actual handoff");
     await running(employee, id);
     await employee.execute(id, { action: "progress", text: "按用户选择收尾", plan: [plan[0], { ...plan[1], status: "cancelled" }] });
     const result = await employee.execute(id, { ...delivery, outlineReview: unmet(plan[1]) });
@@ -319,13 +366,14 @@ test("恢复选择只授权展示过的待完成步骤；选择继续不会变�
 });
 
 test("没有展示具体缺口的旧收尾选择不能授权后来新增的取消步骤", async () => {
-  const { store, employee, id } = await fixture();
+  const { store, employee, runtime, id } = await fixture(true);
   try {
-    await employee.update((state) => {
-      const task = employee.task(state, id);
-      for (let i = 0; i < 4; i++) employee.recover(task, "受阻", 1000);
-    });
-    await employee.control({ action: "answer", id, text: "1" });
+    const legacy=await legacyPlanQuestion(employee,runtime,store,id,[]);
+    assert.doesNotMatch(legacy.waiting,/未完成步骤/);
+    await employee.control({action:"answer",id,text:"1",expectedPrompt:assistPromptKey(legacy)},undefined,true,undefined,planOwner);
+    assert(!(await employee.findTask(id))?.approvedPartial,"无具体缺口的旧收尾不能产生任何范围授权");
+    const handoff=await legacyPlanHandoff(employee,runtime,store,id);
+    assert(!handoff.approvedPartial&&!handoff.completion);
     await running(employee, id);
     await employee.execute(id, { action: "progress", text: "部分结果", plan: [plan[0], { ...plan[1], status: "cancelled" }] });
     const result = await employee.execute(id, { ...delivery, outlineReview: unmet(plan[1]) });
