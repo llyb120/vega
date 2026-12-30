@@ -13,12 +13,16 @@ watch(() => props.text, () => { expanded.value = false; });
 // Keep the original comparison visible before a choice; ordinary long replies
 // and other decisions continue using the normal compact presentation.
 const comparison = computed(() => props.decisionTables && renderMarkdown(props.text || "", { decisionTables: true }).html.includes('class="markdown-table"'));
-const parts = computed(() => taskReplyParts(props.text || "", { ...props.mode, decisionTables: props.decisionTables, preserveComparison: comparison.value }));
+// Keep the current recovery's original error and pending steps beside
+// its host-projected decision. Historical and ordinary long replies still fold.
+const preserveRecoveryQuestion = computed(() => props.mode?.preserveRecoveryQuestion === true);
+const parts = computed(() => taskReplyParts(props.text || "", { ...props.mode, decisionTables: props.decisionTables,
+  preserveComparison: comparison.value || preserveRecoveryQuestion.value }));
 const taskAnswer = computed(() => props.mode.terminal || props.mode.resolved || props.mode.hasChoices);
 const lead = computed(() => taskAnswer.value ? formatTaskLead(parts.value.lead) : parts.value.lead);
 const highlight = computed(() => taskAnswer.value && /^[^\n]{1,64}(?:\n\n|$)/.test(lead.value));
 const clipped = computed(() => {
-  if (comparison.value || parts.value.details) return false;
+  if (comparison.value || preserveRecoveryQuestion.value || parts.value.details) return false;
   if (props.ordinary) return parts.value.lead.length > 800;
   return (props.mode.resolved || props.mode.terminal && !props.mode.partial) && parts.value.lead.length > 480;
 });

@@ -55,11 +55,11 @@ function decision(t:Task) {
  const question=text(t.status==="waiting"?t.waiting:t.status==="approval"?t.approval:"");
  return question&&legal(t.attentionSeq)?{question,src:digest([t.status,t.attentionSeq,t.revision??0,question])}:undefined;
 }
-type InlineDecision={binding:string;mode:"answer"|"approval";task:{id:string;status:string;attentionSeq?:number;waiting?:string;waitingAssist?:TaskAssist}};
+type InlineDecision={binding:string;mode:"answer"|"approval";task:{id:string;status:string;attentionSeq?:number;waiting?:string;waitingAssist?:TaskAssist;recoveryOriginalQuestion?:string}};
 /** Only presentation fields for this actor's current ordinary question. Credentials,
  * explicit partial acceptance and special file/browser flows stay at their native controls. */
 async function inlineDecision(store:Store,employee:string,owner:string,t:Task, q:NonNullable<ReturnType<typeof decision>>, edge:unknown[], grant:string, actor:string):Promise<InlineDecision|undefined>{
- let projectedQuestion=q.question;
+ let projectedQuestion=q.question, recoveryOriginalQuestion:string|undefined;
  // Only the exact rare host recovery prompt needs the full task and its
  // current draft source. The ordinary compact feed remains unchanged.
  if(t.status==="waiting"&&recoveryQuestionText(t.waiting)){
@@ -67,7 +67,7 @@ async function inlineDecision(store:Store,employee:string,owner:string,t:Task, q
   const offer=entry?.employee===employee&&full&&full.matterId===t.matterId&&decision(full)?.src===q.src
     ?await recoveryDecision(store,employee,owner,full):undefined;
   if(!offer||offer.actor!==actor)return;
-  t=offer.task;projectedQuestion=offer.waiting;
+  t=offer.task;projectedQuestion=offer.waiting;recoveryOriginalQuestion=offer.originalQuestion;
  }
  const a=t.waitingAssist;
  if(t.unverifiedDraftVersion||t.partialOfferVersion||partialTaskAssist(t)||t.pendingGitDivergence&&t.status!=="approval")return;
@@ -77,7 +77,8 @@ async function inlineDecision(store:Store,employee:string,owner:string,t:Task, q
  const task:InlineDecision["task"]={id:t.id,status:t.status,attentionSeq:t.attentionSeq};
  if(t.status==="waiting"){
   task.waiting=projectedQuestion;
-  if(a)task.waitingAssist={kind:a.kind,title:a.title,hint:a.hint,multiSelect:a.multiSelect,allowCustom:a.allowCustom,capturedAt:a.capturedAt,reviewDraft:a.reviewDraft,
+  if(recoveryOriginalQuestion)task.recoveryOriginalQuestion=recoveryOriginalQuestion;
+  if(a)task.waitingAssist={kind:a.kind,title:a.title,hint:a.hint,multiSelect:a.multiSelect,allowCustom:a.allowCustom,capturedAt:a.capturedAt,reviewDraft:a.reviewDraft,...(recoveryOriginalQuestion&&{recoveryDisplay:a.recoveryDisplay}),
     ...(a.options&&{options:a.options.map(({id,label,value,description,recommended,tone,needsDetail})=>({id,label,value,description,recommended,tone,needsDetail}))}),
     ...(a.fields&&{fields:a.fields.map(({key,label,type,placeholder,description,required,options,defaultValue})=>({key,label,type,placeholder,description,required,options,defaultValue}))}),
     ...(a.quickActions&&{quickActions:a.quickActions.map(({label,reply,tone})=>({label,reply,tone}))})};
@@ -1247,8 +1248,11 @@ export async function readMatterConversationDecisions(store:Store,e:string,owner
    const indexed=await currentMatterDecisionKey(store,e,owner,entry.id,t);
    if(indexed){
     const native=await readMatterFeed(store,e,owner,anchor,view,"timeline",1,undefined,indexed);
-    if(native&&"card" in native&&native.card?.kind==="decision"&&"task" in native.card&&native.card.task===t.id)
-     card={...card,key:native.card.key,decision:currentQuestion&&"decision" in native.card?native.card.decision:undefined};
+    if(native&&"card" in native&&native.card?.kind==="decision"&&"task" in native.card&&native.card.task===t.id){
+     const action=currentQuestion&&"decision" in native.card?native.card.decision:undefined;
+     card={...card,key:native.card.key,decision:action,
+       ...(action?.task.waitingAssist?.recoveryDisplay&&action.task.waiting&&{text:action.task.waiting})};
+    }
    }else if(q&&currentQuestion){
     card.decision=await inlineDecision(store,e,owner,t,q,[e,entry.id,anchor.id,t.id,reference,view.attention.id,source.request.request!.stamp],view.grant,view.user);
     if(card.decision?.task.waiting)card.text=card.decision.task.waiting;

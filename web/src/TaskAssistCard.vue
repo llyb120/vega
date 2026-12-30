@@ -52,6 +52,10 @@ const title = computed(() => assist.value?.title || defaultAssistTitle(kind.valu
 const hint = computed(() => assist.value?.hint || defaultAssistHint(assist.value || undefined));
 const options = computed(() => assist.value?.options || []);
 const fields = computed(() => assist.value?.fields || []);
+const recoveryDisplay = computed(() => assist.value?.recoveryDisplay);
+const recoveryOnly = computed(() => recoveryDisplay.value==="continue_only" && options.value.length===1 &&
+  options.value[0]?.needsDetail && !fields.value.length && !assist.value?.multiSelect);
+const recoveryOriginal = computed(() => recoveryDisplay.value && props.task?.recoveryOriginalQuestion);
 // In chat the question is already the heading. Leave approvals, high-risk
 // decisions, forms and the separate matter view in their full presentation.
 const chatChoice = computed(() => props.questionShown && !props.directChoice && kind.value === "choice" &&
@@ -92,6 +96,9 @@ const needsDetail = computed(() =>
 );
 
 const hasStructuredInput = computed(() => options.value.length > 0 || fields.value.length > 0);
+const recoveryInvalid = computed(() => !!recoveryDisplay.value && !formatAssistAnswer(assist.value || undefined, {
+  selectedOptions:selectedOptions.value,fieldValues:fieldValues.value,verificationCode:verificationCode.value,customText:customText.value,
+}).ok);
 // All of these choices already reply immediately. Keep the explicit button
 // for multi-select, additional text/fields, dangerous or partial delivery.
 const instantOptionsOnly=computed(()=>props.directChoice&&assist.value?.allowCustom===false&&!assist.value.multiSelect&&!fields.value.length&&options.value.length>0&&options.value.every(o=>!o.needsDetail&&!o.partialDelivery&&o.tone!=="danger"));
@@ -108,7 +115,7 @@ const localBrowserName = computed(() =>
 );
 
 function resetState() {
-  selectedOptions.value = [];
+  selectedOptions.value = recoveryOnly.value ? [0] : [];
   const nextFields = {};
   for (const field of fields.value) {
     if (field.defaultValue !== undefined) nextFields[field.key] = field.defaultValue;
@@ -198,7 +205,7 @@ function submitQuick(reply) {
 }
 
 function submitStructured() {
-  if (props.readonly || props.busy) return;
+  if (props.readonly || props.busy || recoveryInvalid.value) return;
   const missingCustom = fields.value.find(field => customFields.value[field.key] && !String(fieldValues.value[field.key] || "").trim());
   if (missingCustom) {
     validationError.value = "请填写自定义答案：" + missingCustom.label;
@@ -279,7 +286,7 @@ onBeforeUnmount(() => {
       <h3><Icon v-if="!chatChoice" :name="headerIcon" :size="16" /><span>{{ title }}</span></h3>
       <div class="assist-badges">
         <span v-if="isCredentialKind" class="badge ok">加密存密码本</span>
-        <span v-if="options.length" class="badge">{{ assist?.multiSelect ? '可多选' : directChoice && !fields.length && options.every(o=>!o.needsDetail&&o.tone!=='danger') ? '点选即回复' : '单选' }}</span>
+        <span v-if="options.length && !recoveryOnly" class="badge">{{ assist?.multiSelect ? '可多选' : directChoice && !fields.length && options.every(o=>!o.needsDetail&&o.tone!=='danger') ? '点选即回复' : '单选' }}</span>
         <span v-if="kind === 'qr_login' || images.some((i) => i.volatile)" class="badge warn-pill">有时效</span>
         <span v-if="browser" class="badge">关联网页</span>
       </div>
@@ -293,6 +300,11 @@ onBeforeUnmount(() => {
       <Icon :name="kind === 'qr_login' || images.some((i) => i.volatile) ? 'clock' : 'alert'" :size="14" />
       <span>{{ hint }}</span>
     </p>
+
+    <details v-if="recoveryOriginal" class="assist-original-question">
+      <summary>查看原始问题</summary>
+      <MessageText :text="recoveryOriginal" :archive-base="archiveBase" />
+    </details>
 
     <div v-if="images.length && !questionShown" class="assist-media" :class="{ 'is-qr': kind === 'qr_login' }">
       <figure v-for="(img, idx) in images" :key="img.url + ':' + idx" class="assist-figure">
@@ -365,7 +377,7 @@ onBeforeUnmount(() => {
     />
 
     <template v-if="!readonly && (!isCredentialKind || canUseCredentialForm)">
-      <div v-if="options.length" class="assist-options" :role="assist?.multiSelect ? 'group' : 'radiogroup'" aria-label="可选方案">
+      <div v-if="options.length && !recoveryOnly" class="assist-options" :role="assist?.multiSelect ? 'group' : 'radiogroup'" aria-label="可选方案">
         <button
           v-for="(opt, idx) in options"
           :key="idx"
@@ -477,7 +489,9 @@ onBeforeUnmount(() => {
 
       <form v-if="hasStructuredInput" class="assist-submit-form" @submit.prevent="submitStructured">
         <template v-if="showCustomSupplement">
-          <label :for="'answer-' + formId" class="sr-only">补充说明</label>
+          <label :for="'answer-' + formId" :class="recoveryDisplay ? 'assist-recovery-label' : 'sr-only'">
+            {{ recoveryDisplay ? needsDetail ? '说明仍需继续的具体步骤（必填）' : '补充说明（选填）' : '补充说明' }}
+          </label>
           <textarea
             :id="'answer-' + formId"
             v-model="customText"
@@ -485,14 +499,14 @@ onBeforeUnmount(() => {
             maxlength="8000"
             :disabled="busy"
             :aria-required="needsDetail"
-            :placeholder="needsDetail ? '请补充具体说明（必填，Ctrl+Enter 提交）…' : chatChoice ? '补充说明（选填）' : '可选：补充其他说明或备注（Ctrl+Enter 提交）'"
+            :placeholder="needsDetail ? recoveryDisplay ? '写下接下来需要完成的步骤…' : '请补充具体说明（必填，Ctrl+Enter 提交）…' : chatChoice ? '补充说明（选填）' : '可选：补充其他说明或备注（Ctrl+Enter 提交）'"
             @keydown="onTextareaKeydown($event, submitStructured)"
           ></textarea>
         </template>
         <p v-if="validationError" class="error" role="alert">{{ validationError }}</p>
         <div v-if="!instantOptionsOnly" class="actions end">
-          <button class="primary" :disabled="busy">
-            <Icon name="check" :size="15" />{{ options.length && !fields.length ? '确认选择并继续' : '提交并继续' }}
+          <button class="primary" :disabled="busy || recoveryInvalid">
+            <Icon name="check" :size="15" />{{ recoveryOnly ? '继续原任务' : options.length && !fields.length ? '确认选择并继续' : '提交并继续' }}
           </button>
         </div>
       </form>
@@ -596,6 +610,10 @@ onBeforeUnmount(() => {
 
 .assist-quick-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .assist-submit-form, .assist-manual-form { display: grid; gap: 8px; }
+.assist-recovery-label { color: var(--text-2); font-size: 12.5px; font-weight: 600; }
+.assist-original-question { min-width: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.assist-original-question summary { cursor: pointer; }
+.assist-original-question[open] :deep(.markdown-body) { font-size: 12px; margin-top: 6px; }
 .assist-submit-form textarea, .assist-manual-form textarea { width: 100%; background: var(--surface); }
 .assist-manual-fold summary { color: var(--text-2); font-size: 12px; font-weight: 500; }
 .assist-manual-fold[open] summary { margin-bottom: 8px; }

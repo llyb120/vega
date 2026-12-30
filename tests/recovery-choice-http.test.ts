@@ -13,6 +13,7 @@ import {initialize,createShutdownLifecycle} from "../server/core/application";
 import authMiddleware from "../server/middleware/auth";
 import apiHandler from "../server/routes/api/[...path]";
 import {botDialog} from "../server/core/bot-sharing";
+import {taskNoticeId} from "../server/core/task-notice-id";
 import {assistChoicePayload,assistPromptKey,inlineTaskAssist} from "../shared/task-assist";
 
 test("host recovery exhausted uses original task structured decision in chat and matter, never fabricates delivery",async t=>{
@@ -52,11 +53,45 @@ test("host recovery exhausted uses original task structured decision in chat and
    x.planRevision=x.revision||0;
    for(let i=0;i<12&&x.status!=="waiting";i++)employee.recover(x,"ENOSPC: no space left on device, mkdir 'chains/synthetic'",Date.now()+i);
    assert.equal(x.status,"waiting");assert(x.recovery?.exhausted);
-   if(old){x.waiting="自动恢复已达上限（恢复次数用尽）："+x.recovery.reason+"\\n未完成步骤：\\n2. 继续剩余步骤\\n请选择：1) 接受当前已有结论作为最终交付；2) 说明仍需继续的具体步骤。回复前不会自动恢复执行。";
+   if(old){x.waiting="自动恢复已达上限（恢复次数用尽）："+x.recovery.reason+"\n未完成步骤：\n2. 继续剩余步骤\n请选择：1) 接受当前已有结论作为最终交付；2) 说明仍需继续的具体步骤。回复前不会自动恢复执行。";
     x.waitingAssist={kind:"choice",title:"自动恢复已达上限，请选择处理方式",options:[{label:"接受当前已有结论作为最终交付",value:"1",recommended:true},{label:"继续完成剩余步骤（需补充说明）",value:"2",needsDetail:true}],allowCustom:true};}
   });
   return {id,session:session?.id,seq:draft?.seq,matterId:current.matterId};
  }
+ // Actual indexed legacy prompt appears in both the matter timeline and
+ // the compact original-conversation decision card. Keep the stored original.
+ const historicalDisplay=await createExhausted("历史磁盘中断，无可交付结果",false,true);
+ const rawHistorical=(await employee.findTask(historicalDisplay.id))!;
+ async function originalNotice(task:any){
+  const key=taskNoticeId(bot.id,task,"waiting");
+  return await store.clientMessage(dialog.id,"$task-notice",key)||
+    (await store.upsertTaskNotice(dialog.id,key,()=>({role:"assistant",delivery:true,
+      text:"**需要你处理**\n\n"+task.waiting,at:Date.now(),topicTaskId:task.id,decisionSeq:task.attentionSeq,
+      tasks:[{id:task.id,title:task.title,status:"waiting"}]})))!.row;
+ }
+ const historicalNoticeId=taskNoticeId(bot.id,rawHistorical,"waiting");
+ const historicalNotice=await originalNotice(rawHistorical);
+ const decisionFeed=await request(base+"/tasks/"+historicalDisplay.id+"/matter-feed?lane=timeline");
+ const nativeHistorical=decisionFeed.cards.find((x:any)=>x.kind==="decision"&&x.task===historicalDisplay.id);
+ assert(nativeHistorical?.decision);
+ const conversationFeed=await request(base+"/tasks/"+historicalDisplay.id+"/matter-decisions?task="+historicalDisplay.id);
+ const conversationHistorical=conversationFeed.cards.find((x:any)=>x.kind==="decision"&&x.current&&x.task===historicalDisplay.id);
+ assert(conversationHistorical?.decision&&conversationHistorical.key===nativeHistorical.key,"actual indexed source must be used");
+ assert.equal(conversationHistorical.text,conversationHistorical.decision.task.waiting,"current indexed conversation must display the exact executable question");
+ assert.equal(conversationHistorical.text,nativeHistorical.text);
+ const historicalView=await request(base+"/tasks/"+historicalDisplay.id);
+ assert.equal(historicalView.waiting,conversationHistorical.text);
+ assert.equal(historicalView.waitingAssist.recoveryDisplay,"continue_only");
+ assert.equal(conversationHistorical.decision.task.waitingAssist.recoveryDisplay,"continue_only");
+ assert.match(historicalView.waiting,/暂无可核对的报告/);
+ assert.match(historicalView.waiting,/ENOSPC/);
+ assert.match(historicalView.waiting,/继续剩余步骤/);
+ assert.doesNotMatch(historicalView.waiting,/选择：1\)|接受当前已有结论作为最终交付|若已有可核验/);
+ assert.equal(historicalView.recoveryOriginalQuestion,rawHistorical.waiting);
+ assert.equal(conversationHistorical.decision.task.recoveryOriginalQuestion,rawHistorical.waiting);
+ assert.equal((await employee.findTask(historicalDisplay.id))?.waiting,rawHistorical.waiting);
+ assert(!(await employee.findTask(historicalDisplay.id))?.recoveryOriginalQuestion,"display must not be persisted");
+ assert.equal((await store.message(dialog.id,historicalNotice.seq!))?.text,historicalNotice.text,"stored original notice is unchanged");
  const noDraft=await createExhausted("磁盘中断，无已有结果",false,false);
  const taskList=(await request(base+"?stepSummaries=1&chatSummaries=1")).tasks;
  const live=taskList.find((x:any)=>x.id===noDraft.id);
@@ -67,6 +102,10 @@ test("host recovery exhausted uses original task structured decision in chat and
  assert(card.decision,"matter must expose the same decision");
  assert.equal(live.waitingAssist.options.length,1,"no existing draft must not offer final delivery");assert.equal(card.decision.task.waitingAssist.options.length,1);
  assert(live.waitingAssist.options[0].needsDetail);
+ assert.equal(live.waitingAssist.recoveryDisplay,"continue_only");
+ assert.equal(card.decision.task.waitingAssist.recoveryDisplay,"continue_only");
+ assert.equal(live.waiting,card.text);
+ assert.match(live.waiting,/暂无可核对的报告/);
  const continuation={id:noDraft.id,action:"answer",text:"选择：说明仍需继续的具体步骤\n补充说明：请先处理空间不足，再继续原步骤",
    expectedPrompt:assistPromptKey(card.decision.task),assistChoice:assistChoicePayload(card.decision.task,{selectedOptions:[0],customText:"请先处理空间不足，再继续原步骤"}),
    matterDecision:{anchor:noDraft.id,matter:noDraft.matterId,event:card.key,binding:card.decision.binding}};
@@ -90,6 +129,20 @@ test("host recovery exhausted uses original task structured decision in chat and
  const ownPages=await request(base+"/tasks/"+review.id+"/matter-feed?lane=timeline");
  const oldCard=ownPages.cards.find((x:any)=>x.kind==="decision"&&x.task===review.id);
  assert(oldCard?.decision);assert(inlineTaskAssist(detail));
+ const rawReview=(await employee.findTask(review.id))!;
+ const reviewNotice=await originalNotice(rawReview);
+ const reviewConversation=(await request(base+"/tasks/"+review.id+"/matter-decisions?task="+review.id)).cards.find((x:any)=>x.kind==="decision"&&x.current&&x.task===review.id);
+ assert(reviewConversation?.decision&&reviewConversation.key===oldCard.key);
+ assert.equal(reviewConversation.text,detail.waiting);
+ assert.equal(oldCard.text,detail.waiting);
+ assert.equal(detail.waitingAssist.recoveryDisplay,"review_available");
+ assert.equal(reviewConversation.decision.task.waitingAssist.recoveryDisplay,"review_available");
+ assert.match(detail.waiting,/通过校验后才交付/);
+ assert.match(detail.waiting,/ENOSPC/);
+ assert.doesNotMatch(detail.waiting,/接受当前已有结论作为最终交付/);
+ assert.equal(detail.recoveryOriginalQuestion,rawReview.waiting);
+ assert.equal((await store.message(dialog.id,reviewNotice.seq!))?.text,reviewNotice.text);
+
  const index=detail.waitingAssist.options.findIndex((x:any)=>/核对/.test(x.label));
  assert(index>=0,"existing authorized draft must offer rechecking, not direct acceptance");
  const payload={id:review.id,action:"answer",text:detail.waitingAssist.options[index].label,assistChoice:assistChoicePayload(detail,{selectedOptions:[index]}),expectedPrompt:assistPromptKey(detail)};
