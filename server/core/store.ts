@@ -38,14 +38,16 @@ type UsageRow = UsageScope & UsageCounts & {
 export type UsageDimension = "task" | "employee" | "user" | "group" | "model" | "scene";
 export type UsageSortKey = "created" | "total" | "cost" | "n" | "cacheRate" | "last";
 export type UsageQueryFilter = {
-  userId?: string;
-  employeeId?: string;
-  groupId?: string;
-  model?: string;
-  scene?: string;
+  userId?: string | readonly string[];
+  employeeId?: string | readonly string[];
+  groupId?: string | readonly string[];
+  model?: string | readonly string[];
+  scene?: string | readonly string[];
   from?: number;
   to?: number;
-  providerScope?: "system" | "user";
+  providerScope?: "system" | "user" | readonly ("system" | "user")[];
+  /** Trusted route only: named models are personal; opaque system bucket is not a model ID. */
+  opaqueSystemModels?: boolean;
 };
 export type UsageBreakdownRow = UsageTotals & {
   key: string;
@@ -91,6 +93,8 @@ const feeFields = ["reportedNanos", "estimatedNanos"];
 const usageTotals = (row?: Obj) => ({
   n: Number(row?.n) || 0, input: Number(row?.input) || 0, output: Number(row?.output) || 0,
   cacheRead: Number(row?.cacheRead) || 0, cacheWrite: Number(row?.cacheWrite) || 0, total: Number(row?.total) || 0,
+  // Independent statistics over rows with known ordinary input; never modify billed counts.
+  cacheHitInput: Number(row?.cacheHitInput) || 0, cacheHitRead: Number(row?.cacheHitRead) || 0,
   cost: {
     reportedUsd: row?.reportedNanos == null ? null : Number(row.reportedNanos) / 1e9,
     estimatedUsd: row?.estimatedNanos == null ? null : Number(row.estimatedNanos) / 1e9,
@@ -2925,7 +2929,9 @@ export class Store {
     const withGroup = cfg.withGroup !== false;
     const withModel = cfg.withModel !== false;
     const withScene = cfg.withScene !== false;
-    const needGroup = Boolean(cfg.requireGroupJoin || (withGroup && opts.groupId));
+    const values = (value: string | readonly string[] | undefined): string[] => [...new Set(typeof value === "string" ? (value ? [value] : []) : value || [])];
+    const groupValues = values(opts.groupId);
+    const needGroup = Boolean(cfg.requireGroupJoin || (withGroup && groupValues.length));
     const alias = needGroup ? "u" : "";
     const p = alias ? "u." : "";
     const dataCol = `${p}data`;
@@ -2938,27 +2944,29 @@ export class Store {
       groupExpr = `COALESCE(${this.jsonTextOf("u.data", "$.groupId")},NULLIF(_gt.group_id,''),${this.jsonTextOf("_gs.data", "$.groupId")},'')`;
     }
     const params: unknown[] = [], where: string[] = [];
-    if (withUser && opts.userId) { where.push(`${p}user=?`); params.push(opts.userId); }
-    if (withScope && (opts.providerScope === "system" || opts.providerScope === "user")) {
-      where.push(`${p}provider_scope=?`);
-      params.push(opts.providerScope);
+    // Repeated query parameters form a set within each dimension. Use bound values,
+    // keep ordinary indexed point predicates, and only coalesce when selecting "none".
+    const predicate = (expr: string, selected: string[], allowNone = false): string => {
+      const none = allowNone && selected.includes("__none__");
+      const vals = none ? selected.filter(v => v !== "__none__") : selected;
+      const exact = vals.length === 1 ? `${expr}=?` : vals.length ? `${expr} IN (${vals.map(() => "?").join(",")})` : "";
+      params.push(...vals);
+      return none ? exact ? `(${exact} OR COALESCE(${expr},'')='')` : `COALESCE(${expr},'')=''` : exact;
+    };
+    const add = (expr: string, selected: string[], allowNone = false) => { const sql = predicate(expr, selected, allowNone); if (sql) where.push(sql); };
+    if (withUser) add(`${p}user`, values(opts.userId));
+    if (withScope) add(`${p}provider_scope`, values(opts.providerScope).filter(v => v === "system" || v === "user"));
+    if (withEmployee) add(`${p}employee`, values(opts.employeeId), true);
+    if (withScene) add(`${p}scene`, values(opts.scene), true);
+    if (withModel) {
+      const selected = values(opts.model);
+      if (opts.opaqueSystemModels && selected.length) {
+        const personal = predicate(modelExpr, selected.filter(v => v !== "__admin_opaque__"), true);
+        const parts = [selected.includes("__admin_opaque__") ? `${p}provider_scope='system'` : "", personal ? `(${p}provider_scope='user' AND ${personal})` : ""].filter(Boolean);
+        where.push(`(${parts.join(" OR ")})`);
+      } else add(modelExpr, selected, true);
     }
-    if (withEmployee && opts.employeeId) {
-      if (opts.employeeId === "__none__") where.push(`COALESCE(${p}employee,'')=''`);
-      else { where.push(`${p}employee=?`); params.push(opts.employeeId); }
-    }
-    if (withScene && opts.scene) {
-      if (opts.scene === "__none__") where.push(`COALESCE(${p}scene,'')=''`);
-      else { where.push(`${p}scene=?`); params.push(opts.scene); }
-    }
-    if (withModel && opts.model) {
-      if (opts.model === "__none__") where.push(`${modelExpr}=''`);
-      else { where.push(`${modelExpr}=?`); params.push(opts.model); }
-    }
-    if (withGroup && opts.groupId) {
-      if (opts.groupId === "__none__") where.push(`${groupExpr}=''`);
-      else { where.push(`${groupExpr}=?`); params.push(opts.groupId); }
-    }
+    if (withGroup) add(groupExpr, groupValues, true);
     if (opts.from) { where.push(`${p}at>=?`); params.push(opts.from); }
     if (opts.to) { where.push(`${p}at<=?`); params.push(opts.to); }
     return { from, filter: where.length ? " WHERE " + where.join(" AND ") : "", params, alias, p, modelExpr, groupExpr };
@@ -2972,7 +2980,13 @@ export class Store {
     const absent = feeFields.map((key) => `${this.jsonOf(col, "$." + key)} IS NULL`).join(" AND ");
     const incomplete = `${this.jsonOf(col, "$.usageComplete")} ${isMysql ? "= 'false'" : "= 0"}`;
     const notIncomplete = `(${this.jsonOf(col, "$.usageComplete")} IS NULL OR ${this.jsonOf(col, "$.usageComplete")} ${isMysql ? "!= 'false'" : "!= 0"})`;
-    return ["COUNT(*) n", ...usageFields.map(sum), ...feeFields.map(money),
+    // Incomplete output does not prevent counting known input. Missing/invalid ordinary input
+    // cannot establish a denominator (a lone cache-read count is not a 100% hit rate).
+    const input = this.jsonOf(col, "$.input"), read = this.jsonOf(col, "$.cacheRead"), write = this.jsonOf(col, "$.cacheWrite");
+    const knownInput = `(${input} IS NOT NULL AND ${input}!='null' AND ${input}>=0)`;
+    const cacheHitInput = `COALESCE(SUM(CASE WHEN ${knownInput} THEN ${input}+COALESCE(${read},0)+COALESCE(${write},0) ELSE 0 END),0) cacheHitInput`;
+    const cacheHitRead = `COALESCE(SUM(CASE WHEN ${knownInput} THEN COALESCE(${read},0) ELSE 0 END),0) cacheHitRead`;
+    return ["COUNT(*) n", ...usageFields.map(sum), cacheHitInput, cacheHitRead, ...feeFields.map(money),
       `SUM(CASE WHEN ${absent} THEN 1 ELSE 0 END) unknownCost`,
       `SUM(CASE WHEN ${absent} AND ${notIncomplete} THEN 1 ELSE 0 END) missingPrice`,
       `SUM(CASE WHEN ${incomplete} THEN 1 ELSE 0 END) missingUsage`].join(",");
@@ -2987,7 +3001,7 @@ export class Store {
       case "n":
         return `${c("n")} DESC,${c("total")} DESC,${c("lastAt")} DESC`;
       case "cacheRate":
-        return `(CASE WHEN (${c("input")}+${c("cacheRead")}+${c("cacheWrite")})>0 THEN (${c("cacheRead")}*1.0)/(${c("input")}+${c("cacheRead")}+${c("cacheWrite")}) ELSE -1 END) DESC,${c("total")} DESC`;
+        return `(CASE WHEN ${c("cacheHitInput")}>0 THEN (${c("cacheHitRead")}*1.0)/${c("cacheHitInput")} ELSE -1 END) DESC,${c("total")} DESC`;
       case "last":
         return `${c("lastAt")} DESC,${c("total")} DESC`;
       default:
@@ -3059,7 +3073,7 @@ export class Store {
   async tokenUsageSummary(opts: UsageQueryFilter & { includeScopeBreakdown?: boolean } = {}) {
     await this.ensureTokenUsageTable();
     const { from, filter, params, alias } = this.usageFromFilter(opts);
-    const scope = this.usageFromFilter(opts, { withUser: false, withEmployee: false, withGroup: false, withModel: false, withScene: false });
+    const scope = this.usageFromFilter(opts, { withUser: false, withScope: false, withEmployee: false, withGroup: false, withModel: false, withScene: false });
     const [row, userRows, byProviderScope] = await Promise.all([
       this.one(`SELECT ${this.usageTotalsSql(alias)} ${from}${filter}`, ...params),
       this.all(`SELECT DISTINCT ${scope.p}user user ${scope.from}${scope.filter} ORDER BY ${scope.p}user`, ...scope.params),
@@ -3087,8 +3101,8 @@ export class Store {
     // Stage 2: map recurring schedule child runs to their schedule_template_id (live employee_tasks or saved data.$.scheduleTemplateId).
     const resolvedTpl = `COALESCE(NULLIF(t.schedule_template_id,''),b.dataScheduleTpl)`;
     const resolvedTask = `COALESCE(${resolvedTpl},b.task)`;
-    const mergedInner = `SELECT b.user,${resolvedTask} task,b.employee,b.firstAt,b.lastAt,b.n,b.input,b.output,b.cacheRead,b.cacheWrite,b.total,b.reportedNanos,b.estimatedNanos,b.unknownCost,b.missingPrice,b.missingUsage${innerScopePass},CASE WHEN ${resolvedTpl} IS NOT NULL AND b.task!=${resolvedTpl} THEN b.task ELSE NULL END runTaskId,CASE WHEN ${resolvedTpl} IS NOT NULL OR t.has_schedule=1 THEN 1 ELSE 0 END isSchedule,t.created rawCreated FROM (${rawGroup}) b LEFT JOIN employee_tasks t ON b.task!='' AND t.id=b.task`;
-    const mergedGroup = `SELECT user,task,employee,MIN(firstAt) firstAt,MAX(lastAt) lastAt,SUM(n) n,SUM(input) input,SUM(output) output,SUM(cacheRead) cacheRead,SUM(cacheWrite) cacheWrite,SUM(total) total,SUM(reportedNanos) reportedNanos,SUM(estimatedNanos) estimatedNanos,SUM(unknownCost) unknownCost,SUM(missingPrice) missingPrice,SUM(missingUsage) missingUsage${outerScopeCols},COUNT(DISTINCT runTaskId) scheduleRuns,MAX(isSchedule) isSchedule,MAX(rawCreated) maxTaskCreated FROM (${mergedInner}) m GROUP BY user,task,employee`;
+    const mergedInner = `SELECT b.user,${resolvedTask} task,b.employee,b.firstAt,b.lastAt,b.n,b.input,b.output,b.cacheRead,b.cacheWrite,b.total,b.cacheHitInput,b.cacheHitRead,b.reportedNanos,b.estimatedNanos,b.unknownCost,b.missingPrice,b.missingUsage${innerScopePass},CASE WHEN ${resolvedTpl} IS NOT NULL AND b.task!=${resolvedTpl} THEN b.task ELSE NULL END runTaskId,CASE WHEN ${resolvedTpl} IS NOT NULL OR t.has_schedule=1 THEN 1 ELSE 0 END isSchedule,t.created rawCreated FROM (${rawGroup}) b LEFT JOIN employee_tasks t ON b.task!='' AND t.id=b.task`;
+    const mergedGroup = `SELECT user,task,employee,MIN(firstAt) firstAt,MAX(lastAt) lastAt,SUM(n) n,SUM(input) input,SUM(output) output,SUM(cacheRead) cacheRead,SUM(cacheWrite) cacheWrite,SUM(total) total,SUM(cacheHitInput) cacheHitInput,SUM(cacheHitRead) cacheHitRead,SUM(reportedNanos) reportedNanos,SUM(estimatedNanos) estimatedNanos,SUM(unknownCost) unknownCost,SUM(missingPrice) missingPrice,SUM(missingUsage) missingUsage${outerScopeCols},COUNT(DISTINCT runTaskId) scheduleRuns,MAX(isSchedule) isSchedule,MAX(rawCreated) maxTaskCreated FROM (${mergedInner}) m GROUP BY user,task,employee`;
     const sortCreated = "COALESCE(g.maxTaskCreated,tpl.created)";
     const defaultOrder = `(${sortCreated} IS NULL),${sortCreated} DESC,g.lastAt DESC,g.user,g.task,g.employee`;
     const orderBy = this.usageOrderSql(opts.sort === "created" ? undefined : opts.sort, defaultOrder, "g");
