@@ -1,0 +1,192 @@
+name: Build Vega application image
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+    paths:
+      - '.dockerignore'
+      - 'Dockerfile*'
+      - 'docker/**'
+      - 'server/**'
+      - 'shared/**'
+      - 'web/**'
+      - 'local/**'
+      - 'scripts/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'nitro.config.ts'
+      - 'tsconfig.json'
+      - 'tests/vega-image-smoke*'
+      - '.github/workflows/build-vega-image.yml'
+  workflow_dispatch:
+
+# Build, test and publish images only. Deploy 8317 remains an entirely separate workflow.
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: Build and smoke-test Linux amd64 image
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    outputs:
+      image_id: ${{ steps.tested.outputs.image_id }}
+      archive_sha256: ${{ steps.archive.outputs.sha256 }}
+      artifact_name: ${{ steps.archive.outputs.name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Check source and credential handling
+        run: |
+          npm ci --no-fund --no-audit
+          npm run check
+          node --import tsx --test tests/credential-input.test.ts tests/prompt-credentials.test.ts
+      - name: Build exact revision using the public tracked source
+        run: |
+          docker build --pull --platform linux/amd64 \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t vega-ci-image:tested -f Dockerfile .
+      - name: Real container, private UID, SQLite and MySQL 8.4 smoke tests
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          VEGA_TEST_IMAGE_SMOKE: '1'
+        run: bash tests/vega-image-smoke.sh vega-ci-image:tested
+      - name: Record tested image identity
+        id: tested
+        run: |
+          set -euo pipefail
+          inspect=$(docker image inspect vega-ci-image:tested)
+          id=$(jq -er '.[0].Id' <<<"$inspect")
+          [[ "$id" =~ ^sha256:[a-f0-9]{64}$ ]]
+          [[ "$(jq -er '.[0].Os + "/" + .[0].Architecture' <<<"$inspect")" == linux/amd64 ]]
+          [[ "$(jq -er '.[0].Config.Labels["org.opencontainers.image.revision"]' <<<"$inspect")" == "$GITHUB_SHA" ]]
+          echo "image_id=$id" >> "$GITHUB_OUTPUT"
+          echo "Tested image: $id; size: $(jq -er '.[0].Size' <<<"$inspect") bytes"
+      - name: Archive only the tested master image
+        id: archive
+        if: github.repository == 'llyb120/vega' && github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          docker save vega-ci-image:tested | gzip -1 > "$RUNNER_TEMP/vega-image.tar.gz"
+          cd "$RUNNER_TEMP"
+          sha256sum vega-image.tar.gz > vega-image.sha256
+          sha256sum -c vega-image.sha256
+          sha=$(cut -d' ' -f1 vega-image.sha256)
+          [[ "$sha" =~ ^[a-f0-9]{64}$ ]]
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "name=tested-vega-image-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Retain image in this repository's workflow run
+        uses: actions/upload-artifact@v4
+        if: github.repository == 'llyb120/vega' && github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+        with:
+          name: ${{ steps.archive.outputs.name }}
+          path: |
+            ${{ runner.temp }}/vega-image.tar.gz
+            ${{ runner.temp }}/vega-image.sha256
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Publish exactly the tested image to GHCR
+    needs: build-test
+    if: github.repository == 'llyb120/vega' && github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      reference: ${{ steps.publish.outputs.reference }}
+      image_id: ${{ needs.build-test.outputs.image_id }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          # A failed-job retry may reuse the earlier successful build. Fetch
+          # that build's exact artifact, not a name based on this retry number.
+          name: ${{ needs.build-test.outputs.artifact_name }}
+          path: ${{ runner.temp }}/tested-image
+      - name: Verify artifact and exact local image
+        env:
+          EXPECTED_ARCHIVE_SHA: ${{ needs.build-test.outputs.archive_sha256 }}
+          EXPECTED_IMAGE_ID: ${{ needs.build-test.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_ARCHIVE_SHA" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$EXPECTED_IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ ]]
+          file="$RUNNER_TEMP/tested-image/vega-image.tar.gz"
+          printf '%s  %s\n' "$EXPECTED_ARCHIVE_SHA" "$file" | sha256sum -c -
+          docker load -i "$file"
+          [[ "$(docker image inspect -f '{{.Id}}' vega-ci-image:tested)" == "$EXPECTED_IMAGE_ID" ]]
+          [[ "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' vega-ci-image:tested)" == linux/amd64 ]]
+          [[ "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' vega-ci-image:tested)" == "$GITHUB_SHA" ]]
+      - name: Authenticate and push tested revision
+        id: publish
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED_IMAGE_ID: ${{ needs.build-test.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/vega-ghcr.XXXXXX")
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          image=ghcr.io/llyb120/vega
+          # Each run has a commit-addressed tag of its own; retries never move a
+          # previous publication, and no unversioned "latest" tag is pushed.
+          tag="$image:sha-$GITHUB_SHA-run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker tag "$EXPECTED_IMAGE_ID" "$tag"
+          docker push "$tag" | tee "$RUNNER_TEMP/vega-ghcr-push.log"
+          digest=$(awk '/digest: sha256:/ {for(i=1;i<=NF;i++) if($i=="digest:") print $(i+1)}' "$RUNNER_TEMP/vega-ghcr-push.log" | tail -1)
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          ref="$image@$digest"
+          echo "reference=$ref" >> "$GITHUB_OUTPUT"
+          echo "Published $tag as $ref"
+
+  verify-published:
+    name: Verify a fresh registry pull
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Pull exact digest from registry on a different runner
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_REF: ${{ needs.publish.outputs.reference }}
+          EXPECTED_IMAGE_ID: ${{ needs.publish.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_REF" =~ ^ghcr\.io/llyb120/vega@sha256:[a-f0-9]{64}$ ]]
+          [[ "$EXPECTED_IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ ]]
+          DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/vega-ghcr.XXXXXX")
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker pull --platform linux/amd64 "$IMAGE_REF"
+          inspect=$(docker image inspect "$IMAGE_REF")
+          [[ "$(jq -er '.[0].Id' <<<"$inspect")" == "$EXPECTED_IMAGE_ID" ]]
+          [[ "$(jq -er '.[0].Os + "/" + .[0].Architecture' <<<"$inspect")" == linux/amd64 ]]
+          [[ "$(jq -er '.[0].Config.Labels["org.opencontainers.image.revision"]' <<<"$inspect")" == "$GITHUB_SHA" ]]
+          jq -e --arg ref "$IMAGE_REF" '.[0].RepoDigests | index($ref) != null' <<<"$inspect" >/dev/null
+          size=$(jq -er '.[0].Size' <<<"$inspect")
+          {
+            echo "### Verified Vega application image"
+            echo "- Source commit: $GITHUB_SHA"
+            echo "- Platform: linux/amd64"
+            echo "- Exact registry reference: $IMAGE_REF"
+            echo "- Local uncompressed image size: $size bytes"
+            echo "- Pull: docker pull --platform linux/amd64 $IMAGE_REF"
+            echo "- SQLite and MySQL 8.4 real-container tests passed before push."
+            echo "- No 8317 deployment step is part of this workflow."
+          } >> "$GITHUB_STEP_SUMMARY"

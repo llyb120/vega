@@ -1259,8 +1259,23 @@ export class Chrome {
       screenshot: false,
     };
   }
-  /** Screenshot files go to the owner's directory: the session (task) or the user's browser view. */
-  private async fileOwner(owner: string) { return owner.startsWith("browser-view:") ? owner : await this.store.session(owner); }
+  /** Screenshot files go to the owner's directory: the session (task) or the authenticated user's browser view. */
+  private async fileOwner(owner: string) {
+    if (owner.startsWith("browser-view:")) return owner;
+    if (owner.startsWith("employee-view:")) {
+      // Employee/task browser HTTP routes construct this internal observation
+      // owner from the authenticated principal, never from request body fields
+      // or the BOT's owner. Keep the observation namespace and unique capture
+      // names, but store the captured bytes in the viewer's existing private
+      // views/<actor> archive (whose HTTP ACL is actor-only).
+      const actor = owner.slice("employee-view:".length);
+      assert(/^[a-zA-Z0-9_-]{1,128}$/.test(actor) &&
+        await this.store.one("SELECT 1 AS ok FROM web_users WHERE id=? AND role IN ('admin','operator') AND disabled=0", actor),
+        "Invalid authenticated browser view owner");
+      return "browser-view:" + actor;
+    }
+    return await this.store.session(owner);
+  }
   /**
    * Persist clipboard image payloads into `media/clip-*` and always strip the raw base64: those bytes must never
    * reach the model context, only the resulting `/api/files/...` refs a `read` call can fetch.

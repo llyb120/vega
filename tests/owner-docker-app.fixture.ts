@@ -68,7 +68,14 @@ test("owner Docker: real H3, authorized workspace/tools/background Bash, two nat
   const ca=new CloudRuntime(A.user.id), cb=new CloudRuntime(B.user.id), [ia,ib]=await Promise.all([ca.identity(),cb.identity()]);
   assert.notEqual(ia.owner,ib.owner);assert.notEqual(ia.cwd,ib.cwd);
   // Genuine authenticated write/read through workspace API, different bytes on the same relative path.
-  const actors=[{...A,cloud:ca,ident:ia,mark:"Alpha-owned-by-A"},{...B,cloud:cb,ident:ib,mark:"Beta-owned-by-B"}];
+  // Global /chrome is an administrator-only diagnostic route. Ordinary
+  // operators control their own BOT's camera/browser through its owned route.
+  assert.equal(A.user.role,"admin");assert.equal(B.user.role,"operator");assert.equal(viewer.user.role,"viewer");
+  const aBot=await json("/employees",A.headers,{name:"Fixture browser A"});
+  const bBot=await json("/employees",B.headers,{name:"Fixture browser B"});
+  assert(aBot.id&&bBot.id&&aBot.id!==bBot.id);
+  const aPrivate="/employees/"+aBot.id+"/chrome",bPrivate="/employees/"+bBot.id+"/chrome";
+  const actors=[{...A,cloud:ca,ident:ia,mark:"Alpha-owned-by-A",browserBase:"/chrome"},{...B,cloud:cb,ident:ib,mark:"Beta-owned-by-B",browserBase:bPrivate}];
   for(const a of actors){
     await json("/me/workspace/upload",a.headers,{dir:"",files:[{name:"owner-marker.txt",data:Buffer.from(a.mark).toString("base64")}]});
     assert.equal((await json("/me/workspace/content?path=owner-marker.txt",a.headers)).content,a.mark);
@@ -134,37 +141,46 @@ test("owner Docker: real H3, authorized workspace/tools/background Bash, two nat
   for(let i=0;i<5;i++){final=await call(aTools.tools,"bash_poll",{job_id:jobId,wait:5});if(!final.value.running)break;}
   assert.equal(final.value.exitCode,0);assert.match(final.value.output,/background-complete/);
   // Real browser route launches physical Chromium with same-owner private extension and CDP pipe.
+  const deniedOpen={operation:"browser_tabs",action:"open",view:false};
+  assert.equal((await request("/chrome/tool",B.headers,deniedOpen)).status,403,"operator stays denied on global admin-only route");
+  for(const [who,path] of [[B,aPrivate],[A,bPrivate],[viewer,bPrivate]] as const){
+    const denied=await request(path+"/tool",who.headers,deniedOpen);
+    assert([403,404].includes(denied.status),"wrong BOT or read-only viewer must not start another owner's browser");
+  }
+  assert(!engine.browsers.entries.get(engine.browserProfileKey(A.user.id))?.browser.child);
+  assert(!engine.browsers.entries.get(engine.browserProfileKey(B.user.id))?.browser.child);
+  console.log("PASS actual global admin gate and private BOT browser routes reject other owners/read-only viewer before startup");
   const short=(value:unknown)=>JSON.stringify(value)?.slice(0,800);
   for(const a of actors){
     const label=a.mark.startsWith("Alpha")?"A":"B";
     let phase="open",tag:string|undefined;
     const diag=(result:any,text:string)=>`${label}/${phase}: ${text} (receipt ${short(result)})`;
     try {
-      const opened=await json("/chrome/tool",a.headers,{operation:"browser_tabs",action:"open",view:false});
+      const opened=await json(a.browserBase+"/tool",a.headers,{operation:"browser_tabs",action:"open",view:false});
       tag=opened.tab||opened.tabTag;assert.equal(typeof tag,"string",diag(opened,"Native tab must open"));
       phase="ready";
       // Read-only readiness check; do not retry page mutations or clicks.
       let read:any;
       for(let i=0;i<12;i++){
-        read=await json("/chrome/tool",a.headers,{operation:"browser_eval",tab:tag,code:privateMarkerRead});
+        read=await json(a.browserBase+"/tool",a.headers,{operation:"browser_eval",tab:tag,code:privateMarkerRead});
         assert.equal(read.ok,true,diag(read,"Native page runtime must respond"));
         if(read.value?.body!==null&&typeof read.value?.body==="string")break;
         await delay(150);
       }
       assert.equal(typeof read.value?.body,"string",diag(read,"Native document body must be ready"));
       phase="mark";
-      const updated=await json("/chrome/tool",a.headers,{operation:"browser_eval",tab:tag,code:privateMarkerScript(a.mark)});
+      const updated=await json(a.browserBase+"/tool",a.headers,{operation:"browser_eval",tab:tag,code:privateMarkerScript(a.mark)});
       assert.equal(updated.ok,true,diag(updated,"Native eval must succeed"));
       assert.equal(updated.value,a.mark,diag(updated,"Native eval must return exact private page marker"));
       phase="read-dom";
-      const observed=await json("/chrome/tool",a.headers,{operation:"browser_eval",tab:tag,code:privateMarkerRead});
+      const observed=await json(a.browserBase+"/tool",a.headers,{operation:"browser_eval",tab:tag,code:privateMarkerRead});
       assert.equal(observed.ok,true,diag(observed,"Native page readback must succeed"));
       assert.deepEqual(observed.value,{title:a.mark,body:a.mark},diag(observed,"Actual DOM must retain private marker"));
       phase="tab-inventory";
       let tabs:any;
       // Chrome's title propagation into the tab inventory is asynchronous.
       for(let i=0;i<20;i++){
-        tabs=await json("/chrome/tabs",a.headers);
+        tabs=await json(a.browserBase+"/tabs",a.headers);
         if(tabs.connected===true&&tabs.tabs?.some((t:any)=>t.tag===tag&&t.title===a.mark))break;
         await delay(150);
       }
@@ -174,19 +190,21 @@ test("owner Docker: real H3, authorized workspace/tools/background Bash, two nat
       assert(!tabs.tabs.some((t:any)=>t.title===other),diag(tabs,"Other owner's browser tabs must not be visible"));
       console.log(`PASS native browser ${label}: real extension eval, DOM and exact tab inventory`);
       phase="screenshot";
-      const shot=await json("/chrome/screenshot",a.headers,{tabTag:tag});
+      const shot=await json(a.browserBase+"/screenshot",a.headers,{tabTag:tag});
       assert(shot.image?.url,diag({capture:!!shot.image,error:shot.error},"Actual screenshot must exist, not just bridge status"));
       const shotUrl=new URL(shot.image.url,origin);assert.equal(shotUrl.origin,origin);
+      assert(shotUrl.pathname.startsWith("/api/files/views/"+a.user.id+"/"),"capture must be in the authenticated viewer's private archive");
       const image=await fetch(shotUrl,{headers:a.headers});
       assert.equal(image.status,200);assert.match(image.headers.get("content-type")||"",/^image\//);
       assert((await image.arrayBuffer()).byteLength>100,"Saved actual screenshot must not be empty");
       const otherHeaders=a.user.id===A.user.id?B.headers:A.headers;
-      assert((await fetch(shotUrl,{headers:otherHeaders})).status>=400,"Other owner cannot read screenshot");
+      assert.equal((await fetch(shotUrl,{headers:otherHeaders})).status,404,"Other owner cannot read screenshot");
+      assert.equal((await fetch(shotUrl,{headers:viewer.headers})).status,404,"Unrelated viewer cannot read screenshot");
       console.log(`PASS native browser ${label}: private screenshot bytes and cross-owner rejection`);
       phase="download-trigger";
       // Actual controlled download through extension: DOM creates only an intentionally synthetic data URL.
       const name=a.mark+"-download.txt";
-      const trigger=await json("/chrome/tool",a.headers,{operation:"browser_eval",tab:tag,code:privateDownloadScript(a.mark,name)});
+      const trigger=await json(a.browserBase+"/tool",a.headers,{operation:"browser_eval",tab:tag,code:privateDownloadScript(a.mark,name)});
       assert.equal(trigger.ok,true,diag(trigger,"Native download eval must succeed"));
       assert.equal(trigger.value,name,diag(trigger,"Native download must return exact file name"));
       phase="download-read";
@@ -205,8 +223,8 @@ test("owner Docker: real H3, authorized workspace/tools/background Bash, two nat
     }
   }
   // Re-read both tabs after both physical profiles exist; B must not expose A download and vice versa.
-  assert(!JSON.stringify(await json("/chrome/tabs",A.headers)).includes(actors[1].mark));
-  assert(!JSON.stringify(await json("/chrome/tabs",B.headers)).includes(actors[0].mark));
+  assert(!JSON.stringify(await json(actors[0].browserBase+"/tabs",A.headers)).includes(actors[1].mark));
+  assert(!JSON.stringify(await json(actors[1].browserBase+"/tabs",B.headers)).includes(actors[0].mark));
   const unauthorized=await request("/me/workspace/download?path="+encodeURIComponent("downloads/"+actors[0].mark+"-download.txt"),B.headers);
   assert.notEqual(unauthorized.status,200);
   await assert.rejects(cb.fs.readFile(join(ia.cwd,"downloads",actors[0].mark+"-download.txt")));
@@ -216,6 +234,10 @@ test("owner Docker: real H3, authorized workspace/tools/background Bash, two nat
   await json("/chrome",A.headers,{operation:"close"});
   await json("/chrome/tool",A.headers,{operation:"browser_tabs",action:"open",view:false});
   assert.equal(await ca.fs.readFile(join(ia.cwd,"downloads",actors[0].mark+"-download.txt"),"utf8"),actors[0].mark);
-  assert(JSON.stringify(await json("/chrome/tabs",B.headers)).includes(actors[1].mark),"A close/reopen must not affect B");
+  assert(JSON.stringify(await json(bPrivate+"/tabs",B.headers)).includes(actors[1].mark),"A close/reopen must not affect B");
+  await json(bPrivate,B.headers,{operation:"close"});
+  await json(bPrivate+"/tool",B.headers,{operation:"browser_tabs",action:"open",view:false});
+  assert.equal(await cb.fs.readFile(join(ib.cwd,"downloads",actors[1].mark+"-download.txt"),"utf8"),actors[1].mark);
+  assert.equal((await json("/chrome/tabs",A.headers)).connected,true,"ordinary B BOT close/reopen must not affect A");
   console.log("PASS actual owner H3/API, SQLite/Tools, background receipt, native Chromium extension/CDP/download and two-owner separation");
 });

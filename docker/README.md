@@ -147,6 +147,29 @@ services:
 
 无头镜像不附带 VNC/noVNC 桌面，也不能操作系统原生对话框。人工需要可视浏览器时应另行部署受控桌面，不能把这个镜像当作宿主浏览器的自动安装器。构建/启动需要能访问 npm、Go 模块代理和 Debian 软件源；Linux Chromium 的实际扩展加载与沙箱兼容性仍须在目标 Docker 环境验收。
 
+## GitHub Actions 构建应用镜像
+
+独立的 **Build Vega application image** 工作流在合入 `master` 后，用 GitHub 托管 Linux x64 runner 从该次提交的 `Dockerfile` 构建 `linux/amd64` 应用镜像。它与 Deploy 8317 完全分开，不连接服务器、不改动现有部署脚本、配置或数据卷。PR 执行构建和容器验收但不发布；master 上只有通过验收的镜像才会自动推送到仓库的 GHCR 包，包的可见性保持原有权限。
+
+标准应用镜像支持默认 SQLite，也支持显式设置 `DB_TYPE=mysql`、`MYSQL_HOST`、`MYSQL_USER`、`MYSQL_DATABASE`、`MYSQL_PASSWORD` 的 MySQL 8.4 部署。工作流通过两种真实数据库容器运行方式、持久数据及工作区在容器替换后恢复、私有 UID 隔离与客户端二进制清单检查后，才保留正式镜像。现有 `Dockerfile.mysql` 和 Compose 配置保持不变。
+
+对应 master workflow run 的最后一项 **Verify a fresh registry pull** 会打印提交、平台、镜像大小及经过另一个全新 runner 实际拉取验证的 digest。镜像使用唯一的 `sha-<commit>-run-<run-id>-<attempt>` 标签，不推送浮动 `latest`；任意机器仍应以固定 digest 为准。公开包可直接拉取，私有包需已授权的只读访问，不改变包可见性。
+
+```sh
+# 使用流水线给出的完整 sha256 digest（不是这个占位符）
+docker pull --platform linux/amd64 ghcr.io/llyb120/vega@sha256:<digest>
+```
+
+同一次 workflow run 还短期保留实际受测试镜像压缩包及 SHA256 校验文件。只重试失败的发布 job 时，复用该次 run 中已通过验收的构建产物；若保留期已过，请重新运行全部 jobs。可在发布前后的故障诊断中下载并解压 ZIP 后执行：
+
+```sh
+sha256sum -c vega-image.sha256
+docker load -i vega-image.tar.gz
+docker image inspect vega-ci-image:tested --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}'
+```
+
+上述命令只下载/载入并检查镜像，不启动或替换正在运行的服务。镜像中没有实际部署密码、数据库与用户工作区；后续部署继续使用各自现有的配置与持久卷。
+
 ## 可选：每用户一个独立 Docker 执行容器（单机）
 
 原来单容器的隔离 UID/GID 方式是默认配置，原 `docker run`、SQLite、MySQL Compose 以及 `.env.docker` 不需要改。只有显式选择 `VEGA_CLOUD_BACKEND=owner-docker` 并启动独立 manager 才会使用新方式。此次不支持 Kubernetes，也不修改现有任务与会话归属。

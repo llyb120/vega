@@ -140,6 +140,7 @@ jobs:
           tests/historical-matters.test.ts
           tests/matter-execution-records.test.ts
           tests/matter-browser-shots.test.ts
+          tests/employee-browser-capture-http.test.ts
           tests/matter-activity-notes.test.ts
           tests/matter-reply-http.test.ts
           tests/live-amendment-http.test.ts
