@@ -1,0 +1,26 @@
+name: "Deploy 8321"
+
+# 8321 = 预构建镜像部署（pull GHCR 的 sha-<commit> tag → 换容器 → 健康检查）。
+# 与 deploy-8317（self-hosted 本机 docker build）彻底分开：
+#   - 不同 runner 标签：8317 用 vega，8321 用 vega-8321
+#   - 不同端口、不同数据文件（8317:/data/vega.db 时代 → 8321:/data/vega-nitro.db）
+#   - 不做本地构建，只消费 build-vega-image.yml 已验证并推送的镜像
+# 前提：本机已注册 GitHub Actions self-hosted runner，标签包含 self-hosted,linux,x64,vega-8321
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-8321
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, linux, x64, vega-8321]
+    timeout-minutes: 90
+    steps:
+      - name: Pull GHCR image & redeploy 8321
+        # 脚本内部：fetch → 取 origin/master commit → 查 GHCR 对应 sha-<commit>
+        # 没有该镜像则直接退出、不改动线上；有则 pull → 换容器 → 健康检查 → 失败自动回滚
+        run: sudo -n bash /home/agentuser/vega-ghcr-update.sh master 8321
