@@ -1,8 +1,9 @@
-name: Deploy 8317
+name: "Deploy 8317 (manual fallback: build on host)"
 
+# 常规部署由 "Build Vega application image" 工作流在 verify-published 之后自动完成（拉取 GHCR 镜像）。
+# 本工作流仅保留手动触发，作为本机构建的兜底入口；两套部署共用 concurrency: deploy-8317 与
+# /tmp/vega-deploy.lock，不会同时运行。
 on:
-  push:
-    branches: [master]
   workflow_dispatch:
 
 concurrency:
@@ -15,5 +16,5 @@ jobs:
     runs-on: [self-hosted, linux, x64, vega]
     timeout-minutes: 60
     steps:
-      - name: Pull & rebuild 8317
+      - name: Pull & rebuild 8317 locally
         run: sudo -n bash /home/ubuntu/vega-update.sh master

@@ -188,5 +188,26 @@ jobs:
             echo "- Local uncompressed image size: $size bytes"
             echo "- Pull: docker pull --platform linux/amd64 $IMAGE_REF"
             echo "- SQLite and MySQL 8.4 real-container tests passed before push."
-            echo "- No 8317 deployment step is part of this workflow."
+            echo "- 8317 deployment runs in this workflow after verification, pulling this exact digest."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-8317:
+    name: Deploy verified digest to 8317
+    needs: [publish, verify-published]
+    if: github.repository == 'llyb120/vega' && github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    concurrency:
+      # 与手动备用入口 deploy-8317.yml 共用同一把锁，两套部署不会并发
+      group: deploy-8317
+      cancel-in-progress: false
+    runs-on: [self-hosted, linux, x64, vega]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Pull this exact digest from the mirror and restart 8317
+        env:
+          IMAGE_REF: ${{ needs.publish.outputs.reference }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_REF" =~ ^ghcr\.io/llyb120/vega@sha256:[a-f0-9]{64}$ ]]
+          sudo -n bash /home/ubuntu/vega-update.sh --image "$IMAGE_REF"
