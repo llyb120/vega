@@ -3330,6 +3330,27 @@ export class Employee {
    * Unmigrated groups and personal BOTs retain their original delivery paths.
    */
   async toChat(chatSession: string | undefined, group: Task["group"] | undefined, message: Message, wake: boolean, onSaved?:(row:Message,recipient:string)=>Promise<void>): Promise<boolean> {
+    const ref=message.tasks?.length===1?message.tasks[0]:undefined;
+    // A worker may finish its round, then spend time resolving a quote or
+    // recipients while the owner already answers/resumes that request. Do
+    // not publish a fresh "需要你处理" notice for the now-older state. Keep
+    // notices previously delivered in conversation history; never infer a
+    // human decision from free-form model text. The check and publication
+    // share the actual writer, including the shared-reader alert path.
+    if(!group&&message.role==="assistant"&&message.delivery&&message.taskNoticeId&&ref&&
+      (ref.status==="waiting"||ref.status==="approval")){
+      const kind=ref.status==="waiting"?"waiting":"approval";
+      return this.store.transaction(async()=>{
+        const row=await this.store.employeeTask(ref.id),task=row?.employee===this.employeeId?row.task as Task:undefined;
+        if(!task||task.group||task.status!==kind||message.topicTaskId&&message.topicTaskId!==task.id||
+          message.taskNoticeId!==taskNoticeId(this.employeeId,task,kind)||
+          kind==="waiting"&&message.decisionSeq!==undefined&&message.decisionSeq!==task.attentionSeq)return true;
+        return this.deliverChatNotice(chatSession,group,message,wake,onSaved);
+      });
+    }
+    return this.deliverChatNotice(chatSession,group,message,wake,onSaved);
+  }
+  private async deliverChatNotice(chatSession: string | undefined, group: Task["group"] | undefined, message: Message, wake: boolean, onSaved?:(row:Message,recipient:string)=>Promise<void>): Promise<boolean> {
     const id = message.topicTaskId || (message.tasks?.length === 1 ? message.tasks[0].id : undefined);
     const row = id && await this.store.employeeTask(id);
     if (!group) {
