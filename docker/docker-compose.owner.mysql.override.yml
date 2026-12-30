@@ -1,0 +1,11 @@
+# Add to docker-compose.mysql.yml + docker-compose.owner.yml, same original
+# Compose project. Existing mysql service, network, volume, env remain.
+services:
+  vega:
+    image: ${VEGA_APP_IMAGE:-vega:mysql}
+    environment:
+      DB_TYPE: mysql
+      MYSQL_HOST: mysql
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set original MYSQL_PASSWORD}
+    depends_on:
+      mysql: {condition: service_healthy}

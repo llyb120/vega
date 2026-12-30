@@ -31,6 +31,7 @@ type BrowserEntry = {
   proxyGen?: number;
   proxySync?: Promise<void>;
   capacityRelease?: Promise<void>;
+  generationWitness?:()=>Promise<void>;
   startupControl?:AbortController;
   startupUsers?:Map<symbol,()=>Promise<boolean>>;
 };
@@ -223,6 +224,7 @@ export class EmployeeBrowsers {
           throw Error(`${failure.error}；已连续失败 ${failure.count} 次，${Math.ceil((failure.retryAt - Date.now()) / 1000)} 秒后才会再次尝试启动`);
         current.chrome.observations.clear();
         current.chrome.snapshots.clear();
+        await current.cloud?.closeLoopback("bridge");
         current.chrome.bridge.close();
         current.probedAt = undefined;
         current.proxySynced = false;
@@ -232,13 +234,16 @@ export class EmployeeBrowsers {
         try {
           // In particular, don't launch a replacement and then discover its predecessor
           // is still unaccounted for. A disconnected cloud proxy isn't a death witness.
+          await current.generationWitness?.();
           await current.capacityRelease;
           assert(!this.tabPool?.hasProfile(id), "上一浏览器进程的退出尚未确认；未重复启动");
           current.cloud = await this.isolation?.(id);
           const ident = current.cloud ? await current.cloud.identity() : undefined;
+          if(current.cloud&&ident?.generation)current.cloud=current.cloud.bound(ident.generation);
           current.profile = ident ? join(ident.home, "browsers", id) : this.profile(id);
           if (current.cloud) current.chrome.workspaceFile = (cwd, file) => workspaceFile(cwd, file, current.cloud!.fs, [ident!.cwd, ident!.home, ident!.tmp]);
           await current.chrome.bridge.start();
+          await current.cloud?.exposeLoopback("bridge", current.chrome.bridge.port);
           const pool=this.tabPool,bridge=current.chrome.bridge;
           const launchOpts={profile:current.profile,port:bridge.port,token:bridge.token,proxy:await this.networkProxy?.(id),
             ...(pool && {confirmExit:true}),managedTabs:bridge.requireTabAdmission};
@@ -256,8 +261,18 @@ export class EmployeeBrowsers {
             bridge.onCapacityChanged=()=>pool.changed(id);
             // The local ChildProcess exit or tenant's attested browser death,
             // not a transport wrapper's disappearance, releases this profile.
-            const exited=()=>{current.capacityRelease=pool.confirmedExit(id,source);void current.capacityRelease.catch(()=>{});};
+            let witness:(()=>Promise<void>)|undefined;
+            const exited=()=>{
+              const release=pool.confirmedExit(id,source);void release.catch(()=>{});
+              if(!witness||current.generationWitness===witness){current.capacityRelease=release;current.generationWitness=undefined;}
+            };
             if(current.cloud){
+              if(ident?.generation){
+                const runtime=current.cloud,generation=ident.generation;
+                witness=async()=>{if(await runtime.generationGone(generation).catch(()=>false))exited();};
+                current.generationWitness=witness;
+                child.once("exit",()=>{void witness?.().catch(()=>{});});
+              }
               child.on("message",(msg:any)=>{if(msg?.type==="managed-browser-gone")exited()});
               child.once("error",()=>{if(!child.pid)exited()});
             }else{
@@ -322,6 +337,7 @@ export class EmployeeBrowsers {
             };
           }
         } catch (error) {
+          if(!current.browser.child)await current.cloud?.closeLoopback("bridge");
           if (this.closed || current.stopping || current.startupControl?.signal.aborted ||
             (!nativeAttempted && error instanceof TabAdmissionCancelled)) throw error;
           const message = error instanceof Error ? error.message : String(error);
@@ -369,6 +385,7 @@ export class EmployeeBrowsers {
     await entry.proxySync?.catch(() => {});
     await entry.browser.close();
     await entry.capacityRelease;
+    await entry.cloud?.closeLoopback("bridge");
     entry.chrome.bridge.close();
     entry.chrome.observations.clear();
     entry.chrome.snapshots.clear();

@@ -87,7 +87,7 @@ const quote = (value: string) => {
  * GIT_SSH_COMMAND, a plain `ssh` needs `-o "ProxyCommand=$VEGA_PROXY_COMMAND"`. Hosts without a client
  * rule still dial from the server, so unmatched traffic keeps working.
  */
-export async function relayShellEnvironment(proxy: string, filesRoot: string, cloud?: CloudRuntime) {
+export async function relayShellEnvironment(proxy: string, filesRoot: string, cloud?: CloudRuntime, httpProxy?:string) {
   const { hostname, port } = new URL(proxy), socks = `${hostname}:${port}`;
   const command = `${quote(process.execPath)} ${quote(await relayProxyFile(filesRoot, cloud))}`;
   // git runs GIT_SSH_COMMAND through sh on every platform, including git for Windows.
@@ -96,6 +96,7 @@ export async function relayShellEnvironment(proxy: string, filesRoot: string, cl
     VEGA_PROXY_COMMAND: `${command} %h %p`,
     ALL_PROXY: `socks5h://${socks}`,
     all_proxy: `socks5h://${socks}`,
+    ...(httpProxy?{HTTP_PROXY:httpProxy,HTTPS_PROXY:httpProxy,http_proxy:httpProxy,https_proxy:httpProxy,NO_PROXY:"127.0.0.1,localhost",no_proxy:"127.0.0.1,localhost"}:{}),
     GIT_SSH_COMMAND: `ssh -o 'ProxyCommand=${command} %h %p'`,
   };
 }

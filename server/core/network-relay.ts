@@ -5,6 +5,9 @@ import type { Store } from "./store";
 import type { Agent, LocalAgents } from "./local-agent";
 import { decodeFrame, encodeFrame, type Wire } from "./sse";
 import { assert } from "./util";
+import { createServer as createHttpServer, request as httpRequest, Agent as HttpAgent, type Server as HttpServer } from "node:http";
+import { ownerDockerEnabled, CloudRuntime } from "./cloud";
+import { publicDestination } from "../../shared/owner-docker.mjs";
 
 const FRAME = 32 << 10;
 type Grant = { userId: string; clientId: string; hash: string };
@@ -81,6 +84,7 @@ const reply = (socket: Socket, code = 0) => socket.write(Buffer.from([5, code, 0
 
 export class NetworkRelay {
   private proxies = new Map<string, Promise<{ server: Server; port: number; sockets: Set<Socket> }>>();
+  private httpProxies = new Map<string, Promise<{server:HttpServer;port:number;sockets:Set<Socket>}>>();
   private flows = new Map<string, Flow>();
   private peers = new Map<string, string>();
   private directWaiters = new Map<string, Set<() => void>>();
@@ -166,7 +170,7 @@ export class NetworkRelay {
    */
   async browserProxy(userId: string): Promise<string | undefined> {
     if (!userId || this.closed) return undefined;
-    if (await this.enabled(userId) || await this.hasRules(userId)) return await this.proxy(userId);
+    if (ownerDockerEnabled() || await this.enabled(userId) || await this.hasRules(userId)) return await this.proxy(userId);
     return undefined;
   }
   inUse(clientId: string) { return [...this.flows.values()].some((flow) => flow.grant.clientId === clientId); }
@@ -200,7 +204,78 @@ export class NetworkRelay {
       this.proxies.set(userId, starting);
       void starting.catch(() => this.proxies.delete(userId));
     }
-    return `socks5://127.0.0.1:${(await starting).port}`;
+    const port=(await starting).port;
+    if(ownerDockerEnabled())await new CloudRuntime(userId).exposeLoopback("network",port);
+    return `socks5://127.0.0.1:${port}`;
+  }
+  /** HTTP(S) proxy for npm, curl and clients without SOCKS support. All
+   * destinations go through the same authenticated-owner SOCKS route; this
+   * adapter never dials arbitrary addresses from the main service. */
+  async httpProxy(userId:string) {
+    assert(ownerDockerEnabled()&&!this.closed&&userId,"Owner HTTP proxy unavailable");
+    const socksPort=Number(new URL(await this.proxy(userId)).port);
+    let pending=this.httpProxies.get(userId);
+    if(!pending) {
+      pending=(async()=>{
+        const sockets=new Set<Socket>();
+        const through=async(host:string,port:number)=>{
+          host=host.replace(/^\[|\]$/g,"");
+          const value=Buffer.from(host,"ascii");
+          assert(value.length>0&&value.length<=253&&Number.isInteger(port)&&port>0&&port<=65535,"Invalid proxy destination");
+          const wire=connect({host:"127.0.0.1",port:socksPort});
+          wire.on("error",()=>{});
+          wire.setTimeout(15000,()=>wire.destroy());
+          try{
+            await new Promise<void>((yes,no)=>{wire.once("connect",yes);wire.once("error",no);});
+            wire.write(Buffer.from([5,1,0]));
+            const method=await bytes(wire,2);assert(method[0]===5&&method[1]===0,"SOCKS negotiation failed");
+            const request=Buffer.alloc(7+value.length);request.set([5,1,0,3,value.length]);value.copy(request,5);request.writeUInt16BE(port,request.length-2);wire.write(request);
+            const header=await bytes(wire,4);assert(header[0]===5&&header[1]===0,"SOCKS destination rejected");
+            const len=header[3]===1?4:header[3]===4?16:header[3]===3?(await bytes(wire,1))[0]:0;
+            assert(len>0,"Invalid SOCKS response");await bytes(wire,len+2);
+            wire.setTimeout(0);return wire;
+          }catch(e){wire.destroy();throw e;}
+        };
+        const server=createHttpServer((req,res)=>{
+          void(async()=>{
+            const url=new URL(req.url||"");
+            assert(url.protocol==="http:"&&!url.username&&!url.password,"Only an absolute HTTP URL or CONNECT is supported");
+            const upstream=await through(url.hostname,Number(url.port||80));
+            if(req.destroyed||res.destroyed){upstream.destroy();return;}
+            const agent=new HttpAgent({keepAlive:false});agent.createConnection=()=>upstream;
+            const headers:import("node:http").OutgoingHttpHeaders={...req.headers,host:url.host};delete headers["proxy-authorization"];delete headers["proxy-connection"];
+            const remote=httpRequest({hostname:url.hostname,port:Number(url.port||80),path:url.pathname+url.search,method:req.method,headers,agent},reply=>{
+              res.writeHead(reply.statusCode||502,reply.headers);reply.pipe(res);
+            });
+            const close=()=>{remote.destroy();agent.destroy();};
+            remote.on("error",()=>{if(!res.headersSent)res.writeHead(502);res.end();close();});
+            res.once("close",close);req.once("aborted",close);req.pipe(remote);
+          })().catch(()=>{if(!res.headersSent)res.writeHead(502);res.end();});
+        });
+        server.on("connect",(req,client,head)=>{
+          void(async()=>{
+            const target=/^(\[[a-fA-F0-9:]+\]|[a-zA-Z0-9._-]+):(\d{1,5})$/.exec(req.url||"");
+            assert(target,"Invalid CONNECT destination");
+            const upstream=await through(target[1],Number(target[2]));
+            if(client.destroyed){upstream.destroy();return;}
+            const stop=()=>{upstream.destroy();client.destroy();};
+            client.on("error",stop).on("close",stop);upstream.on("error",stop).on("close",stop);
+            client.write("HTTP/1.1 200 Connection Established\r\n\r\n");if(head.length)upstream.write(head);
+            client.pipe(upstream);upstream.pipe(client);
+          })().catch(()=>{if(!client.destroyed)client.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");});
+        });
+        server.maxConnections=256;
+        server.on("connection",socket=>{sockets.add(socket);socket.on("close",()=>sockets.delete(socket));});
+        await new Promise<void>((yes,no)=>{server.once("error",no);server.listen(0,"127.0.0.1",yes);});
+        server.unref();
+        return {server,port:(server.address() as {port:number}).port,sockets};
+      })();
+      this.httpProxies.set(userId,pending);
+      void pending.catch(()=>this.httpProxies.delete(userId));
+    }
+    const port=(await pending).port;
+    await new CloudRuntime(userId).exposeLoopback("http",port);
+    return `http://127.0.0.1:${port}`;
   }
   private async accept(userId: string, socket: Socket) {
     const { host, port } = await destination(socket);
@@ -254,6 +329,16 @@ export class NetworkRelay {
         return;
       } finally {
         clearTimeout(lookupTimer);
+      }
+    }
+    if(ownerDockerEnabled()) {
+      targets=targets.filter(t=>publicDestination(t.address));
+      if(!targets.length){
+        if(socket.destroyed||this.closed)return;
+        // Existing explicitly authorized client routes are handled above;
+        // do not fall back from a blocked server-private address to an
+        // implicit route. Private targets need a named client relay rule.
+        reply(socket,2);socket.end();return;
       }
     }
     if (socket.destroyed || this.closed) return;
@@ -517,8 +602,15 @@ export class NetworkRelay {
     this.closed = true;
     this.directWaiters.clear();
     for (const flow of this.flows.values()) flow.finish();
-    for (const pending of this.proxies.values()) {
+    for(const [userId,pending] of this.httpProxies) {
+      const proxy=await pending.catch(()=>undefined);
+      await new CloudRuntime(userId).closeLoopback("http");
+      if(proxy){for(const s of proxy.sockets)s.destroy();await new Promise<void>(r=>proxy.server.close(()=>r()));}
+    }
+    this.httpProxies.clear();
+    for (const [userId,pending] of this.proxies) {
       const proxy = await pending.catch(() => undefined);
+      if(ownerDockerEnabled())await new CloudRuntime(userId).closeLoopback("network");
       if (!proxy) continue;
       for (const socket of proxy.sockets) socket.destroy();
       await new Promise<void>((resolve) => proxy.server.close(() => resolve()));

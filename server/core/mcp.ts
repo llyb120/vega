@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
+import { ProxyAgent } from "undici";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -95,6 +96,7 @@ const SCHEMA_TTL = 5 * 60_000;
 export class MCP {
   readonly connections = new Map<string, Client>();
   private readonly connecting = new Map<string, Promise<Client>>();
+  private ownerAgent?:ProxyAgent;
   readonly described = new Map<string, Map<string, string>>();
   private readonly pages = new Map<string, Page>();
   private readonly catalogs = new WeakMap<Client, Catalog>();
@@ -147,6 +149,7 @@ export class MCP {
     private readonly cloud?: CloudRuntime,
     private readonly oauth?: McpOAuthRuntime,
     private readonly schemaScope?: string,
+    private readonly proxyEnvironment?:()=>Promise<Record<string,string>>,
   ) {
     const secrets = new Set<string>();
     for (const cfg of Object.values(config)) {
@@ -307,12 +310,18 @@ export class MCP {
       this.invalidateCatalog(client);
     });
     const expanded = (values: Obj) => Object.fromEntries(Object.entries(values || {}).map(([key, value]) => [key, this.cloud ? String(value) : expand(String(value))]));
-    const launch = !cfg.url && this.cloud?.launch(cfg.command, cfg.args || [], cfg.cwd || this.cwd || (await this.cloud.identity()).cwd, expanded(cfg.env));
+    const proxyEnv=await this.proxyEnvironment?.();
+    startup.throwIfAborted();
+    if(cfg.url&&proxyEnv?.HTTP_PROXY&&!this.ownerAgent)this.ownerAgent=new ProxyAgent(proxyEnv.HTTP_PROXY);
+    const launch = !cfg.url && this.cloud?.launch(cfg.command, cfg.args || [], cfg.cwd || this.cwd || (await this.cloud.identity()).cwd, {...proxyEnv,...expanded(cfg.env)});
     const authProvider = cfg.url ? await this.oauth?.providerFor(name, cfg, (values) => this.addSecrets(values)) : undefined;
     startup.throwIfAborted();
     const transport = cfg.url
       ? new StreamableHTTPClientTransport(new URL(cfg.url), {
           ...(authProvider ? { authProvider } : {}),
+          // HTTP MCP keeps the original SDK/OAuth/session semantics but
+          // its transport uses the same owner gateway as stdio execution.
+          ...(this.ownerAgent?{fetch:(input:Parameters<typeof fetch>[0],init?:RequestInit)=>fetch(input,{...init,dispatcher:this.ownerAgent} as RequestInit)}:{}),
           requestInit: { headers: expanded(cfg.headers), redirect: "manual" },
           reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1000, maxReconnectionDelay: 1000, reconnectionDelayGrowFactor: 1 },
         })
@@ -365,6 +374,7 @@ export class MCP {
       }
     });
     await raceTimeout(work, timeoutMs);
+    await this.ownerAgent?.destroy().catch(()=>{});
   }
 
   private async operation<T>(name: string, op: Operation, fresh: boolean, signal: AbortSignal | undefined, work: (client: Client, options: Options, step: Step) => Promise<T>, expected?: Client): Promise<T> {

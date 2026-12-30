@@ -2,8 +2,11 @@ import * as filesystem from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { cloudRequest } from "../../shared/cloud-wire.mjs";
 import type { Session } from "./store";
+import { createServer, connect, type Server, type Socket } from "node:net";
+import { ownerDockerEnabled, ownerRelayPath } from "../../shared/owner-docker.mjs";
+export { ownerDockerEnabled };
 
-export type CloudIdentity = { owner: string; uid: number; name: string; home: string; cwd: string; tmp: string };
+export type CloudIdentity = { owner: string; uid: number; name: string; home: string; cwd: string; tmp: string; generation?: string; hostname?: string };
 export const CHAIN_TMP_DIR = ".tmp";
 export const CHAIN_WORKSPACE_GC_DAYS = 14;
 export const cloudEnabled = () => process.env.VEGA_CLOUD_ISOLATION === "1";
@@ -61,6 +64,20 @@ const socketPath = () => process.env.VEGA_CLOUD_SOCKET || "/run/vega/cloud.sock"
 export const cloudHealthy = () => cloudRequest(socketPath(), { kind: "health" });
 const identities = new Map<string, Promise<CloudIdentity>>();
 const rootCwds = new Map<string, Promise<string>>();
+type OwnerRelay = { server: Server; sockets: Set<Socket>; port: number; path: string; generation: string };
+const ownerRelays = new Map<string, OwnerRelay>();
+const ownerRelayTails=new Map<string,Promise<unknown>>();
+function relayTransaction<T>(key:string,work:()=>Promise<T>):Promise<T> {
+  const previous=ownerRelayTails.get(key)||Promise.resolve();
+  const next=previous.catch(()=>{}).then(work);
+  ownerRelayTails.set(key,next);
+  return next.finally(()=>{if(ownerRelayTails.get(key)===next)ownerRelayTails.delete(key);});
+}
+async function closeOwnerRelay(key:string,relay:OwnerRelay) {
+  for(const socket of relay.sockets)socket.destroy();
+  await new Promise<void>(r=>relay.server.close(()=>r()));
+  if(ownerRelays.get(key)===relay)ownerRelays.delete(key);
+}
 const methods = ["access", "readFile", "writeFile", "stat", "lstat", "mkdir", "rm", "realpath", "rename", "unlink", "chmod", "readdir", "cp", "mkdtemp", "readlink"];
 function entry(value: any) {
   return { ...value, isFile: () => value.file, isDirectory: () => value.directory, isSymbolicLink: () => value.symlink };
@@ -73,22 +90,83 @@ export function within(root: string, path: string) {
 /** Files and commands never fall back to the service UID when the Docker executor fails. */
 export class CloudRuntime {
   fs: typeof filesystem;
-  constructor(readonly owner: string) {
+  constructor(readonly owner: string, readonly expectedGeneration?:string) {
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(owner || "")) throw Error("云端执行缺少所属用户；请先确认历史会话或热心市民归属哪个账号");
+    if(expectedGeneration&&(!ownerDockerEnabled()||!/^[a-f0-9]{64}$/.test(expectedGeneration)))throw Error("Invalid owner worker generation");
     this.fs = Object.fromEntries(methods.map((method) => [method, async (...args: unknown[]) => {
-      const value: any = await cloudRequest(socketPath(), { kind: "fs", owner, method, args });
+      const value: any = await cloudRequest(socketPath(), { kind: "fs", owner, method, args, ...(expectedGeneration?{generation:expectedGeneration}:{}) });
       if (method === "stat" || method === "lstat") return entry(value);
       if (method === "readdir" && (args[1] as any)?.withFileTypes) return value.map(entry);
       return value;
     }])) as unknown as typeof filesystem;
   }
-  signal(pid: number, signal: number | NodeJS.Signals) {
-    return cloudRequest(socketPath(), { kind: "fs", owner: this.owner, method: "signal", args: [pid, signal] });
+  /** A browser's filesystem, relay, process and exit witness must all
+   * refer to the same exact native container generation across awaits. */
+  bound(generation:string) { return new CloudRuntime(this.owner,generation); }
+  async signal(pid: number, signal: number | NodeJS.Signals, generation?: string) {
+    if(this.expectedGeneration&&generation&&this.expectedGeneration!==generation)throw Error("Owner worker generation mismatch");
+    generation ||= this.expectedGeneration;
+    if(ownerDockerEnabled()&&!generation) throw Error("Owner worker generation is required for a process signal");
+    return cloudRequest(socketPath(), { kind: "fs", owner: this.owner, method: "signal", args: [pid, signal], ...(generation?{generation}:{}) });
+  }
+  async generationGone(generation: string):Promise<boolean> {
+    if(!ownerDockerEnabled()||!generation)return false;
+    return await cloudRequest(socketPath(),{kind:"generation-gone",owner:this.owner,generation})===true;
+  }
+  /** Private Unix socket transports only the named owner service's existing
+   * loopback endpoint, never a user-selected host or port. The owner container
+   * has no external network and only its read-only control subdirectory. */
+  async exposeLoopback(name: "bridge"|"network"|"http", port: number):Promise<void> {
+    if(!ownerDockerEnabled()) return;
+    if(!Number.isInteger(port)||port<1024||port>65535)throw Error("Invalid private relay port");
+    const key=this.owner+":"+name;
+    return relayTransaction(key,async()=>{
+      // The same-owner endpoint and its generation are serialized together.
+      // An older, disconnected operation may not close a newer valid relay.
+      const identity=await this.identity();
+      if(!identity.generation)throw Error("Owner worker generation missing");
+      const runtime=this.bound(identity.generation);
+      const old=ownerRelays.get(key);
+      if(old?.port===port&&old.generation===identity.generation)return;
+      await runtime.identity(); // exact generation still current before removing old endpoint
+      if(old)await closeOwnerRelay(key,old);
+      await runtime.identity();
+      const path=ownerRelayPath(this.owner,name);
+      try {const prior=await filesystem.lstat(path);if(!prior.isSocket())throw Error("Unsafe private owner relay path");await filesystem.unlink(path);}
+      catch(e:any){if(e.code!=="ENOENT")throw e;}
+      const sockets=new Set<Socket>();
+      const server=createServer(incoming=>{
+        if(sockets.size>=256){incoming.destroy();return;}
+        const outgoing=connect({host:"127.0.0.1",port});
+        sockets.add(incoming);
+        const end=()=>{sockets.delete(incoming);incoming.destroy();outgoing.destroy();};
+        incoming.on("error",end).on("close",end);outgoing.on("error",end).on("close",end);
+        incoming.pipe(outgoing);outgoing.pipe(incoming);
+      });
+      await new Promise<void>((yes,no)=>{server.once("error",no);server.listen(path,yes);});
+      server.on("error",()=>{for(const socket of sockets)socket.destroy();});
+      server.unref();
+      try{
+        await filesystem.chmod(path,0o666);
+        await cloudRequest(socketPath(),{kind:"loopback",owner:this.owner,name,port,generation:identity.generation});
+        ownerRelays.set(key,{server,sockets,port,path,generation:identity.generation});
+      }catch(e){for(const socket of sockets)socket.destroy();await new Promise<void>(r=>server.close(()=>r()));throw e;}
+    });
+  }
+  async closeLoopback(name: "bridge"|"network"|"http") {
+    const key=this.owner+":"+name;
+    await relayTransaction(key,async()=>{
+      const old=ownerRelays.get(key);
+      if(!old||this.expectedGeneration&&old.generation!==this.expectedGeneration)return;
+      await closeOwnerRelay(key,old);
+    });
   }
   readRange(path: string, offset: number, length: number): Promise<Buffer> {
-    return cloudRequest(socketPath(), { kind: "fs", owner: this.owner, method: "readRange", args: [path, offset, length] }) as Promise<Buffer>;
+    return cloudRequest(socketPath(), { kind: "fs", owner: this.owner, method: "readRange", args: [path, offset, length], ...(this.expectedGeneration?{generation:this.expectedGeneration}:{}) }) as Promise<Buffer>;
   }
   identity() {
+    // Docker generation is not a stable PID namespace across recreation.
+    if(ownerDockerEnabled())return cloudRequest(socketPath(), {kind:"ensure",owner:this.owner,...(this.expectedGeneration?{generation:this.expectedGeneration}:{})}) as Promise<CloudIdentity>;
     const key = socketPath() + ":" + this.owner;
     let pending = identities.get(key);
     if (!pending) {
@@ -106,6 +184,7 @@ export class CloudRuntime {
     return actual;
   }
   rootCwd() {
+    if(ownerDockerEnabled())return this.cwd();
     const key = socketPath() + ":" + this.owner;
     let pending = rootCwds.get(key);
     if (!pending) {
@@ -165,8 +244,8 @@ export class CloudRuntime {
       command: process.execPath,
       args: [process.env.VEGA_CLOUD_EXEC || "/app/docker/cloud-exec.mjs"],
       cwd: "/",
-      env: { PATH: process.env.PATH || "", VEGA_CLOUD_SOCKET: socketPath(),
-        VEGA_CLOUD_REQUEST: JSON.stringify({ kind: "exec", owner: this.owner, command, args, cwd, env, pipes }) },
+      env: { PATH: process.env.PATH || "", VEGA_CLOUD_SOCKET: socketPath(), ...(ownerDockerEnabled()?{VEGA_CLOUD_BACKEND:"owner-docker"}:{}),
+        VEGA_CLOUD_REQUEST: JSON.stringify({ kind: "exec", owner: this.owner, command, args, cwd, env, pipes, ...(this.expectedGeneration?{generation:this.expectedGeneration}:{}) }) },
     };
   }
 }

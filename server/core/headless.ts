@@ -10,7 +10,7 @@ import { assert, sleep } from "./util";
 import * as filesystem from "node:fs/promises";
 import {PrivateBrowserCookies} from "./private-browser-cookies";
 import type {NativeStartupFence} from "./server-tab-pool";
-import type { CloudRuntime } from "./cloud";
+import { ownerDockerEnabled,type CloudRuntime } from "./cloud";
 import { prepareHeadlessDownloads } from "../../shared/headless-downloads.mjs";
 
 export function extensionDirectory(moduleUrl = import.meta.url, entry = process.argv[1]) {
@@ -222,12 +222,13 @@ let exitHook = false;
  */
 export async function reclaimProfile(profile: string, cloud?: CloudRuntime): Promise<"none" | "stale" | "killed" | "foreign"> {
   const { readFile, readlink } = cloud?.fs || filesystem;
-  const isAlive = async (pid: number) => cloud ? cloud.signal(pid, 0).then(() => true, (error: any) => error.code === "EPERM") : alive(pid);
+  const identity=ownerDockerEnabled()?await cloud?.identity():undefined;
+  const isAlive = async (pid: number) => cloud ? cloud.signal(pid, 0, identity?.generation).then(() => true, (error: any) => error.code === "EPERM") : alive(pid);
   if (platform() !== "linux") return "none";
   let target: string;
   try { target = await readlink(join(profile, "SingletonLock")); } catch { return "none"; }
   const cut = target.lastIndexOf("-"), host = target.slice(0, cut), pid = Number(target.slice(cut + 1));
-  if (host === hostname() && Number.isInteger(pid) && pid > 0 && await isAlive(pid)) {
+  if (host === (identity?.hostname || hostname()) && Number.isInteger(pid) && pid > 0 && await isAlive(pid)) {
     let cmdline: string;
     // Chromium rewrites its process title, so argv may appear as one space-joined string.
     try { cmdline = (await readFile(`/proc/${pid}/cmdline`, "utf8")).replace(/\0/g, " ") + " "; } catch { return "foreign"; }
@@ -235,7 +236,7 @@ export async function reclaimProfile(profile: string, cloud?: CloudRuntime): Pro
     if (!cmdline.includes(` --user-data-dir=${profile} `)) return "foreign";
     let group = false;
     try { group = Number((await readFile(`/proc/${pid}/stat`, "utf8")).split(") ")[1]?.split(" ")[2]) === pid; } catch {}
-    const kill = async (signal: NodeJS.Signals) => cloud ? cloud.signal(group ? -pid : pid, signal).catch(() => {}) : group ? killTree(pid, signal) : (() => { try { process.kill(pid, signal); } catch {} })();
+    const kill = async (signal: NodeJS.Signals) => cloud ? cloud.signal(group ? -pid : pid, signal, identity?.generation).catch(() => {}) : group ? killTree(pid, signal) : (() => { try { process.kill(pid, signal); } catch {} })();
     await kill("SIGTERM");
     for (let i = 0; i < 30 && await isAlive(pid); i++) await sleep(100);
     if (await isAlive(pid)) { await kill("SIGKILL"); for (let i = 0; i < 20 && await isAlive(pid); i++) await sleep(100); }
@@ -311,7 +312,7 @@ export class HeadlessBrowser {
     this.dir = instance?.profile || join(dirname(resolve(dbPath)), "chromium");
     await mkdir(this.dir, { recursive: true });
     if (instance && await reclaimProfile(this.dir, cloud) === "foreign") throw Error("浏览器配置目录正在使用，未修改下载设置");
-    let extension = extensionDirectory();
+    let extension = ownerDockerEnabled()&&cloud ? "/app/extension" : extensionDirectory();
     if (instance) {
       const source = extension;
       extension = join(this.dir, "vega-extension");

@@ -30,7 +30,7 @@ import {
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import * as filesystem from "node:fs/promises";
-import { CHAIN_TMP_DIR, cloudFor, isChainWorkspace, isCloudContainerRoot, type CloudRuntime } from "./cloud";
+import { CHAIN_TMP_DIR, cloudFor, isChainWorkspace, isCloudContainerRoot, type CloudRuntime, ownerDockerEnabled } from "./cloud";
 import { join, resolve, dirname, extname, win32, posix } from "node:path";
 import { tmpdir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
@@ -750,9 +750,10 @@ export class Tools {
   /** Proxy env for server shells when this account has an online relay client (intranet git, curl and ssh). */
   private async relayEnvironment(cloud: CloudRuntime | undefined = this.cloud) {
     const owner = this.session.ownerId;
-    if (!owner || !(await this.engine.relay.enabled(owner)) &&
+    if (!owner || !(cloud && ownerDockerEnabled()) && !(await this.engine.relay.enabled(owner)) &&
         !(this.session.rsiWork && await this.engine.relay.hasRules(owner))) return undefined;
-    return await relayShellEnvironment(await this.engine.relay.proxy(owner), this.engine.store.files.root, cloud);
+    const httpProxy=cloud&&ownerDockerEnabled()?await this.engine.relay.httpProxy(owner):undefined;
+    return await relayShellEnvironment(await this.engine.relay.proxy(owner), this.engine.store.files.root, cloud,httpProxy);
   }
   /**
    * 服务端 git over SSH 的环境：账号客户端授权时加上它本机的密钥（本地 SSH 密钥授权，默认允许），

@@ -146,3 +146,9 @@ services:
 重新构建镜像、保留数据卷后替换容器即可；扩展随镜像更新，下一次启动仍自动加载。镜像在 Linux 中执行 `npm ci` 和构建，不复制本机 `.output`/`node_modules`，避免把 Windows 的 `sharp` 二进制带进 Linux；`.dockerignore` 只允许构建输入，排除数据库和密钥。
 
 无头镜像不附带 VNC/noVNC 桌面，也不能操作系统原生对话框。人工需要可视浏览器时应另行部署受控桌面，不能把这个镜像当作宿主浏览器的自动安装器。构建/启动需要能访问 npm、Go 模块代理和 Debian 软件源；Linux Chromium 的实际扩展加载与沙箱兼容性仍须在目标 Docker 环境验收。
+
+## 可选：每用户一个独立 Docker 执行容器（单机）
+
+原来单容器的隔离 UID/GID 方式是默认配置，原 `docker run`、SQLite、MySQL Compose 以及 `.env.docker` 不需要改。只有显式选择 `VEGA_CLOUD_BACKEND=owner-docker` 并启动独立 manager 才会使用新方式。此次不支持 Kubernetes，也不修改现有任务与会话归属。
+
+详细配置、迁移、回退和新模式网络限制见 [每用户 Docker 执行后端](owner-docker.md)。

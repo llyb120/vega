@@ -15,7 +15,8 @@ on:
       - 'local/bash_*_test.go'
       - 'local/go.mod'
       - 'local/go.sum'
-      - 'docker/cloud-exec.mjs'
+      - 'docker/**'
+      - 'Dockerfile*'
       - 'package.json'
       - 'package-lock.json'
       - 'tsconfig.json'
@@ -369,12 +370,34 @@ jobs:
           grep -Fx '# pass 3' "$RUNNER_TEMP/vega-native-negotiation.tap"
           grep -Fx '# skipped 0' "$RUNNER_TEMP/vega-native-negotiation.tap"
 
+  owner-docker:
+    name: Real single-host owner Docker isolation
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci --no-fund --no-audit
+      - name: Fixed backend and routing regressions
+        run: node --import tsx --test tests/owner-docker.test.ts tests/docker.test.ts tests/cloud-isolation.test.ts
+      - name: Disposable Docker engine and two real owner workers
+        env:
+          VEGA_TEST_OWNER_DOCKER: '1'
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash tests/owner-docker-integration.sh
+
   # Preserve the original named status check: existing branch rules must
   # require the entire suite, not just the first parallel job. A failure,
   # cancellation or skip is never a passing regression gate.
   server:
     name: Typecheck and server task regressions
-    needs: [server-core, matter-browser, native-shell]
+    needs: [server-core, matter-browser, native-shell, owner-docker]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -384,9 +407,10 @@ jobs:
           SERVER_CORE_RESULT: ${{ needs.server-core.result }}
           MATTER_BROWSER_RESULT: ${{ needs.matter-browser.result }}
           NATIVE_SHELL_RESULT: ${{ needs.native-shell.result }}
+          OWNER_DOCKER_RESULT: ${{ needs.owner-docker.result }}
         run: |
-          if [[ "$SERVER_CORE_RESULT" != success || "$MATTER_BROWSER_RESULT" != success || "$NATIVE_SHELL_RESULT" != success ]]; then
-            echo "Required regressions did not all pass (core=$SERVER_CORE_RESULT, matter=$MATTER_BROWSER_RESULT, native-shell=$NATIVE_SHELL_RESULT)." >&2
+          if [[ "$SERVER_CORE_RESULT" != success || "$MATTER_BROWSER_RESULT" != success || "$NATIVE_SHELL_RESULT" != success || "$OWNER_DOCKER_RESULT" != success ]]; then
+            echo "Required regressions did not all pass (core=$SERVER_CORE_RESULT, matter=$MATTER_BROWSER_RESULT, native-shell=$NATIVE_SHELL_RESULT owner-docker=$OWNER_DOCKER_RESULT)." >&2
             exit 1
           fi
 
