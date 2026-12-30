@@ -215,14 +215,15 @@ async function choose(id){
    const f=fixture.overview,readonly=scenario.endsWith("readonly"),isFailed=scenario.endsWith("failed"),draft=scenario.endsWith("draft"),waiting=scenario.endsWith("waiting");
    const rail=()=>panel()?.querySelector(".unified-timeline"),outputs=rail,intents=rail;
    if(scenario.endsWith("banner")){
-    const banner=await wait(()=>document.querySelector(".attention-strip"),"authorized compact attention in actual chat");
-    check(banner.textContent.includes("2 项需要关注")&&!banner.textContent.includes("核对第二批改动")&&banner.getBoundingClientRect().height<=46,"count without initiating prompt or multiline banner");
-    banner.click();const choices=await wait(()=>document.querySelectorAll(".attention-choices button").length===2&&document.querySelectorAll(".attention-choices button"),"authorized request picker");
-    const target=[...choices].find(x=>x.textContent.includes("确认第二批改进范围"));check(target,"authorized short title instead of raw request");target.click();
-    await wait(()=>location.pathname.endsWith("/intent/"+f.waiting)&&panel()?.querySelector(".personal-requests .matter-decision-actions"),"exact selected matter via authorized source");
-    check(requests.some(r=>r.path.endsWith("/matters")&&r.query.includes("from="+f.waiting)),"canonical API lookup missing");
+    await wait(()=>document.querySelector(".chat-main .employee-chat")||document.querySelector(".chat-composer"),"ordinary chat surface loaded");
+    check(!document.querySelector(".attention-strip,.attention-notice,.attention-choices"),"no persistent top banner or spacer");
+    const badge=await wait(()=>document.querySelector('.sidebar [data-sidebar-id="'+selectedBot+'"] .count-action'),"unchanged attention sidebar badge");
+    check(Number(badge.textContent.trim())===2,"real owner count");badge.click();
+    await wait(()=>entry(f.waitingMatter),"canonical original matter via sidebar");await choose(f.waitingMatter);
+    await wait(()=>panel()?.querySelector(".personal-requests .matter-decision-actions"),"authorized source directly actionable");
     (await wait(()=>navTab("对话"),"original conversation")).click();
-    await wait(()=>document.querySelector(".attention-strip")&&!document.querySelector(".attention-choices"),"compact reminder without resolving request");result.textContent="PASS";return;
+    check(!document.querySelector(".attention-strip,.attention-notice"),"return to conversation must not restore the banner");
+    result.textContent="PASS";return;
    }
    if(!readonly)(await wait(()=>navTab("事项"),"matters tab in real chat")).click();
    const id=draft?f.waitingTwoMatter:isFailed?f.failedMatter:waiting?f.waitingMatter:f.worksMatter;
@@ -412,7 +413,10 @@ async function choose(id){
     check(controlPosts().length===before+1&&receipt.path==="/api/employees/"+sample.bot+"/control"&&body?.id===task&&body.action===action&&
       binding?.matter===matter&&binding.anchor===task&&binding.event===source.event&&binding.binding===source.card.decision.binding&&checkPayload(body),"one POST carries the actual exact original event, authorization binding and choice");
     check(location.href===url,"answer must not open another task/record route");
-    await wait(()=>entry(matter).dataset.attention!=="human"&&!panel().querySelector(".personal-requests,.matter-decision-actions,.unified-timeline [data-kind=decision]"),"real resolved blocker disappears from its original matter");
+    await wait(()=>entry(matter).dataset.attention!=="human"&&!panel().querySelector(".personal-requests,.matter-decision-actions"),"resolved blocker becomes read only");
+    const history=await wait(()=>panel().querySelector(".unified-timeline [data-kind=decision_reply]"),"actual reply added, not overwriting original decision");
+    const prior=panel().querySelector(".unified-timeline [data-kind=decision]");
+    check(prior&&prior!==history&&Number(history.dataset.at)>=Number(prior.dataset.at)&&!prior.querySelector(".matter-decision-actions"),"reply uses its own latest event and old question is read only");
     check(controlPosts().length===before+1&&location.href===url,"settled request was not repeated or moved to another execution");
     const stale=await nativeFetch(source.sourcePath);check(stale.status===404,"settled exact decision cannot be revived");
    };

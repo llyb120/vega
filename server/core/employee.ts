@@ -1,3 +1,4 @@
+import {taskNoticeId} from "./task-notice-id";
 import {rsiScopeTurn,scopeMode,cleanScopeHuman,validRsiContext,scopeDecisionKey,RSI_SCOPE_TURN,type ScopeProposal} from "./rsi-scope";
 import { CONTINUE_DRAFT, legacyDraftContinuation } from "./legacy-draft-continuation";
 import { advancedSince, clearTurnNudges, LEGACY_ACCEPT, reportRollback, resetFaultStreak, REVIEW_EXISTING, simulatedCall } from "./task-turn-recovery";
@@ -1528,16 +1529,7 @@ function stageRevisionBase(employee:string,task:Task,item:Obj|undefined,generati
   return item?revisionKey(["step-output",stepRevisionFamily(employee,task,item.session,item.step,item.label,generation),item.ref,item.at,item.fingerprint,item.text,
     (item.files||[]).map((f:FileRef)=>[f.name,f.size,fileRefKey(f)]),item.fileDigests,item.preview?.id,item.previewManifest]):undefined;
 }
-export function taskNoticeId(employeeId: string, task: Partial<Task>, kind: "delivery" | "waiting" | "approval" | "step" | "adviser_failure" | "alignment", step?: { step: number; fingerprint: string; label?: string }) {
-  const event = step ? (step.label !== undefined ? [task.revision || 0, step.step, step.fingerprint, step.label] : [task.revision || 0, step.step, step.fingerprint])
-    : kind === "adviser_failure" ? [task.revision || 0,task.finishedAt]
-    : kind === "delivery" ? task.completedRevision ?? task.revision ?? 0
-    : [task.attentionSeq || 0, task.pendingActionApproval?.actionId];
-  return createHash("sha256").update(JSON.stringify([
-    employeeId, task.id, task.runSeq, task.cycleBoundaryAt, task.cycleBoundarySeq, kind, event,
-  ])).digest("hex");
-}
-
+export {taskNoticeId} from "./task-notice-id";
 /** Only read the accepted task snapshot. Never summarize a draft or a tool log. */
 function deliveryReviewSuffix(status?: DeliveryReviewStatus) {
   const label=deliveryReviewLabel(status);
@@ -8976,7 +8968,7 @@ export class Employee {
     if (!chatSession || !delivery?.seq || !String(text || "").trim()) return;
     const trimmed = text.trim();
     const existing = await this.store.findMessage(chatSession, "$.quote.seq", delivery.seq, (message) =>
-          message.role === "user" && (message.displayText || message.text) === trimmed
+          message.role === "user" && message.taskControlEcho === true && (message.displayText || message.text) === trimmed
         );
     if (existing) return existing;
     const topicTaskId = delivery.topicTaskId ?? (delivery.tasks?.length === 1 ? delivery.tasks[0].id : undefined);
@@ -9260,6 +9252,8 @@ export class Employee {
           if(audit?.intentCorrection&&!s.tasks.some(item=>item.id===a.id))return {ok:false,code:"intent_changed"};
           let t = this.task(s, a.id);
           if(a.matterDecision) {assert(audit?.authorizeMatterDecision,"事项操作已失效");await audit.authorizeMatterDecision(t);}
+          const approvalNotice=a.action==="approve"&&t.status==="approval"&&audit?.actorId&&audit.source==="ui_control"
+            ?{id:t.id,noticeId:taskNoticeId(this.employeeId,t,"approval")}:undefined;
           if(audit?.intentCorrection){
             const ref=audit.intentCorrection,actor=audit.actorId,dialog=audit.sessionId;
             if(a.action!=="resume"||audit.source!=="model_chat"||!actor||!dialog||!s.ownerId||owner.token||t.id!==ref.task||
@@ -10093,7 +10087,7 @@ export class Employee {
               if((audit?.source==="ui_control"||audit?.source==="model_chat"&&audit.canStopReview&&a.text===answerText)&&
                 audit.actorId&&s.ownerId&&!owner.token&&!chosePartial){
                 const captured=await captureTaskRequirementInput(this.store,t,{employeeId:this.employeeId,ownerId:s.ownerId,actorId:audit.actorId,text:answerText,kind:"supplement",timeline:audit.source==="ui_control"?{control:true}:audit.requirementSource?{source:audit.requirementSource}:undefined});
-                if(captured)await indexMatterClarification(this.store,this.employeeId,s.ownerId,t,captured);
+                if(captured)await indexMatterClarification(this.store,this.employeeId,s.ownerId,t,{...captured,answerNotice:taskNoticeId(this.employeeId,t,"waiting")});
               }
               if (!decisionPrompt && t.gateProgress) {
                 const answeredAt = Date.now();
@@ -10271,6 +10265,7 @@ export class Employee {
                 t.status = "cancelled";
                 t.result = "审批被驳回";
                 t.finishedAt = Date.now();
+                if(approvalNotice)chatReply={text:"已驳回审批",taskId:t.id};
                 const penalized = penalizeRecalledMemories(
                   s.memories as MemoryRecord[],
                   t.recalledMemoryIds || [],
@@ -10449,6 +10444,9 @@ export class Employee {
             }
             default:
               throw Error("Unknown task control");
+          }
+          if(approvalNotice&&chatReply?.taskId===approvalNotice.id&&!chatReply.noticeId){
+            chatReply.noticeId=approvalNotice.noticeId;
           }
           return { ok: true };
         });

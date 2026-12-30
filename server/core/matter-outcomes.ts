@@ -1,3 +1,5 @@
+import {taskNoticeId} from "./task-notice-id";
+import {decisionAttentionStamp,type AttentionScope} from "./matter-attention";
 // A publication reference belongs to an authorized matter/task edge, never to
 // a title, execution chain, or presumed one-to-one chat-message association.
 import { createHash } from "node:crypto";
@@ -25,8 +27,8 @@ import {savedMatterReportFamily,archiveArtifactReportKey,archiveWatermark,archiv
 
 type Kind="step"|"report"|"intent"|"decision"|"clarification";
 export type Lane="outcomes"|"intents"|"timeline";
-export type AuthenticatedClarification={actor:string;revision:number;text:string;sourceDigest:string;source?:{session:string;seq:number}};
-type Clarification={actor:string;revision:number;grant:string;dialog?:string;sourceDigest:string;text?:string;source?:{session:string;seq:number}};
+export type AuthenticatedClarification={actor:string;revision:number;text:string;sourceDigest:string;source?:{session:string;seq:number};answerNotice?:string};
+type Clarification={actor:string;revision:number;grant:string;dialog?:string;sourceDigest:string;text?:string;source?:{session:string;seq:number};answerNotice?:string};
 type EventRef={ kind:Kind; task:string; src:string; at:number; seq:number; member:string; binding?:string; family?:string; older?:string; replaced?:number; privateIntent?:boolean;clarification?:Clarification; rsiGrant?:string };
 const digest=(parts:unknown)=>createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 const legal=(n:unknown):n is number=>Number.isSafeInteger(n)&&Number(n)>0;
@@ -158,7 +160,7 @@ export async function indexMatterClarification(store:Store,e:string,owner:string
  const dialog=c.source?.session||matter.scope.dialogId,grant=await historyPublicationGrant(store,e,owner,c.actor,dialog);
  if(!grant)return;
  const visible=c.text.trim(),safe=visible.length<=800&&Array.from(visible).length<=400&&!containsSensitiveEnvelope(visible);
- const value:Clarification={actor:c.actor,revision:c.revision,grant:digest(grant),dialog,sourceDigest:c.sourceDigest,...(safe&&{text:visible}),...(c.source&&{source:c.source})};
+ const value:Clarification={actor:c.actor,revision:c.revision,grant:digest(grant),dialog,sourceDigest:c.sourceDigest,...(safe&&{text:visible}),...(c.source&&{source:c.source}),...(c.answerNotice&&{answerNotice:c.answerNotice})};
  await record(store,e,owner,t,"clarification",digest([c.actor,c.revision,c.sourceDigest,c.source]),Date.now(),undefined,value);
 }
 // Intent and live question transitions: no transcript scan, no extra LLM. Writes
@@ -232,7 +234,7 @@ export async function indexMatterReport(store:Store,e:string,owner:string,t:Task
 }
 
 export type ReadView={user:string;mine:boolean;writable:boolean;alignment:boolean;share?:BotShare;grant?:string};
-type Card={intentKey?:string;intentVersion?:number;decision?:InlineDecision;key:string;at:number;kind:Kind|"history_edge"|"archive_report"|"archive_step"|"activity"|"revision";activity?:MatterActivity;recordOnly?:true;title:string;tag?:string;text?:string;detail?:string;older?:string;newer?:string;previous?:{key:string;at:number;title:string;text?:string};task?:string;sourceTask?:string;stepSource?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;previewUnavailable?:true;urls?:{name:string;url:string}[]};
+type Card={requestStamp?:string;answerNotice?:string;sourceRef?:string;intentKey?:string;intentVersion?:number;decision?:InlineDecision;key:string;at:number;kind:Kind|"history_edge"|"archive_report"|"archive_step"|"activity"|"revision";activity?:MatterActivity;recordOnly?:true;title:string;tag?:string;text?:string;detail?:string;older?:string;newer?:string;previous?:{key:string;at:number;title:string;text?:string};task?:string;sourceTask?:string;stepSource?:string;version?:string;wholeSummary?:true;inspectSummary?:true;current?:boolean;previewUnavailable?:true;urls?:{name:string;url:string}[]};
 function publicCard(card:Card){
  if(card.kind!=="intent")return card;
  const {task:_,...safe}=card;return safe;
@@ -348,7 +350,7 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
      correction=a.notes.map(n=>n.comment).join(" · ");
     }
    }
-   out.push({...base,older:undefined,title:correction?"意图批注":"用户补充",...(c.text&&{text:correction||c.text}),...(full&&c.text&&{detail:c.text})});
+   out.push({...base,older:undefined,title:correction?"意图批注":"用户补充",...(c.answerNotice&&{answerNotice:c.answerNotice}),...(c.source&&{sourceRef:digest([c.source.session,c.source.seq])}),...(c.text&&{text:correction||c.text}),...(full&&c.text&&{detail:c.text})});
   }else{
    if(!isActive(t)||(!view.mine&&t.deliveryVersions?.at(-1)?.ownerOnly))continue;
    if(r.kind==="intent"){
@@ -367,7 +369,8 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
     const currentGrant=await historyPublicationGrant(store,employee,record.scope.ownerId,view.user,record.scope.kind==="dm"?record.scope.dialogId:undefined);
     const q=decision(t);if(!currentGrant||!q||q.src!==r.src)continue;
     const action=timeline?await inlineDecision(store,employee,record.scope.ownerId,t,q,[employee,record.id,id,r.member,r.binding??null,scopeKey(record.scope),view.user],currentGrant):undefined;
-    out.push({...base,older:undefined,title:"需要你决定",text:q.question,task:t.id,...(action&&{decision:action})});
+    out.push({...base,older:undefined,title:"需要你决定",text:q.question,task:t.id,
+     requestStamp:decisionAttentionStamp(record.id,t.id,t.status==="approval"?"approval":"input",t.attentionSeq,t.revision,t.pendingActionApproval?.actionId),...(action&&{decision:action})});
    }
   }
  }
@@ -1151,6 +1154,96 @@ async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecor
  }
  return {matterId,title:name,lane:"timeline",cards:cards.map(publicCard),hasMore:more,...(more&&{before:scope(ceiling,legacyCeiling,archiveCeiling,cutoff,activityCeiling,activityStamp)+"."+ceiling+"."+legacyCeiling+"."+archiveCeiling+"."+cutoff+"."+(unified?activityCeiling+"."+activityStamp+".":"")+tail})};
 }
+/** Actual private conversation decision history, not an inferred approval.
+ * Live controls use the sidebar's exact current request and original writer. */
+export type MatterDecisionView=ReadView&{attention:AttentionScope;dialog:string};
+type ConversationDecisionCard={requestStamp?:string;kind:"decision"|"decision_reply";key:string;at:number;conversationOrder:number;task:string;title:string;text:string;current:boolean;decision?:InlineDecision;answerNotice?:string;sourceRef?:string};
+const decisionDisplay=(v:unknown,fallback:string,limit=800)=>{
+ const value=text(v);return value&&value.length<=limit*2&&Array.from(value).length<=limit&&!containsSensitiveEnvelope(value)?value:fallback;
+};
+export async function readMatterConversationDecisions(store:Store,e:string,owner:string,anchor:Task,ids:string[],view:MatterDecisionView,recent=false){
+ if(!view.writable||!view.grant||!view.dialog||!view.attention.writable)return;
+ const catalog=new HistoryCatalog(store,{employee:e,owner,user:view.user,mine:view.mine,share:view.share,alignment:view.alignment,attention:view.attention});
+ const entry=await catalog.byTask(anchor.id);if(!entry||entry.anchor!==anchor.id)return;
+ const recentRows=recent?await catalog.recentPrivateDecisions(anchor.id,view.dialog):[];
+ const recentIds=new Set(recentRows.flatMap(m=>{
+  const id=m.role==="assistant"&&m.tasks?.length===1?m.tasks[0].id:m.role==="user"?(m.topicTaskId||m.quote?.taskId):undefined;return id?[id]:[];
+ }));
+ const requested=[...new Set(ids)].slice(0,32),candidates=[...new Set([...requested,...recentIds])];
+ const sourcesByTask=await catalog.privateDecisionTasks(anchor.id,candidates,view.dialog);
+ for(const [id,source] of sourcesByTask)if(source.item.id!==entry.id)sourcesByTask.delete(id);
+ const authorized=new Map<string,{task:Task;request:NonNullable<Awaited<ReturnType<HistoryCatalog["privateDecisionTask"]>>>}>();
+ const rows=await store.employeeTasksByIds([...sourcesByTask.keys()]);
+ for(const [id,source] of sourcesByTask){
+  const row=rows.get(id);if(row?.employee===e&&row.task)authorized.set(id,{task:row.task as Task,request:source});
+ }
+ // Do not rescan a complete recent matter result merely because the
+ // current UI page named the same tasks. Only a saturated bounded result
+ // needs the requested older task fallback. Exact action reads remain
+ // restricted to their nominated task, independent of other history.
+ const explicit=await store.matterDecisionMessages(view.dialog,requested.filter(id=>authorized.has(id)&&(!recent||recentRows.length===256&&!recentIds.has(id))));
+ const messages=[...new Map([...recentRows,...explicit].map(m=>[m.seq,m])).values()];
+ // A quiet current question can predate arbitrarily many recent replies.
+ // Recover its exact host-issued notice by the indexed client identity, not
+ // by enlarging the history scan. Recover only explicitly quoted source
+ // rows of the bounded page, never inferred context from other dialogs.
+ const seen=new Set(messages.map(m=>m.seq)),seenNotices=new Set(messages.filter(m=>m.role==="assistant").map(m=>m.taskNoticeId));
+ const sources=messages.flatMap(m=>m.role==="user"&&m.quote?.seq&&!seen.has(m.quote.seq)?[m.quote.seq]:[]);
+ for(const message of await store.messagesBySeqs(view.dialog,sources)){
+  if(!seen.has(message.seq)&&message.role==="assistant"){messages.push(message);seen.add(message.seq);seenNotices.add(message.taskNoticeId);}
+ }
+ for(const {task,request} of authorized.values()){
+  if(!request.request||request.request.kind==="resume"||!decision(task))continue;
+  const notice=taskNoticeId(e,task,task.status==="approval"?"approval":"waiting");
+  if(seenNotices.has(notice))continue;
+  const message=await store.clientMessage(view.dialog,"$task-notice",notice);
+  if(message&&!seen.has(message.seq))messages.push(message);
+ }
+ const notices=new Map<number,{card:ConversationDecisionCard;message:typeof messages[number]}>();
+ for(const message of messages){
+  const taskId=message.tasks?.length===1?message.tasks[0].id:undefined,source=taskId&&authorized.get(taskId);
+  if(!taskId||!source||!message.seq||!legal(message.at)||message.role!=="assistant"||!message.taskNoticeId||
+    !["waiting","approval"].includes(message.tasks![0].status||"")||message.privateResultRef||message.retiredContextReceipt)continue;
+  const t=source.task,q=decision(t),kind=t.status==="approval"?"approval":"waiting";
+  const current=!!q&&!!source.request.request&&source.request.request.kind!=="resume"&&
+    message.taskNoticeId===taskNoticeId(e,t,kind)&&
+    (kind!=="waiting"||message.decisionSeq===undefined||message.decisionSeq===t.attentionSeq);
+  const reference="q."+digest([view.dialog,message.seq,taskId,message.taskNoticeId]);
+  const oldText=text(message.text).replace(/^\*\*需要你?处理\*\*\s*/,"");
+  const currentQuestion=current?decisionDisplay(q!.question,"",4000):"";
+  let card:ConversationDecisionCard={kind:"decision",key:reference,at:message.at,conversationOrder:message.seq,task:taskId,title:current?"需要你决定":"原问题",
+    text:current?(currentQuestion||"请查看原问题"):decisionDisplay(oldText,"原问题详情保留在原对话"),current,...(current&&{requestStamp:source.request.request!.stamp})};
+  if(current){
+   const indexed=await currentMatterDecisionKey(store,e,owner,entry.id,t);
+   if(indexed){
+    const native=await readMatterFeed(store,e,owner,anchor,view,"timeline",1,undefined,indexed);
+    if(native&&"card" in native&&native.card?.kind==="decision"&&"task" in native.card&&native.card.task===t.id)
+     card={...card,key:native.card.key,decision:currentQuestion&&"decision" in native.card?native.card.decision:undefined};
+   }else if(q&&currentQuestion){
+    card.decision=await inlineDecision(store,e,owner,t,q,[e,entry.id,anchor.id,t.id,reference,view.attention.id,source.request.request!.stamp],view.grant);
+   }
+  }
+  notices.set(message.seq,{card,message});
+ }
+ const cards=[...notices.values()].map(x=>x.card);
+ for(const message of messages){
+  if(message.role!=="user"||!message.seq||!legal(message.at)||!message.quote?.seq||message.privateResultRef||message.retiredContextReceipt)continue;
+  const original=notices.get(message.quote.seq);
+  if(!original||message.seq<=original.message.seq!||(message.topicTaskId||message.quote.taskId)!==original.card.task||
+    !message.taskControlEcho&&message.actorId!==view.user)continue;
+  cards.push({kind:"decision_reply",key:"r."+digest([view.dialog,message.seq,original.card.task]),at:message.at,conversationOrder:message.seq,task:original.card.task,
+    title:message.taskControlEcho?"已回复原问题":"你回复了提问",text:decisionDisplay(message.displayText||message.text,"回复详情保留在原对话"),
+    ...(message.taskControlEcho&&{answerNotice:original.message.taskNoticeId}),sourceRef:digest([view.dialog,message.seq]),current:false});
+ }
+ for(const card of cards.filter(c=>c.current)){
+  const previous=authorized.get(card.task),row=await store.employeeTask(card.task);
+  if(!row||row.employee!==e||!previous||decision(row.task as Task)?.src!==decision(previous.task)?.src){
+   card.current=false;card.title="原问题";delete card.decision;delete card.requestStamp;
+  }
+ }
+ return {matterId:entry.id,cards:cards.sort((a,b)=>b.at-a.at||b.conversationOrder-a.conversationOrder||b.key.localeCompare(a.key))};
+}
+
 /** Point lookup for a current decision outside the visible timeline page. Its
  * source index is not authorization; the normal exact feed projection still runs. */
 export async function currentMatterDecisionKey(store:Store,e:string,owner:string,matterId:string,t:Task){

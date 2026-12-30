@@ -7,7 +7,7 @@ import {personalAttentionScope} from "../../core/matter-attention";
 import { HistoryCatalog,validCatalogId,validHistoryCursor, validMatterActivityCursor,validDirectoryCursor } from "../../core/historical-matters";
 import {rsiTurnDecision,RSI_NATURAL_DECISION,type RsiNaturalStoredDecision} from "../../core/rsi-natural-control";
 import {readRsiMatterGrant,hasRsiMatterEdge,bindStoppedRsiRegrant} from "../../core/rsi-matter";
-import {listRegisteredMatters,readBotArtifactFeed,readMatterFeed,MatterTimelineChanged,currentMatterDecisionKey,matterDirectoryProgress,workspaceUpdateTabs,workspaceUpdateState,workspaceUpdateReceipt,pendingWorkspaceUpdate,presentedWorkspaceUpdateReceipt,acknowledgeWorkspaceUpdate,type WorkspaceUpdateTab} from "../../core/matter-outcomes";
+import {listRegisteredMatters,readBotArtifactFeed,readMatterFeed,MatterTimelineChanged,currentMatterDecisionKey,readMatterConversationDecisions,matterDirectoryProgress,workspaceUpdateTabs,workspaceUpdateState,workspaceUpdateReceipt,pendingWorkspaceUpdate,presentedWorkspaceUpdateReceipt,acknowledgeWorkspaceUpdate,type WorkspaceUpdateTab} from "../../core/matter-outcomes";
 import { performanceTaskFence, readTaskPerformance } from "../../core/task-performance";
 import {tabScope} from "../../core/server-tab-pool";
 import {saveServerTabCapacity,serverTabCapacityStatus} from "../../core/server-tab-capacity-config";
@@ -1304,7 +1304,7 @@ export default defineEventHandler(async (event) => {
       }
       if (!access.mine) {
         const taskRead = method === "GET" && (path.length === 2 || (path.length===3&&["matters","artifact-feed","active-intents"].includes(path[2])) ||
-          (path[2] === "tasks" && (path.length === 4 || ["delivery-versions", "artifacts"].includes(path[4]) || path.length === 5 && ["performance","matter","matter-feed"].includes(path[4]))));
+          (path[2] === "tasks" && (path.length === 4 || ["delivery-versions", "artifacts"].includes(path[4]) || path.length === 5 && ["performance","matter","matter-feed","matter-decisions"].includes(path[4]))));
         const chat = (method === "GET" && path[2] === "chat" && path.length === 3) ||
           (method === "POST" && ((path.length === 3 && ["messages", "cancel", "vega-control"].includes(path[2])) || path.length===4&&path[2]==="active-intents"&&path[3]==="correct" || (path[2] === "chat" && path[3] === "read")));
         const operations = ["answer", "approve", "stop", "resume", "annotate", "redispatch", "rename_chain", "seal", "remove",
@@ -1805,6 +1805,26 @@ export default defineEventHandler(async (event) => {
         check(typeof a.plan==="string"&&a.plan.length<=128&&typeof a.matter==="string"&&/^mt[0-9a-f]{32}$/.test(a.matter)&&typeof a.token==="string"&&/^[a-f0-9]{64}$/.test(a.token)&&["pause","resume","stop"].includes(a.action),400,"无效的持续委托控制");
         const result=await employee.controlRsiMatter(user.id,a.plan,a.matter,a.token,a.action);
         check(result,409,"持续委托已变化或授权已失效，请刷新");
+        return result;
+      }
+      if(path[2]==="tasks"&&path[4]==="matter-decisions"&&path.length===5&&method==="GET"){
+        setHeader(event,"Cache-Control","no-store");
+        const ids=query.getAll("task"),recent=query.get("recent")==="1",anchor=await employee.findTask(decodeURIComponent(path[3]));
+        check(anchor&&(recent||ids.length>0)&&ids.length<=32&&ids.every(id=>!!id&&id.length<=128)&&new Set(ids).size===ids.length&&
+          (!query.has("recent")||recent&&query.getAll("recent").length===1)&&[...query.keys()].every(k=>k==="task"||k==="recent"),400,"无效事项问题查询");
+        check(access.writable,403,"事项只读");
+        const dialog=access.mine?profile.chatSession:share?.members.find(m=>m.userId===user.id)?.session;
+        check(dialog,404,"原问题不可用");
+        const grant=await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,dialog);
+        const epoch=access.mine?undefined:await store.object<string>("bot-history-grant",base.id+":"+user.id);
+        const attention=personalAttentionScope(base.id,base.ownerId,user.id,access.mine,user.role,access.writable,epoch,access.member?.access);
+        const result=await readMatterConversationDecisions(store,employee.employeeId,base.ownerId,anchor,ids,{user:user.id,mine:access.mine,writable:access.writable,alignment:false,share,grant,dialog,attention},recent);
+        const liveUser=await auth.user(user.id),p=await employee.profile(),sh=await getShare(store,p),now=liveUser&&botAccess(p,sh,liveUser);
+        const liveDialog=now?.mine?p.chatSession:sh?.members.find(m=>m.userId===user.id)?.session;
+        const liveEpoch=now?.mine?undefined:await store.object<string>("bot-history-grant",base.id+":"+user.id);
+        const liveGrant=liveDialog&&await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,liveDialog);
+        check(result&&liveUser&&!liveUser.disabled&&now?.visible&&now.writable&&p.ownerId===base.ownerId&&!employee.deleting&&
+          liveDialog===dialog&&grant&&liveGrant===grant&&personalAttentionScope(base.id,p.ownerId,user.id,now.mine,liveUser.role,now.writable,liveEpoch,now.member?.access).id===attention.id,404,"原问题或权限已变化");
         return result;
       }
       if(path[2]==="tasks"&&path[4]==="matter-feed"&&path.length===5&&method==="GET"){
@@ -2314,18 +2334,32 @@ export default defineEventHandler(async (event) => {
         if(Object.hasOwn(a,"matterDecision")){
           const d=a.matterDecision;
           check(access.writable,403,"事项只读");
-          check(d&&typeof d.matter==="string"&&typeof d.anchor==="string"&&typeof d.event==="string"&&/^\d{16}:\d{16}$/.test(d.event)&&
+          check(d&&typeof d.matter==="string"&&typeof d.anchor==="string"&&typeof d.event==="string"&&/^(?:\d{16}:\d{16}|q\.[a-f0-9]{64})$/.test(d.event)&&
             typeof d.binding==="string"&&/^[a-f0-9]{64}$/.test(d.binding)&&typeof a.id==="string"&&
             (a.action==="answer"&&typeof a.text==="string"&&typeof a.expectedPrompt==="string"||a.action==="approve"&&typeof a.approved==="boolean")&&
             Object.keys(a).every(k=>["matterDecision","id","action",...(a.action==="answer"?["text","expectedPrompt","assistChoice"]:["approved"])].includes(k)),400,"无效事项决定");
           const guard=async(task:Task)=>{
             const p=await employee.profile(),u=await auth.user(user.id),sh=await getShare(store,p),accessNow=u&&botAccess(p,sh,u);
             const anchor=await employee.findTask(d.anchor);
+            const projected=d.event.startsWith("q.");
             check(u&&!u.disabled&&accessNow?.visible&&accessNow.writable&&p.ownerId===base.ownerId&&!employee.deleting&&
-              task.id===a.id&&task.matterId===d.matter&&anchor&&anchor.matterId===d.matter,409,"原问题或权限已变化，请刷新事项");
-            const view={user:u.id,mine:accessNow.mine,writable:accessNow.writable,alignment:false,share:sh},feed=await readMatterFeed(store,employee.employeeId,p.ownerId,anchor,view,"timeline",1,undefined,d.event);
-            const card=feed&&"card" in feed?feed.card:undefined,action=card&&"decision" in card?card.decision:undefined;
-            check(feed?.matterId===d.matter&&card&&"task" in card&&card.task===task.id&&action&&action.binding===d.binding&&
+              task.id===a.id&&anchor&&(projected||task.matterId===d.matter&&anchor.matterId===d.matter),409,"原问题或权限已变化，请刷新事项");
+            const view={user:u.id,mine:accessNow.mine,writable:accessNow.writable,alignment:false,share:sh};
+            let card,matterId;
+            if(projected){
+              const dialog=accessNow.mine?p.chatSession:sh?.members.find(m=>m.userId===u.id)?.session;
+              const grant=dialog&&await historyPublicationGrant(store,employee.employeeId,p.ownerId,u.id,dialog);
+              const epoch=accessNow.mine?undefined:await store.object<string>("bot-history-grant",p.id+":"+u.id);
+              const attention=personalAttentionScope(p.id,p.ownerId,u.id,accessNow.mine,u.role,accessNow.writable,epoch,accessNow.member?.access);
+              const source=dialog&&grant?await readMatterConversationDecisions(store,employee.employeeId,p.ownerId,anchor,[task.id],{...view,dialog,grant,attention}):undefined;
+              matterId=source?.matterId;
+              card=source?.cards.find(c=>c.current&&c.kind==="decision"&&c.key===d.event);
+            }else{
+              const feed=await readMatterFeed(store,employee.employeeId,p.ownerId,anchor,view,"timeline",1,undefined,d.event);
+              matterId=feed?.matterId;card=feed&&"card" in feed?feed.card:undefined;
+            }
+            const action=card&&"decision" in card?card.decision:undefined;
+            check(matterId===d.matter&&card&&"task" in card&&card.task===task.id&&action&&action.binding===d.binding&&
               (action.mode==="answer"?a.action==="answer"&&task.status==="waiting":a.action==="approve"&&task.status==="approval"),409,"原问题或权限已变化，请刷新事项");
             if(a.action==="answer"&&task.waitingAssist?.allowCustom===false&&!a.assistChoice)
               check(task.waitingAssist.quickActions?.some(x=>x.reply===a.text),400,"请选择原问题中的选项");

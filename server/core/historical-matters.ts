@@ -13,7 +13,7 @@ import {isFinalDeliveryVersionStatus} from "../../shared/delivery-version-histor
 import {effectiveIntent,intentId,intentDetail} from "./matter-intent-projection";
 import {RETIRED_TASK_HISTORY,deliveryOwnerBinding,retiredContext} from "./retired-task-history";
 import {RSI_MATTER_GRANT,RSI_MATTER_WORK,rsiPresentationOrigin,validRsiGrant,validRsiMatterWork,type RsiMatterGrant,type RsiMatterWork} from "./rsi-matter";
-import {attentionToken,personalActiveMarks,personalMatterStates,setPersonalMatterMark,type AttentionScope,type AttentionRequest,type MatterAttention,type PersonalMatterMark} from "./matter-attention";
+import {attentionToken,decisionAttentionStamp,personalActiveMarks,personalMatterStates,setPersonalMatterMark,type AttentionScope,type AttentionRequest,type MatterAttention,type PersonalMatterMark} from "./matter-attention";
 export type ArchiveView={employee:string;owner:string;user:string;mine:boolean;alignment?:boolean;share?:BotShare;attention?:AttentionScope};
 type Item={id:string;anchor:string;title:string;tag?:string;createdAt?:number;historical?:true};
 type Activity="working"|"waiting"|"queued"|"quiet"|"unknown";
@@ -429,7 +429,36 @@ export class HistoryCatalog {
     }else if(record.scope.kind==="direct"&&t.actorSession)return;
    }else if(!await this.scoped(t))return;
   }
-  return {kind,task:t.id,title:cut(title(t)),stamp:eventDigest([item.id,t.id,kind,t.attentionSeq??0,t.revision??0,t.attentionApprovalId??null])};
+  return {kind,task:t.id,title:cut(title(t)),stamp:decisionAttentionStamp(item.id,t.id,kind,t.attentionSeq,t.revision,t.attentionApprovalId)};
+ }
+ /** The actual actor's private conversation, even for an old task or
+  * a dedicated RSI work edge. Do not derive authority from request text. */
+ async privateDecisionTask(anchor:string,id:string,dialog:string){
+  if(!this.v.attention?.writable||!dialog)return;
+  const t=await this.task(id),a=await this.byTask(anchor),item=t&&await this.item(t);
+  if(!t||!a||!item||a.anchor!==anchor||item.id!==a.id||taskCreator(t,this.v.owner)!==this.v.user||t.group||
+   t.attentionPrivateOwner&&t.attentionPrivateOwner!==this.v.user||
+   !(ordinary(t)||dedicated(t)&&t.rsiKind==="work"&&this.v.mine&&this.v.user===this.v.owner))return;
+  if(ordinary(t)){
+   const r=await this.reg(t);
+   if(r&&(r.scope.actorId!==this.v.user||r.scope.kind==="dm"&&r.scope.dialogId!==dialog||r.scope.kind==="group"))return;
+   if(t.actorSession&&t.actorSession!==dialog)return;
+  }
+  return {item,request:await this.ownRequest(t,item)};
+ }
+ /** Hydrate the bounded exact candidate metadata in batches. No worker
+  * state or unrelated task history is loaded to authorize recent replies. */
+ async privateDecisionTasks(anchor:string,ids:string[],dialog:string){
+  if(!this.v.attention?.writable||!dialog)return new Map<string,NonNullable<Awaited<ReturnType<HistoryCatalog["privateDecisionTask"]>>>>();
+  const unique=[...new Set(ids)],missing=unique.filter(id=>!this.cache.has(id));
+  for(let i=0;i<missing.length;i+=64){
+   const batch=missing.slice(i,i+64);
+   await this.hydrate(await this.store.all("SELECT id,employee,"+shape(this.store)+" AS doc FROM employee_tasks WHERE employee=? AND id IN ("+batch.map(()=>"?").join(",")+")",this.v.employee,...batch));
+   for(const id of batch)if(!this.cache.has(id))this.cache.set(id,undefined);
+  }
+  const authorized=new Map<string,NonNullable<Awaited<ReturnType<HistoryCatalog["privateDecisionTask"]>>>>();
+  for(const id of unique){const task=await this.privateDecisionTask(anchor,id,dialog);if(task)authorized.set(id,task);}
+  return authorized;
  }
  private async personalMarks(){
   const result=new Map<string,{item:Item;mark:PersonalMatterMark}>();if(!this.v.attention)return result;
@@ -961,7 +990,16 @@ export class HistoryCatalog {
    }
    where+=")";
   }
-  return {entry,base:"SELECT id,employee,created,seq,"+shape(this.store,false,true)+" AS doc,"+activeSql+" AS activity_active,"+atSql+" AS activity_at FROM employee_tasks WHERE employee=? "+where,args};
+  const from=" FROM employee_tasks WHERE employee=? "+where;
+  return {entry,base:"SELECT id,employee,created,seq,"+shape(this.store,false,true)+" AS doc,"+activeSql+" AS activity_active,"+atSql+" AS activity_at"+from,taskIds:"SELECT id"+from,args};
+ }
+ /** Recent notices and replies must not depend on the currently loaded
+  * activity page. Candidate IDs use the same matter/chain/RSI edge index;
+  * the caller still proves each exact actor and item before presenting it. */
+ async recentPrivateDecisions(anchor:string,dialog:string){
+  if(!this.v.attention?.writable||!dialog)return [];
+  const source=await this.activitySource(anchor);if(!source)return [];
+  return this.store.matterDecisionMessages(dialog,[],{sql:source.taskIds,args:[this.v.employee,...source.args]});
  }
  private async timelineActivityRecord(row:any,entry:Item):Promise<TimelineActivity|undefined>{
   const seq=Number(row.seq),at=Number(row.activity_at),t=this.cache.get(row.id);

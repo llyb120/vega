@@ -133,6 +133,7 @@ jobs:
           tests/matter-http.test.ts
           tests/matter-one-timeline.test.ts
           tests/matter-attention-http.test.ts
+          tests/matter-conversation-decisions-http.test.ts
           tests/matter-legacy-draft-http.test.ts
           tests/historical-matters.test.ts
           tests/matter-execution-records.test.ts
