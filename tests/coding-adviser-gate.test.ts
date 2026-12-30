@@ -305,6 +305,86 @@ test("a complete outer multi-section planner answer needs no confirmation round"
   } finally {await store.close();}
 });
 
+// Both forms mirror the reported ordinary new-work plan and its format repair,
+// with synthetic requirements. Neither should need a formatting retry.
+const submissionNotApplicablePlan=multiSectionPlan+"\n- **提交验收：** 不适用（用户未指定需核验的历史提交对象；本帧产生的 SHA 只作为交付正文记录，不作为对历史对象的核验项）。";
+const submissionNotApplicableRepair="实现方案\n复用 existingApi()，不新增平行实现。\n## 验收标准\n- 空输入与正常输出通过真实测试。\n- **提交验收**：不适用（本帧用户未指定需要核验的历史提交对象；本帧自身产生的 master / 功能分支 / `rsi` 合并提交只作为交付正文里记录的完整 40 位 SHA，由上面 `git rev-parse`、`rev-list --parents` 等 ref 等式与格式校验判真伪，不引入任何字面历史 SHA 常量作为通过条件）。";
+
+test("ordinary new-work submission not applicable: two real gate inputs accepted in one planner turn",async()=>{
+  for(const text of [submissionNotApplicablePlan,submissionNotApplicableRepair]){
+    const store=await Store.open(":memory:");
+    try {
+      const root=await store.newSession({taskId:"new-work",employeeId:"bot",asyncCoordinator:true,codingDesignV2:true});
+      const task:Task={id:"new-work",workSession:root.id,workKind:"coding",status:"running",text:"新增工作流并验证",
+        createdAt:1,profile:"lightweight",cwd:"/tmp",owner:{token:"",name:"fixture"}};
+      store.employeeTask=async()=>({task} as any);
+      const rounds:boolean[]=[];
+      const gate=new CodingAdviserGate(store,root,async(role,_q,_signal,repair)=>{
+        assert.equal(role,"planner");rounds.push(!!repair);
+        return {text,phaseSession:"same-planner"};
+      },new Redactor(),()=>true);
+      const accepted=await gate.consult(task,call("consult",{role:"planner",question:"制定实现方案"}),signal);
+      assert.equal(accepted.value.designRevision,1,JSON.stringify(accepted.value));
+      assert.deepEqual(rounds,[false]);
+      const design=await currentCodingDesign(store,root,task);
+      assert.equal(design?.approach,text);
+      assert.deepEqual(design?.criteria.map(c=>c.basis),["implementation"]);
+      assert.equal(await gate.before(task,[call("edit",{path:"src/workflow.ts"})],signal),undefined);
+      assert.deepEqual(rounds,[false]);
+    }finally{await store.close();}
+  }
+});
+
+test("ordinary submission not applicable: clear absence of historical objects in four common wordings",async()=>{
+  for(const note of ["不适用（没有历史提交）","不适用（无历史对象）","不适用（本次不涉及历史提交）","N/A (No historical commit to verify)"]){
+    const text="实现方案\n复用 existingApi()。\n## 验收标准\n入口返回 7。\n提交验收："+note;
+    const store=await Store.open(":memory:");
+    try {
+      const root=await store.newSession({taskId:"no-history",employeeId:"bot",asyncCoordinator:true,codingDesignV2:true});
+      const task:Task={id:"no-history",workSession:root.id,workKind:"coding",status:"running",text:"新增工作流并验证",
+        createdAt:1,profile:"lightweight",cwd:"/tmp",owner:{token:"",name:"fixture"}};
+      store.employeeTask=async()=>({task} as any);
+      const rounds:boolean[]=[];
+      const gate=new CodingAdviserGate(store,root,async(role,_q,_signal,repair)=>{
+        assert.equal(role,"planner");rounds.push(!!repair);return {text,phaseSession:"same-planner"};
+      },new Redactor(),()=>true);
+      const result=await gate.consult(task,call("consult",{role:"planner",question:"制定实现方案"}),signal);
+      assert.equal(result.value.designRevision,1,note+JSON.stringify(result.value));
+      assert.deepEqual(rounds,[false]);
+      assert.deepEqual((await currentCodingDesign(store,root,task))?.criteria.map(c=>c.basis),["implementation"]);
+      assert.equal(await gate.before(task,[call("edit",{path:"src/workflow.ts"})],signal),undefined);
+    }finally{await store.close();}
+  }
+});
+
+test("submission not applicable: mixed historical checks never authorize a real worker edit",async()=>{
+  const plan="实现方案\n复用 existingApi()。\n## 验收标准";
+  for(const text of [
+    plan+"\n入口返回 7。\n提交验收：不适用（但需要对历史提交 abc1234 做验收）",
+    plan+"\n入口返回 7。\n提交验收：不适用（但需对历史提交 "+"ab".repeat(20)+" 进行核验）",
+    plan+"\n1. 提交验收：不适用（仍须核验历史提交 abc1234）",
+    plan+"\n1. 提交验收：不适用（仅新增工作流）",
+  ]){
+    const store=await Store.open(":memory:");
+    try {
+      const root=await store.newSession({taskId:"mixed",employeeId:"bot",asyncCoordinator:true,codingDesignV2:true});
+      const task:Task={id:"mixed",workSession:root.id,workKind:"coding",status:"running",text:"新增工作流并验证",
+        createdAt:1,profile:"lightweight",cwd:"/tmp",owner:{token:"",name:"fixture"}};
+      store.employeeTask=async()=>({task} as any);
+      const rounds:boolean[]=[];
+      const gate=new CodingAdviserGate(store,root,async(role,_q,_signal,repair)=>{
+        assert.equal(role,"planner");rounds.push(!!repair);
+        return {text,phaseSession:"same-planner"};
+      },new Redactor(),()=>true);
+      const blocked=await gate.before(task,[call("edit",{path:"src/workflow.ts"})],signal);
+      assert.equal(blocked?.value.code,"coding_adviser_unavailable");
+      assert.equal(blocked?.value.executed,false);
+      assert.equal(await currentCodingDesign(store,root,task),undefined);
+      assert.deepEqual(rounds,[false,true]);
+    }finally{await store.close();}
+  }
+});
+
 test("multi-section parser requires explicit outer plan and observable acceptance; rejects decoys",()=>{
   const missing=[
     "## 现状核对\n已读文件\n## 实现方案\n## 验收标准\n测试结果为7",
@@ -374,7 +454,7 @@ test("same candidate confirmation may add non-decisive commentary, never a plan 
 });
 
 type Scenario="normal"|"recon"|"correct"|"invalid"|"outage"|"denied"|"decision";
-async function run(kind:"coding"|"general", missing=false, untagged=false, deviation=false, scenario:Scenario="normal", prose:boolean|"sections"|"preface"|"repaired"=false) {
+async function run(kind:"coding"|"general", missing=false, untagged=false, deviation=false, scenario:Scenario="normal", prose:boolean|"sections"|"preface"|"repaired"|"submission-na"=false) {
   const store = await Store.open(":memory:");
   const dir = await mkdtemp(join(tmpdir(),"vega-coding-gate-"));
   const engine = await Engine.create(store,new Catalog(store,new Subscriptions(store,"")), new Chrome(store,new ChromeBridge(),""));
@@ -419,6 +499,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
           assert(text,"planner should only need one repair and one confirmation");
           return {role:"assistant",text};
         }
+        if(prose==="submission-na")return {role:"assistant",text:submissionNotApplicablePlan};
         if(prose==="preface")return {role:"assistant",text:"已核对现有实现，本次不改接口。\n## 实现方案\n复用 existingApi()。\n验收标准：入口返回 7。"};
         return {role:"assistant",text:prose==="sections"?multiSectionPlan:prose?"实现方案\n复用 existingApi()，不新增平行实现。":designAnswer};
       }
@@ -558,6 +639,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
 test("worker entry: coding before write and before audit; general no advisers", async()=>{ await run("coding");await run("general"); });
 test("worker entry: unchanged recon never re-plans or writes, read resumes original scope through final verification",()=>run("coding",false,false,false,"recon"));
 test("worker entry: multi-section plan after real git clone and read permits write/readback/verifier without another format turn",()=>run("coding",false,false,false,"recon","sections"));
+test("worker entry: submission not applicable keeps regular plan, native write/readback and real verifier without a retry",()=>run("coding",false,false,false,"normal","submission-na"));
 test("worker accepts a prefaced plan in one round and still verifies the implementation",()=>run("coding",false,false,false,"normal","preface"));
 test("worker confirms the repaired candidate before writes and still corrects an implementation deviation",()=>run("coding",false,false,true,"normal","repaired"));
 test("mandatory planning, verification and audit work without dedicated role models", ()=>run("coding",true));
