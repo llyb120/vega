@@ -9,7 +9,7 @@ import { indexMatterStep, indexMatterIntent, indexMatterReport,indexMatterClarif
 import {TabStageLease,type TabTaskSeat} from "./tab-stage-lease";
 import {resolveCompletionReport,type CompletionReportSource} from "./completion-report-source";
 import {rsiTurnDecision,rsiNaturalDigest,rsiNaturalSource,rsiNaturalTurnKey,RSI_NATURAL_TURN,RSI_NATURAL_DECISION,type RsiNaturalAction,type RsiNaturalChoice,type RsiNaturalReceipt,type RsiNaturalStoredDecision,type RsiNaturalTarget,type RsiNaturalPreview} from "./rsi-natural-control";
-import { rsiControlToken, ownerRsiPresentation, recordRsiLastCheck } from "./rsi-status";
+import { rsiControlToken, ownerRsiPresentation, recordRsiLastCheck, rsiPausedWorkOffer } from "./rsi-status";
 import { registerRsiMatterGrant, bindRsiMatterWork, readRsiMatterGrant, bindStoppedRsiRegrant, currentStoppedRsiRegrant, freezeRsiOwnerStop, validRsiCadenceRevision, rsiCadenceTurnKey, RSI_MATTER_GRANT, type RsiMatterGrant, type RsiCadenceTurn } from "./rsi-matter";
 import { markHostDeliveryTail, modelDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { progressiveQueryEnabled, progressiveQueryProfile, activeQueryAssignment, type AdaptiveObservation, queryFrame, setQueryEffort, type QueryExecution, type QuerySource } from "./progressive-query";
@@ -2692,6 +2692,26 @@ export class Employee {
     recovery.reason=clip(`${recovery.reason||"服务中断"}\n${reason}`,2000);
     this.note(s,t,"progress","系统",t.queueReason);
     return true;
+  }
+  /** Explicit owner recovery of the exact held host gap, not a grant
+   * amendment or assent to any unverified report or external action. */
+  async continueRsiPausedWork(owner:string,planId:string,matterId:string,taskId:string,token:string){
+    return this.update(async s=>{
+      const t=s.tasks.find(x=>x.id===taskId),plan=s.tasks.find(x=>x.id===planId);
+      if(!t||!plan||s.ownerId!==owner||this.closed||this.deleting||this.resetting||this.isDraining()||this.stopping||this.root?.stopping||
+        this.busy.has(t.id)||this.isStoppingTask(t.id)||this.isStoppingTask(plan.id)||!await this.rsiOriginAllowed(plan,owner))return;
+      const offer=await rsiPausedWorkOffer(this.store,this.employeeId,owner,t,s,plan);
+      if(!offer||offer.matter!==matterId||offer.plan!==planId||offer.token!==token)return;
+      // Keep the authentic receipts and archived draft; the hold is not a
+      // shareable result. A new explicit human request gets a fresh bounded
+      // check budget, while the restart reconciliation budget stays spent.
+      delete t.reviewHold;delete t.reviewFailures;delete t.waitingAssist;
+      t.answer=reviewAnswer(t);delete t.reviewReminder;
+      addReviewReminder(t,"用户选择继续完成剩余工作，需求和授权未变。保留原稿与真实回执，先核对实际工作区、外部状态和未核实项，仅继续原授权内的剩余工作与补证。不得自动重放结果不明的外部操作，不得接受部分交付或跳过宿主验收。确需用户决定时提问。");
+      this.clearRecovery(t);clearTurnNudges(t);t.waiting="";t.status="queued";t.nextCheckAt=0;
+      this.note(s,t,"answer","用户",CONTINUE_DRAFT);
+      return {ok:true as const,status:t.status};
+    });
   }
   /** Read current persistent authority, including for a phase tool of the original session.
    * Already-dispatched external actions are not replayed or claimed to have been undone. */

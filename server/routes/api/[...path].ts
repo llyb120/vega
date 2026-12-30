@@ -1793,6 +1793,13 @@ export default defineEventHandler(async (event) => {
         check(answer,409,"选择已过期或原委托已变化，请重新说明。");
         return answer;
       }
+      if(path[2]==="rsi-continue-work"&&path.length===3&&method==="POST"){
+        check(access.mine&&access.writable&&user.id===base.ownerId,403,"只有当前 BOT 归属者可以续做原工作");
+        check(Object.keys(a).length===4&&typeof a.plan==="string"&&a.plan.length<=128&&typeof a.task==="string"&&a.task.length<=128&&typeof a.matter==="string"&&/^mt[0-9a-f]{32}$/.test(a.matter)&&typeof a.token==="string"&&/^[a-f0-9]{64}$/.test(a.token),400,"无效的原工作续做请求");
+        const result=await employee.continueRsiPausedWork(user.id,a.plan,a.matter,a.task,a.token);
+        check(result,409,"原工作或授权已变化，请刷新事项");
+        return result;
+      }
       if(path[2]==="rsi-control"&&path.length===3&&method==="POST"){
         check(access.mine&&access.writable&&user.id===base.ownerId,403,"只有当前 BOT 归属者可以控制持续委托");
         check(typeof a.plan==="string"&&a.plan.length<=128&&typeof a.matter==="string"&&/^mt[0-9a-f]{32}$/.test(a.matter)&&typeof a.token==="string"&&/^[a-f0-9]{64}$/.test(a.token)&&["pause","resume","stop"].includes(a.action),400,"无效的持续委托控制");

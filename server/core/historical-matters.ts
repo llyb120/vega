@@ -1,3 +1,4 @@
+import {rsiPausedWorkOffer} from "./rsi-status";
 // Read-only catalogue of original task records. Nothing in this module writes
 // membership or grants continuation, workspace, evidence, or RSI authority.
 import {createHash} from "node:crypto";
@@ -401,6 +402,12 @@ export class HistoryCatalog {
  private async ownRequest(t:Shape,item:Item):Promise<AttentionRequest|undefined>{
   if(!this.v.attention?.writable||taskCreator(t,this.v.owner)!==this.v.user||t.group||
    t.attentionPrivateOwner&&t.attentionPrivateOwner!==this.v.user||!(ordinary(t)||dedicated(t)&&t.rsiKind==="work"&&this.v.mine))return;
+  if(t.status==="review_paused"&&t.rsiKind==="work"&&this.v.mine&&this.v.user===this.v.owner){
+   const entry=await this.store.employeeTask(t.id);
+   const offer=entry?.employee===this.v.employee&&entry.task&&await rsiPausedWorkOffer(this.store,this.v.employee,this.v.owner,entry.task as Task);
+   if(offer&&offer.matter===item.id)return {kind:"resume",task:t.id,title:cut(title(t)),stamp:offer.token};
+   return;
+  }
   const kind=t.status==="waiting"&&t.humanInput?"input":t.status==="approval"&&t.humanApproval?"approval":undefined;
   if(!kind)return;
   if(ordinary(t)){
@@ -482,8 +489,12 @@ export class HistoryCatalog {
   const pending=new Set<string>(),attentionRequestIds:string[]=[],requests:{matter:string;request:AttentionRequest}[]=[];
   if(!this.v.attention?.writable)return {needsAttention:0,attentionRequestIds,requests};
   let cursor:string|undefined;
+  // Shared readers can never own an RSI worker; their existing index scan
+  // need not touch host-review pauses at all.
+  const filter=this.v.mine&&this.v.user===this.v.owner?
+   "AND active=1 AND status IN ('waiting','approval','review_paused')":"AND active=1 AND status IN ('waiting','approval')";
   for(;;){
-   const rows=await this.scan(cursor,"AND active=1 AND status IN ('waiting','approval')",[],64);
+   const rows=await this.scan(cursor,filter,[],64);
    for(const row of rows){
     const task=this.cache.get(row.id);
     if(!task||taskCreator(task,this.v.owner)!==this.v.user)continue;

@@ -113,7 +113,7 @@ test("personal matter reminders are not subscriptions: unresolved ownership are 
  const countAll=store.all.bind(store);
  const countMock=t.mock.method(store,"all",async(sql:string,...args:any[])=>{
   const rows=await countAll(sql,...args);
-  if(countHeld&&sql.includes("AND active=1 AND status IN ('waiting','approval')")){
+  if(countHeld&&sql.includes("AND active=1 AND status IN ('waiting','approval','review_paused')")){
    countHeld=false;countEntered();await countGate;
   }
   return rows;
