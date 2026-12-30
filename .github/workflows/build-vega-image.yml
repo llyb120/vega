@@ -200,7 +200,7 @@ jobs:
       group: deploy-8317
       cancel-in-progress: false
     runs-on: [self-hosted, linux, x64, vega]
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
