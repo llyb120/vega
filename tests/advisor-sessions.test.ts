@@ -810,7 +810,6 @@ test("V2 distinguishes preparation from downloads that write a source file", asy
       "tar -xzf .tmp/icons.tar.gz -C .tmp/extracted",
       'wget -q -O "$TMPDIR/spec.zip" "https://example.com/spec.zip"',
       "cd .tmp/icons && curl -sSLO https://example.com/a.png",
-      `git -C ${workDir} grep -n --recurse-submodules -E "OpinionsSources|DataMap"`,
       `git -C ${workDir} ls-tree HEAD`,
       `git -C ${workDir} worktree list`,
     ]) {
@@ -829,6 +828,10 @@ test("V2 distinguishes preparation from downloads that write a source file", asy
       assert.equal(await gate.before(t, [{id:"archive",name:"bash",arguments:{command}}],sig),undefined);
     }
     assert.equal(plans, 0);
+    const lookup = {id:"search", name:"bash", arguments:{ command:`git -C ${workDir} grep -n --recurse-submodules -E "OpinionsSources|DataMap"` }};
+    assert.equal((await gate.before(t,[lookup],sig))?.value.code, "coding_plan_ready");
+    assert.equal(await gate.before(t,[lookup],sig), undefined);
+    assert.equal(plans, 1);
     for (const unsafeCmd of [
       'curl -sSL -o src/app.ts "https://example.com/app.ts"',
       'cd .tmp/icons && curl -sSL -o ../../src/app.ts "https://example.com/app.ts"',
@@ -1088,9 +1091,9 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
         modelTextV1: true,
         advisorRolesFrozen: ["planner", "verifier"],
         phaseToolsFrozen: ["browser_agent", "ui_polish_agent"],
-        frozenSystem: "stale-v7-system-without-research-plan-rule",
+        frozenSystem: "stale-v8-system-without-research-plan-rule",
         frozenPrefixLayout: 1,
-        frozenSystemVersion: 7,
+        frozenSystemVersion: 8,
       });
       await emp.update((s) => {
         const t = emp.task(s, id);
@@ -1136,17 +1139,17 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
         assert.ok(mainTurns < 12);
         assert.ok(defs.some((d: any) => d.name === "consult"));
         if (mainTurns === 1) {
-          return {
-            role: "assistant",
-            model: model.selection,
-            calls: [
-              { id: "t1-read", name: "read", arguments: { path: targetFile } },
-              { id: "t1-plan", name: "task_progress", arguments: { message: "登记计划", plan: planSteps } },
-            ],
-          };
+          return {role:"assistant", calls:[{id:"source-probe",name:"read",arguments:{path:targetFile}}]};
         }
         if (mainTurns === 2) {
-          // Pure research report passes without planner!
+          assert.equal(rows.find(r=>r.callId==="source-probe")?.codingAdvice?.status, "planned");
+          return {role:"assistant",calls:[
+            {id:"t1-read",name:"read",arguments:{path:targetFile}},
+            {id:"t1-plan",name:"task_progress",arguments:{message:"登记计划",plan:planSteps}},
+          ]};
+        }
+        if (mainTurns === 3) {
+          assert.ok(rows.some(r=>r.callId==="t1-read" && r.text?.includes("2025-12-24")));
           return {
             role: "assistant",
             model: model.selection,
@@ -1164,35 +1167,13 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
             }],
           };
         }
-        if (mainTurns === 3) {
-          // Author the change plan in assistant text and attempt to publish via stepOutput.text BEFORE consulting planner -> MUST BE BLOCKED!
-          return {
-            role: "assistant",
-            model: model.selection,
-            text: changePlanBody,
-            calls: [{
-              id: "t3-plan-out",
-              name: "task_progress",
-              arguments: {
-                message: "尝试直接输出改动方案",
-                stepOutput: { step: 1, label: "详版改动方案", text: changePlanBody },
-              },
-            }],
-          };
-        }
         if (mainTurns === 4) {
-          const blockedOut = rows.findLast((r: any) => r.role === "tool" && r.name === "task_progress");
-          assert.ok(blockedOut?.codingGate && blockedOut.text?.includes("coding_plan_needed"), JSON.stringify(blockedOut));
-          const liveTask = (await emp.findTask(id))!;
-          assert.equal((liveTask.stepOutputs || []).filter((o: any) => o.label === "详版改动方案").length, 0, "blocked stepOutput must not be saved");
-          return {
-            role: "assistant",
-            model: model.selection,
-            calls: [{ id: "t4-consult", name: "consult", arguments: { role: "planner", question: "已确认 src/FilterBar.tsx 现状，请制定改动方案。" } }],
-          };
+          return {role:"assistant",model:model.selection,text:changePlanBody,calls:[
+            {id:"t4-progress",name:"task_progress",arguments:{message:"调研完成，整理方案。"}},
+          ]};
         }
         if (mainTurns === 5) {
-          // Now publish the change plan using stepOutput.ref pointing to the authored assistant message from Turn 3!
+          // Now publish the change plan using stepOutput.ref pointing to the authored assistant message from Turn 4!
           const authoredTurn = rows.find((r: any) => r.role === "assistant" && r.text === changePlanBody);
           assert.ok(authoredTurn?.seq, "found authored change plan message seq");
           return {
@@ -1259,9 +1240,9 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
 
       const upgradedSession = await store.session(preRoot.id);
       assert.equal(upgradedSession.frozenSystemVersion, FROZEN_SYSTEM_VERSION);
-      assert.doesNotMatch(observedSystems[0], /stale-v7-system/);
-      assert.match(observedSystems[0], /调研阶段只提交方案、不写代码，也要先规划/);
-      assert.match(observedSystems[0], /拉取仓库、检索、调研、构建、测试和提交已有改动本身无需规划/);
+      assert.doesNotMatch(observedSystems[0], /stale-v8-system/);
+      assert.match(observedSystems[0], /开始代码调研.*先单独调用 consult/);
+      assert.match(observedSystems[0], /单纯拉取仓库.*无需规划/);
       assert.ok(observedSystems.every((s) => s === observedSystems[0]), "upgraded frozenSystem stays byte-identical across subsequent turns");
     } finally {
       await engine.close();
@@ -1362,7 +1343,7 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
           return {
             role: "assistant",
             model: model.selection,
-            calls: [{ id: "po-m1", name: "read", arguments: { path: targetFile, _workKind: "general" } }],
+            calls: [{ id: "po-m1", name: "workspace_probe", arguments: { paths: [dir] } }],
           };
         }
         if (mainTurns === 2) {
@@ -1485,7 +1466,7 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
         mainTurns++;
         assert.ok(mainTurns < 10);
         if (mainTurns === 1) {
-          return { role: "assistant", model: model.selection, calls: [{ id: "u-m1", name: "read", arguments: { path: targetFile } }] };
+          return { role: "assistant", model: model.selection, calls: [{ id: "u-m1", name: "workspace_probe", arguments: { paths: [dir] } }] };
         }
         if (mainTurns === 2) {
           // Unplanned write of docs/export-change-plan.md -> blocked by coding_plan_needed!

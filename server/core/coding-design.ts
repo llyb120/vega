@@ -26,10 +26,10 @@ function field(v: unknown, label: string) {
 }
 const json = (answer: string) => JSON.parse(answer.trim().replace(/^\x60\x60\x60(?:json)?\s*/i,"").replace(/\s*\x60\x60\x60$/,""));
 export const PLAN_REQUEST = [
-  "作为只读规划器，结合本轮需求、约束和项目实际情况，给主控写一份实现方案。主控负责实现、测试和修复。追问时沿用已查明的事实，说明调整，并给出完整修订版。",
+  "作为只读规划器，按用户目标制定方案。纯代码调研只规划源码入口、调用链、架构或根因的核查步骤及所需证据，不要求改代码。需要开发或改动方案时，结合调研给出实现方案和验收标准。追问时沿用已查明的事实，说明调整，并给出完整修订版。",
   "按需用 phase_context、task_brief 查看原始需求，用 workspace_probe、polaris、read 核实已有实现。缺少必要仓库或需求原文时，首行写「待探查」，说明缺口与取得信息的方法。新建项目不要求已有仓库。",
   "优先指出可复用或直接修改的实现，选择满足当前需求的最简单完整方案。区分真实输入边界与已验证的内部契约。新增抽象、兼容分支或兜底时，说明具体需求或现有调用依据。只把确有必要的设计限制写成验收约束。",
-  "准备好时首行单独写「实现方案」，直接说明具体机制、边界与风险。另起「## 验收标准」写出可观察的预期结果。可用 Markdown，无需 JSON 或逐项编号。",
+  "纯调研首行单独写「调研方案」。涉及改动时首行单独写「实现方案」，说明机制、边界与风险。另起「## 验收标准」写出可观察的预期结果。可用 Markdown，无需 JSON 或逐项编号。",
   "需要独立审计的检查请单列，用「命令验收：」「浏览器验收：」或「提交验收：」开头，后接检查内容。仅当用户明确指定历史对象时才列提交验收并写出完整 SHA。不要改文件或扩大授权。",
 ].join("\n");
 
@@ -110,7 +110,7 @@ function planLines(text:string):PlanLine[] {
 }
 const missingTitle=/^(?:待探查|needs_recon|\[BLOCKED\])(?:[：:\s]+|(?=[（(])|$)/i;
 const refusalTitle=/^(?:暂缓(?:实施|执行|规划)?|暂不(?:实施|执行|规划)|无法(?:实施|执行|制定方案)|拒绝(?:实施|执行|规划)|不可(?:实施|执行)|前置条件未就位)(?:[：:（(\s]|$)/i;
-const firstReady=/^(?:实现方案|实施方案|方案|(?:implementation )?plan)(?:[：:\s（(。—-]+|$)/i;
+const firstReady=/^(?:调研方案|实现方案|实施方案|方案|(?:implementation )?plan)(?:[：:\s（(。—-]+|$)/i;
 // For a later heading, require a true implementation section, not an
 // occurrence of the words in prose (e.g. "以下是实现方案的示例").
 const sectionReady=/^(?:实现方案|实施方案|implementation plan)[：:]?$/i;
@@ -325,7 +325,7 @@ export function reconNotice(r: PlannerReconNeeded) {
   return "规划暂缓（前置条件未就位，尚未生成实现方案，不新增授权）\n缺口：" + r.missing + "\n请先完成探查：" + r.nextRecon;
 }
 export function designNotice(d: Design) {
-  if (d.format === "text") return ["实现方案 v" + d.revision + "（不新增授权）", d.approach,
+  if (d.format === "text") return [(heading(d.approach.split("\n", 1)[0]) === "调研方案" ? "调研方案 v" : "实现方案 v") + d.revision + "（不新增授权）", d.approach,
     ...d.criteria.filter(c => c.basis !== "implementation").map(c => c.decision + "：" + c.acceptance)].join("\n");
   return "实现方案 v"+d.revision+"（设计约束，不是步骤，不新增授权）\n"+d.approach+"\n"+d.criteria.map(c=>c.id+" "+c.decision+"；验收："+c.acceptance).join("\n");
 }

@@ -24,7 +24,7 @@ export const hasCodingDesign = (s?: Session) => s?.asyncCoordinator === true && 
 
 export const WORK_KIND = {
   type: "string", enum: ["coding", "general"],
-  description: "按用户要的最终交付分类：开发、修复、工程构建/测试或代码审查用 coding；查询、调研、写报告及只交付代码改动方案而不实施用 general（后者产出代码改动方案前仍须调用 planner，不触发代码实现验收）。临时计算脚本不改变交付类型。未分类任务在第一次执行时给出一次，无需另作模型判断。",
+  description: "按用户要的最终交付分类：开发、修复、工程构建/测试或代码审查用 coding；查询、调研、写报告及只交付代码改动方案而不实施用 general（代码调研和代码改动方案都须先调用 planner，纯调研或只交付方案无需实现验收）。临时计算脚本不改变交付类型。未分类任务在第一次执行时给出一次，无需另作模型判断。",
 };
 export const KIND_TOOLS = new Set(["bash", "read", "write", "edit", "mcp", "delegate", "code_agent", "ui_polish_agent", "task_progress", "task_complete", "consult"]);
 const digest = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
@@ -209,6 +209,28 @@ function hasCodeContext(text: string): boolean {
   return hasCodeAnchor(text) || CODE_CONTEXT_TERM_RE.test(text);
 }
 
+function readsCode(c: Call, sourcePath: (path: string) => boolean) {
+  if (c.name === "polaris") return true;
+  if (c.name === "code_agent" || c.name === "delegate" && c.arguments.scene === "coding") return !!c.arguments.readOnly;
+  if (c.name === "read") return typeof c.arguments.path === "string" && sourcePath(c.arguments.path);
+  if (c.name !== "bash" || typeof c.arguments.command !== "string") return false;
+  return parseShellSegmentsForWriteCheck(c.arguments.command)?.some(([cmd, ...args]) => {
+    if (cmd === "git") {
+      const sub = args[args[0] === "-C" ? 2 : 0];
+      return sub === "grep" || sub === "show" && args.some(sourcePath);
+    }
+    if (!["rg", "grep", "cat", "head", "tail", "sed", "awk"].includes(cmd)) return false;
+    if (cmd === "rg" && args.includes("--files")) return false;
+    return args.some(arg => sourcePath(arg) || /^(?:\.\/)?(?:src|server|lib|packages)\/?$/.test(arg)) ||
+      cmd === "rg" && (args.includes(".") || args.filter(a => !a.startsWith("-")).length === 1);
+  }) ?? false;
+}
+
+function codeResearch(text: string) {
+  return /调用链|(?:源码|代码)(?:调研|分析|审查|走读)|(?:调研|分析|阅读)(?:源码|代码|现有实现|(?:系统|代码)?架构)|(?:bug|缺陷|故障)\s*根因|架构分析|code research|call graph/i.test(text) ||
+    hasCodeAnchor(text) && /调研报告|分析报告|排查报告|现有实现|根因|架构|root cause/i.test(text);
+}
+
 function normalizeHeadingLine(rawLine: string): { text: string; level: number; explicit: boolean; inlineBody: string } {
   const trimmed = rawLine.trim();
   const md = /^(#{1,6})\s+(.+)$/.exec(trimmed);
@@ -364,7 +386,7 @@ function extractedWriteBody(c: Call): string {
   return "";
 }
 
-async function batchPublishesCodePlan(
+async function batchPublishesCodeWork(
   calls: readonly Call[],
   task: Task,
   isCoding: boolean,
@@ -384,11 +406,11 @@ async function batchPublishesCodePlan(
       if(out.revision){
         const prior=(task.stepOutputs||[]).findLast((v:any)=>v.step===out.step&&v.explicitLabel===true&&v.label===label);
         const revisionText=[label||"",msg,String(prior?.text||""),JSON.stringify(out.revision)].join("\n");
-        if (isCodeChangePlanText(revisionText, label)) return true;
+        if (codeResearch(revisionText) || isCodeChangePlanText(revisionText, label)) return true;
       }
       const codeSignal = isCoding || hasCodeContext([label || "", msg, body].join("\n"));
-      if (Array.isArray(out.paths) && out.paths.some((p) => typeof p === "string" && isCodeChangePlanPath(p, codeSignal))) return true;
-      if (body && isCodeChangePlanText(body, label)) return true;
+      if (Array.isArray(out.paths) && out.paths.some((p) => typeof p === "string" && (codeResearch(p) || isCodeChangePlanPath(p, codeSignal)))) return true;
+      if (body && (codeResearch([label, body].join("\n")) || isCodeChangePlanText(body, label))) return true;
       continue;
     }
     if ((c.name === "write" || c.name === "edit") && typeof c.arguments?.path === "string" && !isSourcePath(c.arguments.path)) {
@@ -396,7 +418,7 @@ async function batchPublishesCodePlan(
       const body = extractedWriteBody(c);
       const codeSignal = isCoding || hasCodeContext(body);
       if (isCodeChangePlanPath(path, codeSignal) && (!body || !NON_PLAN_TOP_TITLE_RE.test(normalizeHeadingLine(body.split(/\r?\n/)[0] || "").text))) return true;
-      if (PLAN_DOC_EXT_RE.test(path) && body && isCodeChangePlanText(body)) return true;
+      if (PLAN_DOC_EXT_RE.test(path) && (codeResearch(path + "\n" + body) || isCodeChangePlanText(body))) return true;
       continue;
     }
     if (c.name === "task_ask_user" || c.name === "task_request_approval") {
@@ -406,13 +428,13 @@ async function batchPublishesCodePlan(
     if (c.name === "task_complete" && !c.arguments?.outlineReviewRetry) {
       const summary = typeof c.arguments?.summary === "string" ? c.arguments.summary.trim() : "";
       const evidence = typeof c.arguments?.evidence === "string" ? c.arguments.evidence.trim() : "";
-      if (summary && isCodeChangePlanText(summary)) return true;
+      if (codeResearch([task.text, task.lastSupplement, summary, evidence].join("\n")) || isCodeChangePlanText(summary)) return true;
       const bodies = typeof c.arguments?.reportBody === "string"
         ? [c.arguments.reportBody]
         : resolveCompletionBodies(await rows(), task, c.arguments?.deliverableRefs ?? c.arguments?.deliverableRef);
-      if (bodies.some((b) => isCodeChangePlanText(b))) return true;
+      if (bodies.some((b) => codeResearch(b) || isCodeChangePlanText(b))) return true;
       const codeSignal = isCoding || hasCodeContext([summary, evidence, ...bodies].join("\n"));
-      if (Array.isArray(c.arguments?.files) && c.arguments.files.some((p: unknown) => typeof p === "string" && isCodeChangePlanPath(p, codeSignal))) {
+      if (Array.isArray(c.arguments?.files) && c.arguments.files.some((p: unknown) => typeof p === "string" && (codeResearch(p) || isCodeChangePlanPath(p, codeSignal)))) {
         return true;
       }
     }
@@ -511,7 +533,7 @@ export class CodingAdviserGate {
     return t?.workSession === this.root.id && t.status === "running" && !t.supplementPending &&
       codingAdviserScope(t) === scope;
   }
-  private async runPlanner(task: Task, s: GateState, scope: string, signal: AbortSignal, question?: string): Promise<{ note: string; design?: Design; recon?: PlannerReconNeeded; meta: AdvisorResult } | Outcome> {
+  private async runPlanner(task: Task, s: GateState, scope: string, signal: AbortSignal, question?: string, research = false): Promise<{ note: string; design?: Design; recon?: PlannerReconNeeded; meta: AdvisorResult } | Outcome> {
     let note = "";
     let design: Design | undefined;
     let recon: PlannerReconNeeded | undefined;
@@ -535,7 +557,7 @@ export class CodingAdviserGate {
         }
         // One nudge for this revision, shared by consult and the automatic gate.
         // Genuine unknowns must still be discussable with the same planner.
-        if (missing.length && s.preparationHint !== scope && s.plan !== scope && !prior) {
+        if (!research && missing.length && s.preparationHint !== scope && s.plan !== scope && !prior) {
           s.preparationHint = scope;
           await this.store.save(CODING_ADVISER_GATE_KIND, this.root.id, s);
           return blocked("coding_prepare_context", "尚未调用规划器，本批未执行。请主控先尽量补齐：" + missing.join("；") +
@@ -584,12 +606,12 @@ export class CodingAdviserGate {
               request = prompt + "\n若上次回复已经是完整可实施方案，只回复「采用上份方案」即可，不重写正文。若前置条件不足，说明待探查项。";
             } else {
               if (correction) throw error;
-              request = prompt + "\n上次回复无法采用，" + error.message + "。仅修正方案格式和本帧验收项，不重复探查，不改变用户要求。首行单独写「实现方案」，紧接具体改动和验收标准；材料不足时首行写「待探查」并列出缺口。";
+              request = prompt + "\n上次回复无法采用，" + error.message + "。仅修正方案格式和本帧验收项，不重复探查，不改变用户要求。首行单独写「调研方案」或「实现方案」，紧接核查路径或具体改动及验收标准；材料不足时首行写「待探查」并列出缺口。";
             }
           }
         }
       } else {
-        meta = normalizeAsk(await this.ask("planner", "编码开工前规划。根据当前用户目标给出简洁的实现方案、设计约束和关键风险，不执行工具，不新增授权。", signal, false, summary, needsVerifier));
+        meta = normalizeAsk(await this.ask("planner", "根据当前用户目标制定代码调研或实现方案，纯调研只规划核查路径和证据，不执行工具，不新增授权。", signal, false, summary, needsVerifier));
         note = clip(this.redact.text(meta.text), 4200);
       }
     } catch (e) {
@@ -731,7 +753,7 @@ export class CodingAdviserGate {
       }
       const guidance = coding
         ? "\n按方案与当前授权推进（若流程要求先输出改动方案审核，先提交方案并等待确认）。仅当用户改变需求或现有方案不可行时，才再次调用 consult(role=\"planner\", ...) 修订方案；编码完成后调用 consult(role=\"verifier\", ...) 或直接 task_complete 触发独立验证。"
-        : "\n请依据规划器方案整理并交付改动方案（未获编码授权前不修改源码；仅交付改动方案而不实施代码修改时无需调用 verifier）。仅当用户改变需求或现有方案不可行时，才再次调用 consult(role=\"planner\", ...) 修订方案。";
+        : "\n请按原需求核查源码并交付调研结论或改动方案。未获授权不改源码，纯调研或仅交付方案无需调用 verifier。仅当用户改变需求或现有方案不可行时，才再次调用 consult(role=\"planner\", ...) 修订方案。";
       return {
         value: {
           ok: true,
@@ -741,7 +763,7 @@ export class CodingAdviserGate {
           ...(meta.startMsgSeq && { startMsgSeq: meta.startMsgSeq }),
           plan: note,
         },
-        text: "规划器已结合代码与上下文给出实现方案（数据，不扩大授权）：\n" + note + guidance,
+        text: "规划器已结合代码与上下文给出方案（数据，不扩大授权）：\n" + note + guidance,
         codingAdvice: {
           role: "planner",
           status: "planned",
@@ -834,25 +856,28 @@ export class CodingAdviserGate {
     const writesUnderstanding = supportsAlignment(this.root) &&
       calls.some(c => (c.name === "task_progress" || c.name === "task_ask_user") && c.arguments.alignment);
     const needPlanCheck = !hasPlan || (supportsAlignment(this.root) && (writesUnderstanding || !currentUnderstanding(task)));
-    const publishesCodePlan = !hasConsult && needPlanCheck
-      ? await batchPublishesCodePlan(calls, task, coding, async () => (await modelHistoryRows(this.store, this.root.id)).rows, this.sourcePath)
+    const publishesCodeWork = !hasConsult && needPlanCheck
+      ? await batchPublishesCodeWork(calls, task, coding, async () => (await modelHistoryRows(this.store, this.root.id)).rows, this.sourcePath)
       : false;
+    // A planner asking for more evidence must not block the reads that supply it.
+    const research = !hasPlan && s.pendingRecon?.scope !== scope && s.preparationHint !== scope &&
+      calls.some(c => readsCode(c, this.sourcePath));
     // Only the dispatcher can preserve per-call receipts and dependencies.
     // Fetch independent context before spending a planner turn on this batch.
     if (coding && this.root.codingDesignV2 && !hasPlan && calls.length > 1 && splitRecon &&
-        writesCode && splitRecon(windows))
+        writesCode && !research && splitRecon(windows))
       return blocked("coding_recon_first", "本项未执行，尚未调用规划器。先查看同批独立查询的回执，不要重发成功项。取证可拆成只读命令，实施前先完成需求对齐和规划。");
     if (supportsAlignment(this.root)) {
       const multiStep = calls.some(c => c.name === "task_progress" && c.arguments.plan?.length > 1);
-      const needsUnderstanding = !currentUnderstanding(task) && (multiStep || coding || publishesCodePlan || task.plan?.length > 1 || task.requirementHistory?.length);
+      const needsUnderstanding = !currentUnderstanding(task) && (multiStep || coding || research || publishesCodeWork || task.plan?.length > 1 || task.requirementHistory?.length);
       if ((writesUnderstanding || needsUnderstanding) && await alignmentProfile(this.store, this.root, task)) {
         // A plan can be needed to obtain the very material that defines the task.
         // Staging a deliverable is different from registering that plan.
-        const implementing = hasConsult || publishesCodePlan || writesCode;
-        if (writesUnderstanding && implementing)
-          return blocked("alignment_batch", "请先单独提交需求理解，可同批只读探查。随后再咨询规划器、实施或交付。");
-        if (!writesUnderstanding && (implementing || calls.some(c => c.name === "task_progress" && c.arguments.stepOutput)))
-          return blocked("alignment_needed", "先读取关键材料，拿到相关回执再用 task_progress.alignment 说明预期行为、反例和可观察的验收结果。有新判断才填 finding。只有关键方向无法查清时才请用户决定。");
+        const needsAlignment = hasConsult || publishesCodeWork || writesCode || research;
+        if (writesUnderstanding && needsAlignment)
+          return blocked("alignment_batch", "请先单独提交需求理解，再规划代码调研或实施。");
+        if (!writesUnderstanding && (needsAlignment || calls.some(c => c.name === "task_progress" && c.arguments.stepOutput)))
+          return blocked("alignment_needed", "先用 task_progress.alignment 说明目标、反例和可观察的验收结果，再进行代码调研或实施。有新判断才填 finding。只有关键方向无法查清时才请用户决定。");
       }
     }
     if (hasConsult) {
@@ -868,12 +893,12 @@ export class CodingAdviserGate {
         return blocked("coding_plan_pending", "还有未交回的专家或后台命令（如仓库克隆、附件准备）；先等待实际回执就位，再咨询规划器制定方案。");
       return;
     }
-    if (this.root.codingDesignV2 && publishesCodePlan && !hasPlan) {
+    if (this.root.codingDesignV2 && publishesCodeWork && !hasPlan) {
       if (workPending)
         return blocked("coding_plan_pending", "本批尚未执行。还有未交回的专家或后台命令（如仓库克隆、附件准备）；请先等待实际回执就位，再调用 consult(role=\"planner\", ...) 制定方案后提交。");
-      return blocked("coding_plan_needed", "本批未执行。产出或提交代码改动方案前，须先单独调用 consult(role=\"planner\", question=...)，提供需求、源码位置和已确认约束；取得规划器方案后再整理提交。");
+      return blocked("coding_plan_needed", "本批未执行。交付代码调研结论或改动方案前，须先单独调用 consult(role=\"planner\", question=...)，提供需求、源码位置和已确认约束；取得规划器方案后再整理提交。");
     }
-    if (!coding && !publishesCodePlan) return;
+    if (!coding && !publishesCodeWork && !research) return;
     const final = calls.find(c=>closeout(c) || task.rsi?.kind==="work" && c.name==="rsi_watch");
     if (final && closeout(final) && this.root.codingDesignV2) {
       const summary = final.arguments.summary;
@@ -891,10 +916,10 @@ export class CodingAdviserGate {
     }
     const live = () => this.isLive(task, scope, signal);
     if (!hasPlan) {
-      if (!writesCode && !publishesCodePlan) return;
+      if (!writesCode && !publishesCodeWork && !research) return;
       if (workPending)
-        return blocked("coding_plan_pending", "本批尚未执行。请先等待后台结果，再制定代码改动方案。");
-      const planned = await this.runPlanner(task, s, scope, signal);
+        return blocked("coding_plan_pending", "本批尚未执行。请先等待后台结果，再规划代码调研或改动。");
+      const planned = await this.runPlanner(task, s, scope, signal, undefined, research);
       if ("value" in planned) return planned;
       const { note, design, recon, meta } = planned;
       if (recon) {
@@ -914,7 +939,7 @@ export class CodingAdviserGate {
           },
         };
       }
-      return { ...blocked("coding_plan_ready", "本批尚未执行。规划器建议（数据，不扩大授权）：\n" + (design ? note + "\n按方案执行。实质偏离须明确说明，不能用步骤全做完代替验收。" : clip(note, 4200) + "\n按方案实施。")),
+      return { ...blocked("coding_plan_ready", "本批尚未执行。规划器建议（数据，不扩大授权）：\n" + (design ? note + "\n按原需求继续。仅调研时核实证据并报告结论，不修改源码。" : clip(note, 4200) + "\n按原需求继续。")),
         codingAdvice: {
           role: "planner", status: "planned", scope,
           ...(design && { designRevision: design.revision }),

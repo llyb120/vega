@@ -650,14 +650,14 @@ test("worker executes two independent MCP queries once before planning, retainin
   } finally { await engine.close();await store.close();await rm(dir,{recursive:true,force:true}); }
 });
 
-test("only code writes wait for pending planner context", async () => {
+test("code reads and writes wait for pending planner context", async () => {
   const store = await Store.open(":memory:");
   try {
     const root = await store.newSession({taskId:"a", employeeId:"b", asyncCoordinator:true, codingDesignV2:true});
     const t: Task = {id:"a", workSession:root.id, workKind:"coding", status:"running", text:"修复仓库",
       createdAt:1, profile:"coding", cwd:"/tmp", owner:{token:"",name:"fixture"}};
     store.employeeTask = async () => ({task:t} as any);
-    const gate = new CodingAdviserGate(store,root,async () => assert.fail("unexpected planner"),new Redactor(),()=>true);
+    const gate = new CodingAdviserGate(store,root,async () => assert.fail("unexpected planner"),new Redactor(),p=>p.startsWith("src/"));
     const bash = (command: string) => call("bash", {command});
     const env = bash("echo '=== env mirror/proxy vars:'; env | grep -iE 'mirror|ghproxy|kkgithub|fastgit|gh-proxy' || echo NONE");
     const dirs = bash("ls -la /workspace 2>&1 | head -20; echo '=== root-level config:'; ls -la / 2>/dev/null | head -25; echo '=== pip/npm mirrors:'; pip config list; npm config get registry");
@@ -668,6 +668,7 @@ test("only code writes wait for pending planner context", async () => {
     });
     assert.equal(await pending([env,dirs]),undefined);
     assert.equal(await pending([env,dirs,build]),undefined);
+    assert.equal((await pending([call("read",{path:"src/a.ts"})]))?.value.code,"coding_plan_pending");
     assert.equal((await pending([env,dirs,call("edit",{path:"src/a.ts"})]))?.value.code,"coding_recon_first");
     assert.deepEqual([...independentRecon([env,dirs,build],false,{})],[env,dirs]);
     for (const command of ["npm config set registry example", "pip config set global.index-url example",
@@ -723,6 +724,7 @@ test("pending recon keeps terminal clone failure, duplicate consults and a gate 
     assert.equal((await consult("放行")).value.code,"coding_plan_needs_recon");
     assert.equal(rounds,2); assert.equal(await currentCodingDesign(store,root,task),undefined);
     const r=call("read",{path:join(dir,"src.ts")});
+    assert.equal(await before(r),undefined,"planner-requested reads must remain available");
     const receipt=async()=>{await store.append(root.id,{role:"assistant",calls:[r]});
       await store.append(root.id,{role:"tool",name:"read",callId:r.id,text:"1|export const entry = 1;"})};
     await receipt();
@@ -1213,7 +1215,7 @@ test("ui_polish decouples from planner/verifier, preserves coding main proofs, i
   }
 });
 
-test("research-phase code change plans require planner across stepOutput/ref/file/review/complete without blocking pure research or non-code plans", async () => {
+test("research-phase code change plans require planner across stepOutput/ref/file/review/complete without blocking non-code research or business plans", async () => {
   const store = await Store.open(":memory:");
   const repoDir = tmpdir();
   try {
@@ -1247,12 +1249,11 @@ test("research-phase code change plans require planner across stepOutput/ref/fil
     }, new Redactor(), (p) => /\.(?:ts|tsx)$/.test(p));
 
     const gate = makeGate();
-    // 1. Pure research probes, plan registration, alignment, pure research reports (even mentioning existing implementation),
-    //    pure test cases, clarification asks, and task_wait must NOT trigger or require planner.
+    // Business research, test cases and progress are independent of code research.
     assert.equal(await gate.before(task, [call("task_progress", {
       message: "更正测试报告", stepOutput: { step: 2, label: "测试报告", revision: { text: "修正测试时间" } },
     })], signal), undefined);
-    assert.equal(await gate.before(task, [call("read", { path: join(repoDir, "src/FilterBar/index.tsx") })], signal), undefined);
+    assert.equal(await gate.before(task, [call("read", { path: join(repoDir, "requirements.md") })], signal), undefined);
     assert.equal(await gate.before(task, [call("task_progress", {
       message: "登记计划，下一步输出改动方案。",
       plan: task.plan,
@@ -1261,14 +1262,14 @@ test("research-phase code change plans require planner across stepOutput/ref/fil
       message: "记录需求理解",
       alignment: { goal: "放开日期下限", counterexample: "跨度超 1 年未限制", acceptance: "- **下限** 2024-10-11 可选" },
     })], signal), undefined);
-    assert.equal(await gate.before(task, [call("task_progress", {
+    assert.equal((await gate.before(task, [call("task_progress", {
       message: "交付调研报告",
       stepOutput: {
         step: 2,
         label: "详版调研报告",
         text: "# 详版调研报告\n\n## 一、现状实测\n页面日期下限为 1 年前。\n\n## 二、现有实现方案分析\n`src/FilterBar/index.tsx` 第 85 行 `isDateValid()` 通过 `subtract(1, 'year')` 限制下限。",
       },
-    })], signal), undefined);
+    })], signal))?.value.code, "coding_plan_needed");
     assert.equal(await gate.before(task, [call("task_progress", {
       message: "交付测试用例",
       stepOutput: {
@@ -1620,7 +1621,7 @@ test("planner recovers a first confirmable correction only in its original sessi
  }finally{await store.close();}
 });
 
-test("V2 skips planning for checkout, queries and builds, then plans once for an explicit source write",async()=>{
+test("V2 skips checkout and builds, then plans once for source research through implementation",async()=>{
   const store=await Store.open(":memory:");
   try{
     const root=await store.newSession({taskId:"w",employeeId:"bot",asyncCoordinator:true,codingAdvisersV1:true,codingDesignV2:true});
@@ -1641,20 +1642,51 @@ test("V2 skips planning for checkout, queries and builds, then plans once for an
     ])assert.equal(await g.before(task,commands.map(bash),signal),undefined,commands.join(", "));
     assert.deepEqual(roles,[]);
     for (const command of [
-      "git pull --ff-only", "npm test", "npm run build", "git commit -m fix",
+      "rg --files src", "git pull --ff-only", "npm test", "npm run build", "git commit -m fix",
       "timeout 120 git ls-remote origin > out", "git clone origin repo 2>&1 | tail -15",
+      "echo 'x > src/app.ts'", "custom-tool src/app.ts",
+    ]) assert.equal(await g.before(task,[bash(command)],signal),undefined,command);
+    assert.equal(await g.before(task,[call("write",{path:"notes.md",content:"排查记录"})],signal),undefined);
+    assert.deepEqual(roles,[]);
+    const queries = [
+      `rg -n "deliveredRuns" -g '!node_modules' -g '!dist' . | head -40`,
       `rg -n '"done"' server/core/employee.ts | awk -F: '$1>6600 && $1<9400' | head -40`,
       `cd repo || exit 1\nrg -n "syncTemplateFromChild" server/core/employee.ts | awk -F: '$1>13400'`,
       `git log -1; git branch -a; git status --porcelain | head -5
 echo "=== sync call sites >13400 ==="
 rg -n "syncTemplateFromChild" server/core/employee.ts | awk -F: '$1>13400'`,
-      "echo 'x > src/app.ts'", "custom-tool src/app.ts",
-    ]) assert.equal(await g.before(task,[bash(command)],signal),undefined,command);
-    assert.equal(await g.before(task,[call("write",{path:"notes.md",content:"排查记录"})],signal),undefined);
-    assert.deepEqual(roles,[]);
-    const batch = [bash("git --version"),bash("echo text > src.ts")];
-    assert.equal((await g.before(task,batch,signal))?.value.code,"coding_plan_ready");
-    assert.equal(await g.before(task,batch,signal),undefined);
+    ];
+    assert.equal((await g.before(task,[bash(queries[0])],signal))?.value.code,"coding_plan_ready");
+    for (const command of queries) assert.equal(await g.before(task,[bash(command)],signal),undefined);
+    assert.equal(await g.before(task,[bash("git --version"),bash("echo text > src.ts")],signal),undefined);
     assert.deepEqual(roles,["planner"]);
   }finally{await store.close();}
+});
+
+test("read-only code research plans once, including call chains, architecture and root cause reports", async () => {
+  const store = await Store.open(":memory:");
+  try {
+    for (const probe of [call("read", {path:"src/jobs.ts"}), call("polaris",{task:"查调用链"}), call("bash",{command:"rg -n runJob src"})]) {
+      const root = await store.newSession({taskId:"a",employeeId:"e",asyncCoordinator:true,codingDesignV2:true});
+      const task: Task = {id:"a",workSession:root.id,workKind:"general",status:"running",text:"阅读仓库源码，分析架构并排查 Bug 根因",
+        createdAt:1,profile:"lightweight",cwd:"/repo",owner:{token:"",name:"fixture"}};
+      store.employeeTask = async () => ({task} as any);
+      const roles: string[] = [];
+      const make = () => new CodingAdviserGate(store,root,async (role,q,_signal,_repair,_summary,verify) => {
+        roles.push(role);
+        assert.equal(verify,false);
+        assert.match(q,/纯代码调研/);
+        return "调研方案\n从 jobs.ts 的 runJob 追踪调用方，核实失败路径。\n## 验收标准\n给出调用链及触发问题的源码位置。";
+      },new Redactor(),p=>p.endsWith(".ts"));
+      const gate=make();
+      const report = call("task_complete",{summary:"已分析现有实现",evidence:"src/jobs.ts 调用链"});
+      assert.equal((await gate.before(task,[report],signal))?.value.code,"coding_plan_needed");
+      const plan = await gate.before(task,[probe],signal);
+      assert.equal(plan?.value.code,"coding_plan_ready");
+      assert.match(plan?.value.reason,/调研方案 v1/);
+      assert.equal(await make().before(task,[probe],signal),undefined);
+      assert.equal(await make().before(task,[report],signal),undefined);
+      assert.deepEqual(roles,["planner"]);
+    }
+  } finally { await store.close(); }
 });
