@@ -129,7 +129,7 @@ function plainLine(line:string) {
 // never turns a real historical check into an inapplicable one.
 const producedRef = "(?:`[a-z0-9._/-]+`|[a-z0-9][a-z0-9._/-]*|(?:功能|主|目标|工作|开发|实验|交付|当前)分支)";
 const recordedDeliverySha = new RegExp(
-  `^(?:本帧|本次|此次|当前)(?:自身|本身|新)?产生的\\s*(?:SHA|(?:${producedRef})(?:\\s*\\/\\s*${producedRef})*\\s*(?:合并|新)?提交)\\s*(?:仅|只)(?:作为|用作|用于)\\s*(?:交付(?:正文|报告)?(?:记录|说明)|交付(?:正文|报告)(?:中|里)(?:记录|列出)的(?:完整\\s*(?:40|64)\\s*位\\s*)?(?:提交\\s*)?SHA)$`,"i");
+  `^(?:本帧|本次|此次|当前)(?:自身|本身|新)?产生的\\s*(?:SHA|(?:${producedRef})(?:\\s+\\/\\s+${producedRef})*\\s*(?:合并|新)?提交)\\s*(?:仅|只)(?:作为|用作|用于)\\s*(?:交付(?:正文|报告)?(?:记录|说明)|交付(?:正文|报告)(?:中|里)(?:记录|列出)的(?:完整\\s*(?:40|64)\\s*位\\s*)?(?:提交\\s*)?SHA)$`,"i");
 const refObservation = "`(?:git\\s+)?(?:rev-parse|rev-list|show-ref|merge-base)(?:\\s+[-\\w./]+)*`";
 const dynamicRefProof = new RegExp(
   `^由(?:上面|上述|前面|前述)\\s*${refObservation}(?:[、与和及]\\s*${refObservation})*\\s*(?:等\\s*)?ref\\s*(?:等式与格式校验|等式校验|格式校验)(?:判真伪|验证|核实|判定)$`,"i");

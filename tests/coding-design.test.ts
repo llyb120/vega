@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -253,6 +254,23 @@ for(const [index,explanation] of [
     assert.throws(()=>parsePlannerOutput(plan+"\n提交验收："+note,1),/完整提交 SHA/);
   });
 }
+
+test("malformed slash-heavy submission status cannot stall the planner parser",()=>{
+  // Run the actual parser in a killable child so a regression to the old
+  // ambiguous nested slash matcher cannot hang the formal test suite.
+  const moduleUrl=new URL("../server/core/coding-design.ts",import.meta.url).href;
+  const script=`import assert from "node:assert/strict";
+import { parsePlannerOutput } from ${JSON.stringify(moduleUrl)};
+const plan="实现方案\\n新增工作流。\\n## 验收标准\\n入口返回 7。";
+const bad=plan+"\\n提交验收：不适用（本帧产生的 "+"a/".repeat(10000)+"z提交错误）";
+assert.throws(()=>parsePlannerOutput(bad,1),/完整提交 SHA/);
+const ok=parsePlannerOutput(plan+"\\n提交验收：不适用（本帧自身产生的 feature/a/b 合并提交只作为交付正文里记录的完整 40 位 SHA）",1);
+assert(ok.kind==="design");assert.deepEqual(ok.design.criteria.map(c=>c.basis),["implementation"]);
+console.log("bounded actual parser and internal branch slash preserved");`;
+  const child=spawnSync(process.execPath,["--import","tsx","--input-type=module","-e",script],{timeout:20000,encoding:"utf8"});
+  assert.ifError(child.error);assert.equal(child.status,0,child.stderr);
+  assert.match(child.stdout,/bounded actual parser/);
+});
 
 test("protocol errors preserve real criteria and categories without echoing arbitrary model output", async()=>{
   const d=parseDesign(JSON.stringify({approach:"A",criteria:[{decision:"one",acceptance:"mechanism"},{decision:"two",acceptance:"run check",basis:"verification"}]}),1);
