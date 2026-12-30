@@ -25,6 +25,7 @@ test("original decision questions render explicit comparison tables and remain k
     import TaskAssistCard from "../web/src/TaskAssistCard.vue";
     import TaskDetail from "../web/src/TaskDetail.vue";
     import MatterDecisionActions from "../web/src/MatterDecisionActions.vue";
+    import {foldChatVersionCards,chatVersionPeer} from "../shared/chat-version-cards";
     import "../web/src/style.css";
     const out=document.getElementById("result");
     const check=(v,m)=>{if(!v)throw Error(m)};
@@ -78,6 +79,31 @@ test("original decision questions render explicit comparison tables and remain k
       await mount(ChatMessage,{...chatProps,message:{...chatProps.message,text:standard}});
       await tableCheck("chat-standard");
       check(!document.querySelector(".chat-report-toggle"),"standard comparison must not fold");
+      // The gray original "需要你处理" bubble has no active assist
+      // card, including after the task is answered. Its immutable notice
+      // type, not the current task state, enables the comparison parser.
+      const gray={...chatProps.message,text:"**需要你处理**\\n\\n"+question};
+      const noChoice={...choice,waitingAssist:undefined};
+      await mount(ChatMessage,{...chatProps,message:gray,tasks:[noChoice],canAnswer:false});
+      await tableCheck("gray-live");check(!document.querySelector(".assist-option")&&document.querySelector("#app").innerText.includes("需要你处理"),"actual gray pending notice visible without assist controls");
+      await mount(ChatMessage,{...chatProps,message:gray,tasks:[{...noChoice,status:"done"}],taskStatus:{[choice.id]:"done"},canAnswer:false});
+      await tableCheck("gray-settled");check(!document.querySelector(".assist-option"),"settled gray notice remains readable without new controls");
+      // Actual folded version rows for a question registered by alignment:
+      // preserve per-source notice type even while selecting older versions.
+      const older={...gray,seq:16,taskNoticeId:"notice-3",decisionSeq:3,requirementNoticeVersion:{family:"same-requirement",id:"question-3",number:3}};
+      const latest={...gray,requirementNoticeVersion:{family:"same-requirement",id:"question-4",number:4}};
+      const folded=foldChatVersionCards([{...latest,chatVersionPeers:[chatVersionPeer(older),chatVersionPeer(latest)]}])[0];
+      check(folded.chatVersionCard?.kind==="requirement","real requirement version projection");
+      await mount(ChatMessage,{...chatProps,message:folded,tasks:[noChoice],canAnswer:false});
+      await tableCheck("gray-version-live");check(!document.querySelector(".assist-option"),"versioned gray original has no assist");
+      await mount(ChatMessage,{...chatProps,message:folded,tasks:[{...noChoice,status:"done"}],taskStatus:{[choice.id]:"done"},canAnswer:false});
+      await tableCheck("gray-version-settled");
+      const prev=document.querySelector('[aria-label="上一版"]');check(prev&&!prev.disabled,"older original exact version accessible");prev.click();
+      await wait(()=>document.querySelector(".chat-version-card")?.dataset.versionId==="question-3","select original version");
+      await tableCheck("gray-version-old");check(!document.querySelector(".assist-option"),"old version cannot answer a new question");
+      const progress={...latest,seq:18,delivery:false,progress:true,requirementNoticeVersion:{family:"progress",id:"progress-4",number:4,text:question}};
+      await mount(ChatMessage,{...chatProps,message:foldChatVersionCards([progress])[0],canAnswer:false});
+      check(!table(),"ordinary versioned understanding still treats separator-less pipe text literally");
       const directCalls=[],card={text:question,task:choice.id,key:"fixture-event",decision:{binding:"fixture-binding",mode:"answer",task:choice}};
       await mount(MatterDecisionActions,{card,showQuestion:true,onDecide:(c,a,p)=>directCalls.push([c,a,p])});
       await tableCheck("matter");

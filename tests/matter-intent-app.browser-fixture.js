@@ -424,10 +424,18 @@ async function choose(id){
       binding?.matter===matter&&binding.anchor===task&&binding.event===source.event&&binding.binding===source.card.decision.binding&&checkPayload(body),"one POST carries the actual exact original event, authorization binding and choice");
     check(location.href===url,"answer must not open another task/record route");
     await wait(()=>entry(matter).dataset.attention!=="human"&&!panel().querySelector(".personal-requests,.matter-decision-actions"),"resolved blocker becomes read only");
-    const history=await wait(()=>panel().querySelector(".unified-timeline [data-kind=decision_reply]"),"actual reply added, not overwriting original decision");
-    const prior=panel().querySelector(".unified-timeline [data-kind=decision]");
-    check(prior&&prior!==history&&Number(history.dataset.at)>=Number(prior.dataset.at)&&!prior.querySelector(".matter-decision-actions"),"reply uses its own latest event and old question is read only");
-    if(action==="answer"){checkDecisionTable(prior);check(!history.querySelector(".markdown-table")&&history.innerText.includes("使用本地测试"),"historical original comparison is retained; the actual new reply stays separate");}
+    check(!panel().querySelector(".unified-timeline [data-kind=decision],.unified-timeline [data-kind=decision_reply]"),"settled question and actual reply are not matter overview milestones");
+    const historyPath="/api/employees/"+sample.bot+"/tasks/"+task+"/matter-decisions?task="+encodeURIComponent(task);
+    const originalHistory=await nativeFetch(historyPath);check(originalHistory.ok,"authorized original history still accessible");
+    const originalCards=(await originalHistory.json()).cards;
+    const prior=originalCards.find(c=>c.kind==="decision"&&!c.current),reply=originalCards.find(c=>c.kind==="decision_reply");
+    check(prior&&reply&&!prior.decision&&reply.at>=prior.at&&prior.key!==reply.key,"actual original question and reply retained separately in original records");
+    if(action==="answer")check(prior.text.includes("OWNER_CONCRETE_INPUT_ONLY")&&reply.text.includes("使用本地测试"),"exact original comparison/reply remains in history");
+    const current=await nativeFetch(historyPath+"&current=1");check(current.ok&&!(await current.json()).cards.length,"read current blockers does not return answered history");
+    const overview=await nativeFetch("/api/employees/"+sample.bot+"/tasks/"+task+"/matter-feed?lane=timeline&unified=1");
+    check(overview.ok&&!(await overview.json()).cards.some(c=>c.kind==="clarification"&&c.answerNotice),"answer duplicate not a published matter milestone");
+    await new Promise(r=>setTimeout(r,300));await nextTick();
+    check(!panel().querySelector(".unified-timeline [data-kind=decision],.unified-timeline [data-kind=decision_reply]"),"async refresh must not revive answer group");
     check(controlPosts().length===before+1&&location.href===url,"settled request was not repeated or moved to another execution");
     const stale=await nativeFetch(source.sourcePath);check(stale.status===404,"settled exact decision cannot be revived");
    };

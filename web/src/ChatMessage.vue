@@ -1045,7 +1045,7 @@ onBeforeUnmount(() => {
           <p v-if="reviewReason && !chatAcceptance" class="chat-review-reason">{{ reviewReason }}</p>
           <div v-if="activeVersionBody" class="chat-vh-body" :class="{ 'answer-first': terminalVersionReceipt }">
             <ChatReplyBody :key="activeVersion.id" :text="activeVersionBody" :mode="replyMode" :verification-media="historyVideoAssets"
-              :archive-base="archiveBase" :report="!requirementCard" :decision-tables="decisionQuestion && currentVersionVisible && !requirementCard" :annotate-image="canReviewReport ? openReport : undefined" />
+              :archive-base="archiveBase" :report="!requirementCard" :decision-tables="requirementCard ? activeVersion.decisionQuestion===true : decisionQuestion && currentVersionVisible" :annotate-image="canReviewReport ? openReport : undefined" />
           </div>
           <ChatDeliveryGaps v-if="chatIssues" :issues="chatIssues" :can-see-version="!!versionLink" />
         </div>
