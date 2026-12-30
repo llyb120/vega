@@ -39,3 +39,5 @@ web/public/clients/
 **/*.key
 **/*.pem
 **/credentials.*
+# This single tracked TypeScript module implements credential validation/redaction; it is not credential data.
+!server/core/credentials.ts
