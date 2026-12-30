@@ -215,7 +215,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       ),
       runAt: beijing("开始时间；省略立即排队"), delayMinutes: delayMinutes("多久后开始"),
       profile,
-      workKind: str("按本次最终交付目标填写（与 profile 模型无关）：实际开发/修复/构建测试/工程验收/代码审查用 coding；简单查文件、业务数据调研、撰写报告、纯 UI 视觉精调/样式微调或仅调研产出代码改动方案而不实施用 general（后者产出改动方案时仍由规划器参与，不触发代码实现验收；UI 视觉精调在阶段内自闭合）。", { enum: ["coding", "general"] }),
+      workKind: str("按本次最终交付目标填写（与 profile 模型无关）：实际开发/修复/构建测试/工程验收/代码审查用 coding；简单查文件、业务数据调研、撰写报告、纯 UI 视觉精调/样式微调或纯代码调研或仅交付代码改动方案用 general（代码调研和改动方案均由规划器参与，不触发代码实现验收；UI 视觉精调在阶段内自闭合）。", { enum: ["coding", "general"] }),
     };
     if (ctx.rsiScan) createProps.objective = {
       type:"object", additionalProperties:false, required:["reason","acceptance"],

@@ -153,7 +153,7 @@ test("source discovery stays silent until a concrete intent is recorded, even wi
     assert.notEqual(scene,"delivery-review");
     switch (++turn) {
       case 1: return call("prepare","task_progress",{message:"先看来源",plan});
-      case 2: return call("source","read",{path:join(process.cwd(),"web/src/task-status.js")});
+      case 2: return call("source","read",{path:join(process.cwd(),"README.md")});
       case 3: return call("premature","task_progress",{message:"初稿",stepOutput:{step:1,text:"还未对齐"}});
       case 4: return call("snapshot","task_progress",{message:"记录范围",alignment:{...interpretation,finding:undefined},
         plan:plan.map(p=>({...p,status:"completed"}))});
@@ -371,11 +371,13 @@ test("default-on coding consult checks goal and counterexample first; planner se
       case 2: return call("read","read",{path:join(process.cwd(),"web/src/task-status.js")});
       case 3: return call("scope","task_progress",{message:"明确目的",alignment:interpretation});
       case 4: return call("planner","consult",{role:"planner",question:"按当前需求规划"});
-      case 5: return done();
+      case 5: return call("aligned-read","read",{path:join(process.cwd(),"web/src/task-status.js")});
+      case 6: return done();
       default: throw Error("extra turn");
     }
   };
   const task=await run(), rows=await log();
+  assert.match(rows.find(m=>m.callId==="read")?.text || "",/alignment_needed/);
   assert.match(rows.find(m=>m.name==="consult")?.text || "",/alignment_needed/);
   assert.equal(task.status,"done",JSON.stringify(rows.slice(-6).map(m=>[m.name,m.text?.slice(-340)])));
   assert.deepEqual(seen,["planner:"+interpretation.counterexample,"verifier:design-only"]);

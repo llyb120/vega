@@ -89,7 +89,7 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
         if(turns===1)return c("bash",{command:"git rev-parse --verify "+aHead+"^{commit}"});
         if(turns===2)return c("bash",{command:"git rev-parse --verify "+absent+"^{commit}"});
         if(turns===3)return c("task_progress",{message:"Checked both exact object references.",alignment:{goal:"Verify only these explicit local commit objects.",acceptance:"Check existence of the two exact specified commit IDs",counterexample:"Substitute current HEAD for a missing commit"}});
-        if(turns===4)return c("task_complete",{summary:"Pinned objects checked.",evidence:"Check locally only."});
+        if(turns===4)return c("consult",{role:"planner",question:"Plan verification of the two specified commit objects."});
         if(turns===5)return c("task_complete",{summary:"Pinned objects checked.",evidence:"Check locally only."});
         const refusal=rows.findLast(r=>r.name==="task_complete");
         assert.match(refusal?.text||"",/delivery_evidence_missing/);
@@ -99,8 +99,8 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
         return c("task_ask_user",{question:"The second pinned object is unavailable; should I wait?",hint:"The first object was verified in this frame only."});
       }
       if(frame==="A"){
-        if(turns===1)return c("read",{path:file});
-        if(turns===2)return c("task_progress",{message:"Inspected the current source.",alignment:{goal:"Inspect the initial branch implementation",acceptance:"Read the route in the current branch",counterexample:"Use an implementation from a different branch"}});
+        if(turns===1)return c("task_progress",{message:"Inspect the current source.",alignment:{goal:"Inspect the initial branch implementation",acceptance:"Read the route in the current branch",counterexample:"Use an implementation from a different branch"}});
+        if(turns<=3)return c("read",{path:file});
         return c("task_complete",{summary:"First frame inspected.",evidence:"Verified the current route source."});
       }
       if(turns===1){
@@ -117,10 +117,9 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
         const baseline=rows.findLast(r=>r.name==="bash");
         assert.match(baseline?.text||"",/\bmain\b/);
         assert.match(baseline?.text||"",new RegExp(aHead));
-        return c("read",{path:file});
+        return c("task_progress",{message:"Read the current main branch and its route.",alignment:{goal:"Check current main baseline and verify currentBChoice",acceptance:"Verify current branch and route choice against current source",counterexample:"Mistake retired A branch proof for current B implementation"}});
       }
-      if(turns===4)return c("task_progress",{message:"Read the current main branch and its route.",alignment:{goal:"Check current main baseline and verify currentBChoice",acceptance:"Verify current branch and route choice against current source",counterexample:"Mistake retired A branch proof for current B implementation"}});
-      if(turns===5)return c("task_complete",{summary:"Current main-based route inspected.",evidence:"Verified the current implementation against the requested design."});
+      if(turns<=5)return c("read",{path:file});
       if(turns===6)return c("task_complete",{summary:"Current main-based route inspected.",evidence:"Verified the current implementation against the requested design."});
       if(turns===7){
         const red=rows.findLast(r=>r.name==="task_complete");
@@ -146,7 +145,7 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
     assert.equal((await db.session(a.workSession!)).alignmentV1,true);
     assert.equal(a.requirementHistory?.at(-1)?.goal,"Inspect the initial branch implementation");
     const aRows=await db.messages(a.workSession!);
-    inheritedSeq=aRows.find(r=>r.name==="read")!.seq!;
+    inheritedSeq=aRows.find(r=>r.name==="read"&&!r.error)!.seq!;
     const brief=await loadTaskBrief(db,a.workSession!);
     await db.save(TASK_BRIEF_KIND,a.workSession!,{...brief,notes:[{key:"old",content:marker,updatedAt:(a.finishedAt||Date.now())-1}]});
     await emp.recordGitSnapshots(a.id,{[repo]:{dir:repo,remote:"origin",branch:oldBranch,headSha:aHead,baseBranch:"main",baseSha:oldBase,

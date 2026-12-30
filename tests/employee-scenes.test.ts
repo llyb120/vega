@@ -150,14 +150,15 @@ test("CLI coding handoff needs no coding model and returns to the coordinator", 
     engine.providers.chat = async (model, _sys, rows, defs, _signal, _emit, _id, _key, _defer, _scope, role) => {
       if (isAuditScene(role)) throw Error("independent delivery model is retired");
       assert.equal(model.selection, "p/light");
-      if (!phase++) {
+      if (++phase <= 2) {
+        if (phase === 2) assert(rows.some(row => row.name === "code_agent" && row.text?.includes("coding_plan_ready")));
         assert(defs.some(d => d.name === "code_agent"));
         assert(!defs.some(d => d.name === "switch_scene"), "coordinator hides overlapping switch_scene when phase tools exist");
-        return call("cli", "code_agent", { task: "edit and test" });
+        return call("cli"+phase, "code_agent", { task: "edit and test" });
       }
       assert(rows.some(row => row.role === "tool" && row.text?.includes("fixture CLI result")));
-      if (phase === 2) return call("inspect", "read", {path: process.cwd() + "/package.json"});
-      return phase === 3 ? verified() : completed(rows);
+      if (phase === 3) return call("inspect", "read", {path: process.cwd() + "/package.json"});
+      return phase === 4 ? verified() : completed(rows);
     };
     const job = await segment(await add("code phase", "lightweight", "coding"));
     assert.equal(job.status, "done", JSON.stringify((await store.messages(job.workSession!)).slice(-4)).slice(-1800));
@@ -1726,13 +1727,16 @@ test("new scheduler performs source review in its main session, never as a codin
         case 2: {
           const receipt = (await store.messages(key!)).findLast(m => m.callId === "stale" && m.role === "tool");
           assert(receipt?.error && !receipt.phaseWork);
-          return call("read-in-main", "read", { path:process.cwd()+"/package.json" });
+          return call("plan-read", "read", { path:process.cwd()+"/server/core/task-advisors.ts" });
         }
-        case 3: return verified();
+        case 3:
+          assert(rows.some(row => row.name === "read" && row.text?.includes("coding_plan_ready")));
+          return call("read-in-main", "read", { path:process.cwd()+"/server/core/task-advisors.ts" });
+        case 4: return verified();
         default: assert(turns < 9); return completed(rows);
       }
     };
-    const job = await segment(await add("只读独立复核项目包定义", "lightweight", "coding"));
+    const job = await segment(await add("只读独立复核顾问模块源码", "lightweight", "coding"));
     assert.equal(job.status, "done", JSON.stringify((await store.messages(job.workSession)).slice(-3)));
     assert.equal((await store.session(job.workSession)).asyncCoordinator, true);
     assert((await store.messages(job.workSession)).some(m=>m.callId==="read-in-main" && m.role==="tool" && !m.error));

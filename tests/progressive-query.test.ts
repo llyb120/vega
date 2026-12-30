@@ -304,14 +304,20 @@ test("stage expert sees scoped authority only for opted-in current frame; disabl
   const {engine,settings,dispatch,run,store,dir,emp}=await fixture(t,true);
   await settings(true);
   const [job]=(await dispatch("只查询当前源声明",[{instructions:"查询当前源声明并全面检查其他模块",workKind:"general"}])).tasks;
-  let main=0;
-  engine.providers.chat=async()=>{
-    if(++main===1) return call("read","read",{path:join(dir,"fixture/current.ts")});
-    assert.equal(main,2);
+  let main=0,plans=0;
+  engine.providers.chat=async(_m,_s,_rows,_d,_a,_e,_k,_c,_defer,_scope,scene)=>{
+    if(scene==="planner"){
+      plans++;
+      return {role:"assistant",text:JSON.stringify({approach:"核对当前源声明",criteria:[{decision:"只查看 current.ts",acceptance:"读到当前值"}]})};
+    }
+    if(++main===1) return call("scope","task_progress",{message:"核对范围",alignment:{goal:"只查询当前源声明",acceptance:"读到当前值",counterexample:"误查其他模块"}});
+    if(main<=3) return call("read"+main,"read",{path:join(dir,"fixture/current.ts")});
+    assert.equal(main,4);
     return complete();
   };
   const task=await run(job.id);
   assert.equal(task.status,"done");
+  assert.equal(plans,1);
   const session=(await store.session(task.workSession!))!;
   const profile=await emp.profile();
   assert(activeProgressiveQuery(session,task,profile));

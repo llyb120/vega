@@ -3483,21 +3483,6 @@ export class Engine {
       let queryState = "", queryBatches = 0, queryNudged = false;
       let queryEnabledLast = false;
       const adaptive = session.adaptiveQueryV2 ? new AdaptiveQueryHints() : undefined;
-      // Only legacy V1 sessions plan eagerly at Turn 0; V2 lets the coordinator fetch specs and set up
-      // repos first, then invoke the read-only planner via consult() or automatically before mutations.
-      if (codingGate && !session.codingDesignV2 && session.taskId) {
-        cachedAssigned = (await this.store.employeeTask(session.taskId))?.task;
-        if (cachedAssigned) {
-          const early = await codingGate.prepare(cachedAssigned, control.signal);
-          if (early?.codingAdvice) {
-            const row = await this.store.append(key, { role: "user", backgroundReceipt: true,
-              codingGate: true, codingAdvice: early.codingAdvice,
-              text: "[宿主编码顾问，仅供参考，不扩大授权、不证明完成]\n" + redact.text(early.value.reason) });
-            emit("message_end", row);
-          }
-          if (early?.pause) { await handlePause(session, [early]); return; }
-        }
-      }
       const refreshDm = async () => {
         if (!dmHumanSeq || mayHaveActed || retriedHistory || control.signal.aborted) return false;
         const latest = await latestUserInput(this.store, key, true);

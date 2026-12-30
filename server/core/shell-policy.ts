@@ -648,6 +648,33 @@ function parsePosixWriteSegments(
   return items;
 }
 
+// Planning needs an explicit source destination. A workspace lock alone says
+// nothing about whether a command implements a code change.
+export function shellWritesSource(command: string, sourcePath: (path: string) => boolean): boolean {
+  let dir = "";
+  const isSource = (path: string) => sourcePath(dir && !posix.isAbsolute(path) ? posix.join(dir, path) : path);
+  const items = parsePosixWriteSegments(command, new Map());
+  return items?.some(item => {
+    if (item.kind !== "segment") return false;
+    if (item.writeRedirects.some(path => path && isSource(path))) return true;
+    const [exe, ...args] = stripCommandPrefixes(item.tokens);
+    const cmd = posix.basename(exe || "");
+    if (cmd === "cd" && args.length) {
+      const target = args.at(-1)!;
+      dir = posix.isAbsolute(target) ? target : posix.join(dir, target);
+      return false;
+    }
+    if (cmd === "sed" || cmd === "perl") return isMutatingSegment(item.tokens) && args.some(isSource);
+    if (cmd === "tee") return args.some(isSource);
+    if (cmd === "cp" || cmd === "mv") return !!args.length && isSource(args.at(-1)!);
+    if (cmd === "curl" || cmd === "wget") {
+      const flag = cmd === "curl" ? "-o" : "-O";
+      return args.some((arg, i) => i > 0 && args[i - 1] === flag && isSource(arg));
+    }
+    return false;
+  }) ?? false;
+}
+
 /**
  * Segment-aware POSIX write-target analysis for cloud `scopeCwd` confinement:
  * distinguishes actual write targets (output redirects & mutating commands) from read-only external

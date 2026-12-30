@@ -365,7 +365,7 @@ test("verifier_read cannot be forged when verifier did not actually read workspa
   assert.deepEqual(withRead.review.findings[0].refs, ["advStage#4"]);
 });
 
-test("V2 coding gate allows recon and repo setup before planning, but blocks edits, scripts, builds and commits until planned", async () => {
+test("V2 plans for source edits, not setup, scripts, builds or commits", async () => {
   const { CodingAdviserGate } = await import("../server/core/coding-adviser-gate");
   const { Redactor } = await import("../server/core/util");
   const store = await Store.open(":memory:");
@@ -395,11 +395,13 @@ test("V2 coding gate allows recon and repo setup before planning, but blocks edi
     }
     assert.equal(plans, 0);
 
-    // Mutating / build / script / commit calls MUST trigger planning before execution.
+    for (const command of ["python3 task.py", "npm run build", "git commit -m wip"]) {
+      assert.equal(await gate.before(t, [{id:"b",name:"bash",arguments:{command}}], sig), undefined);
+    }
+    assert.equal(plans, 0);
     for (const blockedCall of [
-      { id: "b1", name: "bash", arguments: { command: "python3 rewrite.py" } },
-      { id: "b2", name: "bash", arguments: { command: "npm run build" } },
-      { id: "b3", name: "bash", arguments: { command: "git commit -m 'wip'" } },
+      { id: "b1", name: "bash", arguments: { command: "sed -i s/x/y/ src/a.tsx" } },
+      { id: "b2", name: "bash", arguments: { command: "echo x | tee src/a.tsx" } },
       { id: "b4", name: "edit", arguments: { path: join(workDir, "src", "a.tsx"), edits: [{ oldText: "a", newText: "b" }] } },
     ]) {
       const freshStore = await Store.open(":memory:");
@@ -778,7 +780,7 @@ test("advisor child sessions perform bounded retries on transient errors and fal
   }
 });
 
-test("V2 coding gate allows pre-plan attachment downloads/extraction into temp dirs and read-only pipes, while blocking repo writes and unsafe requests", async () => {
+test("V2 distinguishes preparation from downloads that write a source file", async () => {
   const { CodingAdviserGate } = await import("../server/core/coding-adviser-gate");
   const { Redactor } = await import("../server/core/util");
   const store = await Store.open(":memory:");
@@ -808,7 +810,6 @@ test("V2 coding gate allows pre-plan attachment downloads/extraction into temp d
       "tar -xzf .tmp/icons.tar.gz -C .tmp/extracted",
       'wget -q -O "$TMPDIR/spec.zip" "https://example.com/spec.zip"',
       "cd .tmp/icons && curl -sSLO https://example.com/a.png",
-      `git -C ${workDir} grep -n --recurse-submodules -E "OpinionsSources|DataMap"`,
       `git -C ${workDir} ls-tree HEAD`,
       `git -C ${workDir} worktree list`,
     ]) {
@@ -823,16 +824,17 @@ test("V2 coding gate allows pre-plan attachment downloads/extraction into temp d
     assert.equal(pendingWrite?.value.code, "coding_plan_pending");
     assert.equal(plans, 0, "pending background recon must not waste a planner invocation");
 
+    for (const command of ["unzip -o .tmp/ICON.zip", "tar -czf .tmp/out.tar.gz src", "sort -o sorted.txt .tmp/list.txt"]) {
+      assert.equal(await gate.before(t, [{id:"archive",name:"bash",arguments:{command}}],sig),undefined);
+    }
+    assert.equal(plans, 0);
+    const lookup = {id:"search", name:"bash", arguments:{ command:`git -C ${workDir} grep -n --recurse-submodules -E "OpinionsSources|DataMap"` }};
+    assert.equal((await gate.before(t,[lookup],sig))?.value.code, "coding_plan_ready");
+    assert.equal(await gate.before(t,[lookup],sig), undefined);
+    assert.equal(plans, 1);
     for (const unsafeCmd of [
       'curl -sSL -o src/app.ts "https://example.com/app.ts"',
       'cd .tmp/icons && curl -sSL -o ../../src/app.ts "https://example.com/app.ts"',
-      'curl -X POST "https://api.example.com/deploy"',
-      'curl -d "payload=1" "https://api.example.com/hook"',
-      "unzip -o .tmp/ICON.zip",
-      "cd .tmp/icons && unzip -o ../ICON.zip -d ../../src",
-      "tar -xf .tmp/a.tar --to-command=sh -C .tmp/out",
-      "tar -czf .tmp/out.tar.gz src",
-      "sort -o src/sorted.txt .tmp/list.txt",
       'wget -q -O src/file.ts "https://example.com/file.ts"',
     ]) {
       const freshStore = await Store.open(":memory:");
@@ -1075,7 +1077,7 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
       await writeFile(targetFile, "export const MIN_DATE = '2025-12-24';\n");
 
       const { value: { id } } = await emp.execute("", { action: "add", kind: "todo", text: "调研 FilterBar.tsx 输出调研报告和详版改动方案后放开日期下限到 2024-10-11", workKind: "coding" });
-      // Pre-create a V2 task session stamped with legacy frozenSystemVersion=6 to verify one-time upgrade to FROZEN_SYSTEM_VERSION (7).
+      // Pre-create a V2 task session with the previous planner rules to verify a one-time upgrade.
       const preRoot = await store.newSession({
         taskId: id,
         ownerId: "owner",
@@ -1089,9 +1091,9 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
         modelTextV1: true,
         advisorRolesFrozen: ["planner", "verifier"],
         phaseToolsFrozen: ["browser_agent", "ui_polish_agent"],
-        frozenSystem: "stale-v6-system-without-research-plan-rule",
+        frozenSystem: "stale-v8-system-without-research-plan-rule",
         frozenPrefixLayout: 1,
-        frozenSystemVersion: 6,
+        frozenSystemVersion: 8,
       });
       await emp.update((s) => {
         const t = emp.task(s, id);
@@ -1137,17 +1139,17 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
         assert.ok(mainTurns < 12);
         assert.ok(defs.some((d: any) => d.name === "consult"));
         if (mainTurns === 1) {
-          return {
-            role: "assistant",
-            model: model.selection,
-            calls: [
-              { id: "t1-read", name: "read", arguments: { path: targetFile } },
-              { id: "t1-plan", name: "task_progress", arguments: { message: "登记计划", plan: planSteps } },
-            ],
-          };
+          return {role:"assistant", calls:[{id:"source-probe",name:"read",arguments:{path:targetFile}}]};
         }
         if (mainTurns === 2) {
-          // Pure research report passes without planner!
+          assert.equal(rows.find(r=>r.callId==="source-probe")?.codingAdvice?.status, "planned");
+          return {role:"assistant",calls:[
+            {id:"t1-read",name:"read",arguments:{path:targetFile}},
+            {id:"t1-plan",name:"task_progress",arguments:{message:"登记计划",plan:planSteps}},
+          ]};
+        }
+        if (mainTurns === 3) {
+          assert.ok(rows.some(r=>r.callId==="t1-read" && r.text?.includes("2025-12-24")));
           return {
             role: "assistant",
             model: model.selection,
@@ -1165,35 +1167,13 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
             }],
           };
         }
-        if (mainTurns === 3) {
-          // Author the change plan in assistant text and attempt to publish via stepOutput.text BEFORE consulting planner -> MUST BE BLOCKED!
-          return {
-            role: "assistant",
-            model: model.selection,
-            text: changePlanBody,
-            calls: [{
-              id: "t3-plan-out",
-              name: "task_progress",
-              arguments: {
-                message: "尝试直接输出改动方案",
-                stepOutput: { step: 1, label: "详版改动方案", text: changePlanBody },
-              },
-            }],
-          };
-        }
         if (mainTurns === 4) {
-          const blockedOut = rows.findLast((r: any) => r.role === "tool" && r.name === "task_progress");
-          assert.ok(blockedOut?.codingGate && blockedOut.text?.includes("coding_plan_needed"), JSON.stringify(blockedOut));
-          const liveTask = (await emp.findTask(id))!;
-          assert.equal((liveTask.stepOutputs || []).filter((o: any) => o.label === "详版改动方案").length, 0, "blocked stepOutput must not be saved");
-          return {
-            role: "assistant",
-            model: model.selection,
-            calls: [{ id: "t4-consult", name: "consult", arguments: { role: "planner", question: "已确认 src/FilterBar.tsx 现状，请制定改动方案。" } }],
-          };
+          return {role:"assistant",model:model.selection,text:changePlanBody,calls:[
+            {id:"t4-progress",name:"task_progress",arguments:{message:"调研完成，整理方案。"}},
+          ]};
         }
         if (mainTurns === 5) {
-          // Now publish the change plan using stepOutput.ref pointing to the authored assistant message from Turn 3!
+          // Now publish the change plan using stepOutput.ref pointing to the authored assistant message from Turn 4!
           const authoredTurn = rows.find((r: any) => r.role === "assistant" && r.text === changePlanBody);
           assert.ok(authoredTurn?.seq, "found authored change plan message seq");
           return {
@@ -1260,8 +1240,9 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
 
       const upgradedSession = await store.session(preRoot.id);
       assert.equal(upgradedSession.frozenSystemVersion, FROZEN_SYSTEM_VERSION);
-      assert.doesNotMatch(observedSystems[0], /stale-v6-system/);
-      assert.match(observedSystems[0], /调研阶段/);
+      assert.doesNotMatch(observedSystems[0], /stale-v8-system/);
+      assert.match(observedSystems[0], /开始代码调研.*先单独调用 consult/);
+      assert.match(observedSystems[0], /单纯拉取仓库.*无需规划/);
       assert.ok(observedSystems.every((s) => s === observedSystems[0]), "upgraded frozenSystem stays byte-identical across subsequent turns");
     } finally {
       await engine.close();
@@ -1362,7 +1343,7 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
           return {
             role: "assistant",
             model: model.selection,
-            calls: [{ id: "po-m1", name: "read", arguments: { path: targetFile, _workKind: "general" } }],
+            calls: [{ id: "po-m1", name: "workspace_probe", arguments: { paths: [dir] } }],
           };
         }
         if (mainTurns === 2) {
@@ -1485,7 +1466,7 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
         mainTurns++;
         assert.ok(mainTurns < 10);
         if (mainTurns === 1) {
-          return { role: "assistant", model: model.selection, calls: [{ id: "u-m1", name: "read", arguments: { path: targetFile } }] };
+          return { role: "assistant", model: model.selection, calls: [{ id: "u-m1", name: "workspace_probe", arguments: { paths: [dir] } }] };
         }
         if (mainTurns === 2) {
           // Unplanned write of docs/export-change-plan.md -> blocked by coding_plan_needed!

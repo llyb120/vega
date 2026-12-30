@@ -57,8 +57,8 @@ test("Employee: real background check is host evidence separate from verifier; g
       assert.ok(++n<18,"worker stuck");
       const c=(name:string,args:Record<string,unknown>)=>({role:"assistant" as const,model:model.selection,calls:[{id:name+n,name,arguments:args}]});
       const launched=rows.some(r=>r.name==="bash" && !r.error);
+      if(!launched && !rows.some(r=>r.name==="task_progress" && !r.error))return c("task_progress",{message:"Check the route and verify actual behavior.",alignment:{goal:"Check route against design",acceptance:"Verify current implementation design and real behavior",counterexample:"Passing tests conceal a parallel implementation"}});
       if(!launched && !rows.some(r=>r.name==="read" && !r.error))return c("read",{path:join(dir,"route.js")});
-      if(!launched && !rows.some(r=>r.name==="task_progress" && !r.error))return c("task_progress",{message:"Initial implementation observed; now verify actual behavior.",alignment:{goal:"Check route against design",acceptance:"Verify current implementation design and real behavior",counterexample:"Passing tests conceal a parallel implementation"}});
       if(!launched)return c("bash",{command:'cd "'+dir+'/./" && node --test tiny.test.mjs',background:true});
       if(!rows.some(r=>r.backgroundJobs?.length || r.text?.includes("[后台命令交付]") || r.text?.includes("[后台结果]")))return {role:"assistant",text:"Waiting for the running check."};
       if(rows.filter(r=>r.name==="read" && !r.error).length<2)return c("read",{path:join(dir,"route.js")});
