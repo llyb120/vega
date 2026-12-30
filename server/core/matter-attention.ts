@@ -4,7 +4,7 @@ import type {Store} from "./store";
 
 const digest=(v:unknown)=>createHash("sha256").update(JSON.stringify(v)).digest("hex");
 export type AttentionScope={id:string;writable:boolean};
-export type AttentionRequest={kind:"input"|"approval";task:string;title:string;stamp:string};
+export type AttentionRequest={kind:"input"|"approval"|"resume";task:string;title:string;stamp:string};
 export type PersonalMatterMark={matter:string;anchor:string;source?:string;version:string;marked:boolean;at:number};
 export type MatterAttention={marked:boolean;requests:AttentionRequest[];token:string};
 export function personalAttentionScope(employee:string,owner:string,user:string,mine:boolean,role:string,writable:boolean,epoch:string|undefined,access:string|undefined):AttentionScope{

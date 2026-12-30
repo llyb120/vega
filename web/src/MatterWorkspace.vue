@@ -60,7 +60,7 @@ const attentionRank=item=>item?.attention?.requests?.length?1:0;
 const attentionTone=item=>attentionRank(item)?"human":"";
 const attentionText=item=>{
  const req=item?.attention?.requests||[],input=req.some(r=>r.kind==="input"),approval=req.some(r=>r.kind==="approval");
- return input&&approval?"待补充及确认":approval?"待你确认":input?"待你补充":"";
+ return req.some(r=>r.kind==="resume")?"需要你处理":input&&approval?"待补充及确认":approval?"待你确认":input?"待你补充":"";
 };
 const compactStatus=item=>({working:"进行中",waiting:"等待中",queued:"排队中",quiet:item?.historical?"历史":"暂无运行",unknown:"待确定"})[item?.activity]||"";
 const directoryRank=item=>({working:3,waiting:2,queued:1})[item?.activity]||0;
@@ -75,7 +75,7 @@ const decisionScope=computed(()=>[props.employeeId,selected.value,props.active,p
 watch(decisionScope,async(_key,_old,onCleanup)=>{
  const c=choice.value,bot=props.employeeId,req=new AbortController();onCleanup(()=>req.abort());outsideDecisions.value={};outsideActivities.value={};
  if(!c||props.readOnly||!props.active||!loaded.value||c.historical)return;
- const missing=(c.attention?.requests||[]).filter(r=>!decisionFor(r));
+ const missing=(c.attention?.requests||[]).filter(r=>r.kind!=="resume"&&!decisionFor(r));
  for(const r of missing){
   try{const page=await props.api("/employees/"+E(bot)+"/tasks/"+E(c.anchor)+"/matter-feed?lane=timeline&decisionTask="+E(r.task),"GET",undefined,{signal:req.signal});
    if(req.signal.aborted)return;if(page.matterId===c.id&&page.card?.task===r.task)outsideDecisions.value={...outsideDecisions.value,[r.task]:page.card};
@@ -101,9 +101,26 @@ async function decide(card,action,payload){
  finally{if(stillHere())await list(false,props.preferredTaskId,true);if(decisionPosting.value===d.binding)decisionPosting.value="";}
 }
 const pendingRequest=task=>(choice.value?.attention?.requests||[]).find(r=>r.task===task);
+const pausedWork=computed(()=>props.readOnly?[]:rsiStatuses.value.flatMap(s=>s.pausedWork||[]).filter(w=>w.matter===choice.value?.id));
+const pausedWorkFor=task=>pausedWork.value.find(w=>w.task===task);
+async function continuePausedWork(task){
+ const w=pausedWorkFor(task),c=choice.value,bot=props.employeeId;
+ if(!w||!c||!props.active||props.readOnly||decisionPosting.value)return;
+ const stillHere=()=>!dead&&props.active&&!props.readOnly&&bot===props.employeeId&&choice.value?.id===c.id;
+ decisionPosting.value=w.token;decisionNotice.value="";
+ try{
+  await props.api("/employees/"+E(bot)+"/rsi-continue-work","POST",{plan:w.plan,matter:w.matter,task:w.task,token:w.token});
+  if(stillHere())decisionNotice.value="已安排续做原工作。";
+ }catch(e){if(stillHere())decisionNotice.value=e?.status===409?"原工作或授权已变化，请刷新事项。":"未能确认续做，正在刷新原事项。";}
+ finally{if(stillHere())await list(false,props.preferredTaskId,true);if(decisionPosting.value===w.token)decisionPosting.value="";}
+}
 const chronological=computed(()=>{
  const extra=[...Object.values(outsideDecisions.value).filter(Boolean),...Object.values(outsideActivities.value).filter(c=>!cards.value.some(x=>x.activity?.task===c.task))];
  const all=[...new Map([...extra,...cards.value].map(c=>[c.key,c])).values()];
+ // A current authorized pause may predate the loaded page. Present that
+ // exact host status once until its original activity is paged into view.
+ for(const w of pausedWork.value)if(!all.some(c=>c.kind==="activity"&&c.activity?.task===w.task))
+  all.push({kind:"activity",key:"paused-work:"+w.task,at:w.at,task:w.task,title:w.title,activity:{task:w.task,title:w.title,status:"review_paused",at:w.at,when:"progress"}});
  // Linked work can predate registration of the matter itself.
  const created=choice.value?.createdAt;
  if(!cursor.value&&created>0){
@@ -668,7 +685,11 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
           </div>
           <template v-if="item.kind==='activity'">
            <TaskChainItem class="timeline-activity" hide-time :task="{id:item.activity.task,title:item.title,status:item.activity.status}" :activity="item.activity" :status-heading="item.title===(title||choice.title)" :selectable="item.activity.recordCount>0" @select="openActivity"/>
-           <div v-if="pendingRequest(item.task)&&!readOnly" class="attention-request personal-requests" :aria-label="'需要关注：'+attentionText(choice)">
+           <div v-if="pausedWorkFor(item.task)&&!readOnly" class="attention-request personal-requests" aria-label="原工作核查暂停">
+            <span>核验尚未完成，原稿保留。</span>
+            <button type="button" class="primary rsi-continue-work" :disabled="!!decisionPosting" @click="continuePausedWork(item.task)">继续完成剩余工作</button>
+           </div>
+           <div v-else-if="pendingRequest(item.task)&&pendingRequest(item.task).kind!=='resume'&&!readOnly" class="attention-request personal-requests" :aria-label="'需要关注：'+attentionText(choice)">
             <button type="button" class="special-decision" @click="emit('open-task',item.task)">{{pendingRequest(item.task).kind==='approval'?'查看原审批':'打开原问题'}} <Icon name="right" :size="13"/></button>
            </div>
           </template>
@@ -739,6 +760,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .matter-directory-item[data-attention=human] .entry-title{font-weight:550;color:var(--text)}
 .matter-directory-item[data-attention=human] .entry-icon{background:var(--warn-soft)}
 .attention-error{font-size:12px;color:var(--warn);margin:4px 0}
+.rsi-continue-work{min-height:44px;max-width:100%;white-space:normal}
 .timeline-decision-actions{grid-column:2}.attention-request{flex-basis:100%;min-width:0}.personal-requests{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;color:var(--warn);margin-top:5px;min-width:0}
 .personal-request-heading{display:flex;align-items:center;gap:5px;font-size:13px;font-weight:550}
 .personal-requests .special-decision{display:inline-flex;align-items:center;gap:4px;min-height:40px;border:0;background:transparent;color:var(--accent-text);padding:0 4px;font-size:13px;min-width:0;max-width:100%;text-align:left}

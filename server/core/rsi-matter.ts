@@ -172,7 +172,13 @@ export async function bindRsiMatterWork(store:Store,employee:string,owner:string
  if(bound&&target)await store.save(RSI_MATTER_WORK,task.id,{...bound.edge,plan:plan.id,grantBinding:target.grant.binding,authority:target.grant.authority});
 }
 export async function rsiMatterPublication(store:Store,employee:string,owner:string,task:Task,plan:Task,instruction:string|undefined,recipient:string,ownerSession:string,kind:"report"|"step"="report") {
- if(task.status!==(kind==="report"?"done":"running")||task.rsi?.kind!=="work"||recipient!==ownerSession||!currentRsiPlan(plan,task,owner,instruction))return;
+ if(task.status!==(kind==="report"?"done":"running"))return;
+ return rsiMatterWorkBinding(store,employee,owner,task,plan,instruction,recipient,ownerSession);
+}
+/** The same exact owner grant, work edge and root session identity used by
+ * publication. Identity alone is never dispatch or publication authority. */
+export async function rsiMatterWorkBinding(store:Store,employee:string,owner:string,task:Task,plan:Task,instruction:string|undefined,recipient:string,ownerSession:string){
+ if(task.rsi?.kind!=="work"||recipient!==ownerSession||!currentRsiPlan(plan,task,owner,instruction))return;
  const chat=await store.session(recipient).catch(()=>undefined),root=task.workSession&&await store.session(task.workSession).catch(()=>undefined);
  if(!chat||chat.employeeId!==employee||chat.ownerId!==owner||(chat.botUserId||chat.ownerId)!==owner||chat.taskId||chat.groupId||chat.phaseRole||
    !root||root.employeeId!==employee||root.ownerId!==owner||root.taskId!==task.id||root.rsiGrant!==plan.id||root.groupId||root.relayComputer||root.readOnly||root.phaseRole)return;

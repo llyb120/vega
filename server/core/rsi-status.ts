@@ -1,21 +1,23 @@
 import {createHash} from "node:crypto";
-import type {Task,EmployeeProfile} from "./employee";
+import type {Task,PlanStep,EmployeeProfile} from "./employee";
 import type {Store} from "./store";
 import {registeredMatter,memberKey,type MatterMember} from "./matters";
-import {readRsiMatterGrant,rsiPresentationOrigin,validRsiCadenceRevision,validRsiMatterWork,RSI_MATTER_GRANT,RSI_MATTER_WORK,type RsiMatterGrant,type RsiMatterWork} from "./rsi-matter";
+import {readRsiMatterGrant,rsiPresentationOrigin,validRsiCadenceRevision,validRsiMatterWork,rsiMatterWorkBinding,RSI_MATTER_GRANT,RSI_MATTER_WORK,type RsiMatterGrant,type RsiMatterWork} from "./rsi-matter";
 import {validRsiContext} from "./rsi-scope";
 import {currentRsiPlan,contextRsiInterval,rsiPaused,rsiFull,scanOutcome,type RsiLastCheck} from "./rsi";
-import {modelHistoryMessage} from "./retired-task-history";
+import {modelHistoryMessage,retiredContext,RETIRED_TASK_HISTORY} from "./retired-task-history";
 
 const active=(t:Task)=>!["done","failed","stopped","cancelled","sealed","deleted"].includes(t.status);
 const checkTime=(n:unknown):n is number=>Number.isSafeInteger(n)&&Number(n)>0;
 const json=(store:Store,path:string)=>{const field="JSON_EXTRACT(data,'$."+path+"')";return store.db.dialect==="sqlite"?field:"JSON_UNQUOTE("+field+")";};
+export type RsiPausedWorkOffer={plan:string;matter:string;task:string;title:string;at:number;token:string};
 export type RsiStatus={
   plan:string;matter:string;direction:string;
   state:"waiting_origin"|"checking"|"working"|"waiting_scan"|"paused"|"needs_owner"|"stopped"|"authority_invalid"|"waiting_capacity"|"global_off";
   cadence:{kind:"adaptive"}|{kind:"fixed";minutes:number};
   goalGap?:string;progress?:{acceptance:string;state:string}[];
   nextCheckAt?:number;lastCheck?:RsiLastCheck;focus?:{observation:string;next:string};
+  pausedWork?:RsiPausedWorkOffer[];
   controls?:{token:string;pause:boolean;resume:boolean;stop:boolean};
 };
 export function rsiControlToken(plan:Task,g:RsiMatterGrant){
@@ -33,6 +35,46 @@ export async function ownerRsiPresentation(store:Store,e:string,owner:string,t:T
  const matter=bound.grant.handoff?await rsiPresentationOrigin(store,e,owner,bound.grant):bound.matter;
  if(!matter||!await validRsiCadenceRevision(store,e,owner,t,bound.grant))return;
  return {matter,grant:bound.grant};
+}
+/** A host-gaps pause is recoverable only by an explicit owner request.
+ * Do not infer authority from a historical notice or clear a real decision,
+ * blocked action, partial acceptance, retired review, or paused delegation. */
+export async function rsiPausedWorkOffer(store:Store,e:string,owner:string,t:Task,
+    profile?:EmployeeProfile,plan?:Task):Promise<RsiPausedWorkOffer|undefined>{
+ const r=t.rsi,h=t.reviewHold;
+ if(t.status!=="review_paused"||r?.kind!=="work"||!t.workSession||t.deliveryReviewStatus!=="host_gaps"||
+   !h?.repair||h.verifier||h.decision||h.replyTooLong||h.session!==t.workSession||h.revision!==(t.revision||0)||
+   (t.planRevision||0)!==(t.revision||0)||!t.reviewFailures||t.reviewFailures.count<3||!t.waiting||
+   t.group||t.schedule||t.scheduleTemplateId||t.novaVerify||t.side==="computer"||t.profile==="computer"||
+   t.supplementPending||t.settlePreferred||t.pendingActionApproval||t.pendingGitDivergence||t.pendingDeliveryReview||
+   t.unverifiedDraftVersion||t.partialOfferVersion||t.partialDelivery||t.approvedPartial||t.interimDelivery||
+   t.backgroundWait||t.recovery?.exhausted||Object.keys(t.blockedActions||{}).length||
+   t.plan?.some((s:PlanStep)=>["blocked","failed"].includes(s.status)||s.gate&&!["completed","cancelled"].includes(s.status))||
+   (r.watch&&r.watch.status!=="passed")||t.waitingAssist?.credential||t.waitingAssist?.kind||
+   t.waitingAssist?.browser||t.waitingAssist?.externalUrl||t.waitingAssist?.settingsRoute||
+   t.waitingAssist?.fields?.length||t.waitingAssist?.options?.length||t.waitingAssist?.images?.length)return;
+ profile??=e==="default"?await store.get<EmployeeProfile|undefined>("employee",undefined):await store.object<EmployeeProfile>("employee",e);
+ if(!profile||profile.ownerId!==owner||!profile.rsiEnabled||profile.sleeping||!profile.chatSession||
+   !await store.one("SELECT 1 AS ok FROM web_users WHERE id=? AND role IN ('admin','operator') AND disabled=0",owner))return;
+ if(!plan){const entry=await store.employeeTask(r.planId);if(entry?.employee===e)plan=entry.task as Task;}
+ if(!plan||rsiPaused(plan)||!currentRsiPlan(plan,t,owner,profile.instruction)||
+   plan.rsi?.handoff&&plan.rsi.handoff.purpose!=="rsi_regrant"&&!plan.rsi.handoff.releasedVersion)return;
+ const release=await ownerRsiPresentation(store,e,owner,plan);
+ if(!release||plan.rsi?.authorityInvalid||plan.rsi?.source==="chat"&&plan.chatSource?.session!==profile.chatSession)return;
+ const handoff=plan.rsi?.handoff;
+ if(handoff?.releasedVersion&&handoff.purpose!=="rsi_regrant"){
+   const receipt=await store.object<{proof:string;version:string}>("rsi-handoff-released",plan.id);
+   if(receipt?.proof!==handoff.proof||receipt?.version!==handoff.releasedVersion)return;
+ }
+ const bound=await rsiMatterWorkBinding(store,e,owner,t,plan,profile.instruction,profile.chatSession,profile.chatSession);
+ if(!bound||bound.matter.id!==release.matter.id||await store.object(RETIRED_TASK_HISTORY,t.id))return;
+ const session=await store.session(t.workSession).catch(()=>undefined),cut=await retiredContext(store,t.workSession);
+ if(!session?.asyncCoordinator||cut?.whole)return;
+ const at=t.progress?.at(-1)?.at||t.createdAt;
+ const last=await store.lastSeq(t.workSession);
+ const token=createHash("sha256").update(JSON.stringify(["rsi-paused-work-v1",rsiControlToken(plan,release.grant),bound.work,
+   t.id,t.workSession,t.revision||0,t.planRevision||0,t.cycleBoundarySeq||0,t.attentionSeq||0,t.reviewFailures,t.waiting,h,t.plan,at,last,session.checkpointSeq||0,cut?.generation])).digest("hex");
+ return {plan:plan.id,matter:release.matter.id,task:t.id,title:t.title||t.text.slice(0,80),at,token};
 }
 /** Bounded active scheduler rows, not the archive or an inferred matter tree. */
 async function currentRsiTasks(store:Store,e:string){
@@ -70,6 +112,13 @@ export async function projectRsiStatus(store:Store,e:string,owner:string,t:Task,
  const due=r.nextScanAt??initial;
  const next=state==="waiting_scan"&&checkTime(due)&&due===t.schedule?.dueAt?due:undefined;
  const check=r.lastCheck, note=r.journal?.at(-1);
+ const pausedWork:RsiPausedWorkOffer[]=[];
+ if(writable&&state==="needs_owner")for(const w of work.filter(w=>w.status==="review_paused")){
+   const entry=await store.employeeTask(w.id);
+   if(entry?.employee!==e||!entry.task)continue;
+   const offer=await rsiPausedWorkOffer(store,e,owner,entry.task as Task,profile,t);
+   if(offer)pausedWork.push(offer);
+ }
  const focus=valid&&note&&note.scanId===check?.scanId?{observation:note.observation,next:note.next}:undefined;
  const progress=valid ? work.filter(x=>x.creatorId===owner && !x.group && x.rsi?.objective)
    .sort((a,b)=>(a.rsi?.objective?.priority??2)-(b.rsi?.objective?.priority??2)).map(x=>{
@@ -80,6 +129,7 @@ export async function projectRsiStatus(store:Store,e:string,owner:string,t:Task,
      return {acceptance:objective!.acceptance,state:label};
    }) : [];
  return {plan:t.id,matter:matter.id,direction:r.handoff?.context?.scopeText??t.text,state,cadence:interval?{kind:"fixed",minutes:interval}:{kind:"adaptive"},
+   ...(pausedWork.length&&{pausedWork}),
    ...(valid&&r.focus&&{goalGap:r.focus}),...(progress.length&&{progress}),
    ...(focus&&{focus}),...(next&&{nextCheckAt:next}),...(check&&{lastCheck:check}),
    ...(writable&&valid&&active(t)&&{controls:{token:rsiControlToken(t,grant),pause:!rsiPaused(t),resume:rsiPaused(t)&&!!profile.rsiEnabled,stop:true}})};
