@@ -275,7 +275,7 @@ test("a running search loses dispatch permission immediately on switch-off and r
   assert.ok(await f.due() > Date.now());
 });
 
-test("ordinary work gets the first slot and four short tasks can trigger another search while a fifth is blocked", async t => {
+test("ordinary work gets the first slot and four short tasks never spawn a new batch while a fifth awaits the owner", async t => {
   const f = await fixture(t);
   await f.toggle(true);
   let scans = 0;
@@ -301,10 +301,12 @@ test("ordinary work gets the first slot and four short tasks can trigger another
   const work = (await f.bot.state()).tasks.filter(task => task.rsi?.kind === "work");
   assert.equal(work.filter(task => task.status === "done").length, 4);
   assert.equal(work.find(task => task.rsi?.item === "E")?.status, "waiting");
-  const early = await f.due();
-  assert.ok(early < fallback);
-  await f.tick(early);
-  assert.equal(scans, 2);
+  assert.equal(await f.due(),fallback);
+  await f.tick(fallback);
+  f.restart();
+  await f.tick(await f.due());
+  assert.equal(scans,1);
+  assert.equal(f.runs.length,7);
 });
 
 test("an instruction changed while paused cannot resurrect queued work from the old project", async t => {
@@ -503,7 +505,7 @@ test("RSI carries decisions across restart, backs off inaccessible sources and r
     await f.complete(task);
   });
   await f.tick();
-  assert.equal(await f.due(),Date.now()+15_000);
+  assert.equal(await f.due(),Date.now());
   f.restart();
   f.onTurn(async (task,prompt)=>{
     assert.match(prompt,/核对新索引 B/);
@@ -645,8 +647,8 @@ test("RSI polls without a model after restart and hands failed CI back to the or
   await f.toggle(true);
   await f.tick();
   assert.equal(hits.length,8);
-  // Re-enabling the whole BOT also requests a separate discovery pass.
-  assert.deepEqual(f.runs.map(t=>t.rsi?.kind),["scan","work","scan"]);
+  // Re-enabling wakes the watcher, never a competing batch.
+  assert.deepEqual(f.runs.map(t=>t.rsi?.kind),["scan","work"]);
   assert.equal(f.bot.busy.size,0);
   outcome="failure";
   f.onTurn(async(task,prompt)=>{
@@ -656,7 +658,7 @@ test("RSI polls without a model after restart and hands failed CI back to the or
     await f.bot.rsiWatch(id,sid,request);
   });
   await f.tick(await next());
-  assert.equal(f.runs.length,4);
+  assert.equal(f.runs.length,3);
   outcome="success";
   f.onTurn(async (task,prompt)=>{
     assert.equal(task.workSession,sid);
@@ -681,8 +683,8 @@ test("owner repository identity persists across scans and serializes separate la
   const seen:string[]=[];
   f.onTurn(async(task,prompt)=>{
     if(task.rsi?.kind==="scan"){
-      for(const key of seen.length?["C"]:["A","B"])
-        await f.bot.execute(task.id,{...item(key),workKind:"coding",objective:{priority:key==="A"?1:2,reason:"更新",acceptance:"可运行",lane:key}});
+      const first=await f.bot.execute(task.id,{...item(seen.length?"C":"A"),workKind:"coding",objective:{priority:1,reason:"更新",acceptance:"可运行",lane:"A"}});
+      if(!seen.length)await f.bot.execute(task.id,{...item("B"),workKind:"coding",objective:{priority:2,reason:"核对索引",acceptance:"索引可查",lane:"B",dependsOn:[first.value.id]}});
       return;
     }
     assert.equal(task.rsi?.project,"example/app");
@@ -745,4 +747,164 @@ test("RSI distinguishes an active remote lookup from a completed job without cop
   const result={seq:5,role:"user" as const,backgroundJobs:[{id:1,identity:"boot:job",exit:128}]};
   assert.equal(shellProgress([...rows,result],0)?.exit,128);
   assert.equal(shellProgress([...rows,result],3),undefined);
+});
+
+test("RSI deduplicates renamed work and holds the next scan through queued work, a restart and missed finish notification",async t=>{
+  const f=await fixture(t,"持续改进 github.com/example/app");
+  await f.toggle(true);
+  let id="",scans=0;
+  f.onTurn(async task=>{
+    assert.equal(task.rsi?.kind,"scan");
+    if(++scans===1){
+      const request={...item("sync"),workKind:"coding",text:"同步分支并完成本地验收"};
+      id=(await f.bot.execute(task.id,request)).value.id;
+      const same=await f.bot.execute(task.id,{...request,key:"changed-key"});
+      assert.equal(same.value.id,id);
+      for(const key of ["重建副本并同步","在已有副本验收合并结果"]){
+        const other=await f.bot.execute(task.id,{...item(key),workKind:"coding",objective:{reason:key,acceptance:key,lane:key}});
+        assert.equal(other.value.code,"rsi_project_pending");
+      }
+    }
+    await f.bot.recordRsiCheckpoint(task.id,task.workSession!,{state:scans===1?"review":"idle",observation:"核查实际进展",next:"等待新变化"});
+  });
+  await f.tick();
+  const fallback=await f.due();
+  await f.bot.updateTask(id,x=>{x.nextCheckAt=fallback+86400000;});
+  f.restart();
+  for(let i=0;i<3;i++)await f.tick(await f.due());
+  assert.equal(scans,1);
+  assert.equal((await f.bot.state()).tasks.filter(x=>x.rsi?.kind==="work").length,1);
+  // Simulate a committed terminal row with both afterCommit and deadline wake lost.
+  await f.bot.updateTask(id,x=>{x.status="done";x.finishedAt=Date.now();},{schedule:false,notify:false});
+  assert.ok(await f.due()>Date.now());
+  f.restart();
+  const poll=()=>(f.bot as any).pollRsiFallback();
+  await Promise.all([poll(),poll()]);
+  for(let i=0;i<500&&!await f.bot.waitIdle(0);i++)await sleep(10);
+  assert.equal(scans,2,"the poll alone recovers a lost notification");
+  await f.tick();
+  assert.equal(scans,2);
+  assert.equal((await f.plan()).rsi?.lastCheck?.outcome,"empty");
+  await poll();
+  assert.equal(scans,2,"idle backoff survives a redundant poll");
+});
+
+test("RSI retains one worker on an unverified result and requires fresh evidence before closure",async t=>{
+  const f=await fixture(t);
+  await f.toggle(true);
+  let id="",sid="",attempts=0;
+  f.onTurn(async(task,prompt)=>{
+    if(task.rsi?.kind==="scan"){
+      assert.equal(id,"");
+      id=(await f.bot.execute(task.id,item("check"))).value.id;
+      return;
+    }
+    assert.equal(task.id,id);
+    if(!sid)sid=task.workSession!;
+    assert.equal(task.workSession,sid);
+    if(++attempts===2)assert.match(prompt,/未核对索引/);
+    const gate=new HostDeliveryGate(f.store,await f.store.session(sid),new AbortController().signal,new Redactor());
+    const result=await f.bot.execute(id,{action:"complete",text:"已整理记录",summary:"已整理记录",deliverableRef:[],
+      ...(attempts===1&&{caveats:["未核对索引"]})},undefined,undefined,[],undefined,{hostDeliveryGate:gate});
+    assert.equal(result.value.code,attempts===1?"rsi_repair":"rsi_blocked",JSON.stringify(result.value));
+    assert.ok(result.stop);
+  });
+  await f.tick();
+  await f.tick();
+  assert.equal((await f.bot.findTask(id))?.status,"queued");
+  f.restart();
+  await f.tick();
+  assert.equal((await f.bot.findTask(id))?.status,"waiting");
+  const notices=await f.deliveries();
+  assert.equal(notices.length,1);
+  assert.match(notices[0].text||"",/未核对索引/);
+  assert.equal(notices[0].deliveryQuality,undefined);
+  assert.equal((await f.bot.findTask(id))?.deliveryVersions?.length||0,0);
+  await f.tick(await f.due());
+  assert.equal((await f.deliveries()).length,1);
+  assert.equal(f.runs.length,3);
+});
+
+test("RSI repairs a partial in place, then a single completed-batch event triggers discovery before the fallback",async t=>{
+  const f=await fixture(t);
+  await f.toggle(true);
+  let id="",sid="",scans=0;
+  f.onTurn(async task=>{
+    if(task.rsi?.kind==="scan"){
+      if(++scans===1)id=(await f.bot.execute(task.id,item("index"))).value.id;
+      return;
+    }
+    assert.equal(task.id,id);
+    if(!sid){
+      sid=task.workSession!;
+      const gate=new HostDeliveryGate(f.store,await f.store.session(sid),new AbortController().signal,new Redactor());
+      const result=await f.bot.execute(id,{action:"complete",text:"已整理记录",summary:"已整理记录",deliverableRef:[],caveats:["尚未检查索引"]},
+        undefined,undefined,[],undefined,{hostDeliveryGate:gate});
+      assert.equal(result.value.code,"rsi_repair");
+      return;
+    }
+    assert.equal(task.workSession,sid);
+    await f.store.append(sid,{role:"tool",callId:"verify",name:"read",text:"索引记录 "+id});
+    await f.complete(task);
+  });
+  await f.tick();
+  const fallback=await f.due();
+  await f.tick();
+  assert.equal((await f.deliveries()).length,0);
+  f.restart();
+  await f.tick();
+  assert.equal((await f.bot.findTask(id))?.status,"done");
+  assert.equal((await f.deliveries()).length,1);
+  assert.equal((await f.bot.findTask(id))?.rsi?.repair,undefined);
+  assert.equal(await f.due(),Date.now());
+  assert.ok(Date.now()<fallback);
+  await f.tick();
+  assert.equal(scans,2);
+  await f.tick();
+  assert.equal(scans,2);
+});
+
+test("real post-commit wake advances a batch with no polling or clock advancement",async t=>{
+  const f=await fixture(t);
+  await f.toggle(true);
+  let scans=0;
+  f.onTurn(async task=>{
+    if(task.rsi?.kind==="scan"){
+      if(++scans===1)await f.bot.execute(task.id,item("event"));
+      await f.bot.recordRsiCheckpoint(task.id,task.workSession!,{state:scans===1?"review":"idle",observation:"检查索引",next:"复查变化"});
+    }else await f.complete(task);
+  });
+  await f.tick();
+  const before=Date.now();
+  // No start() and no heartbeat. Restore only the real event path.
+  f.bot.wake=Employee.prototype.wake;
+  f.bot.schedule();
+  for(let i=0;i<600 && (scans<2 || !await f.bot.waitIdle(0));i++)await sleep(10);
+  assert.equal(Date.now(),before);
+  assert.deepEqual(f.runs.map(x=>x.rsi?.kind),["scan","work","scan"]);
+  assert.equal((await f.plan()).rsi?.lastCheck?.outcome,"empty");
+  assert.ok(await f.due()>Date.now());
+});
+
+test("queued work checks what finished on its resource while waiting, even across restart",async t=>{
+  const f=await fixture(t);
+  await f.toggle(true);
+  let first="";
+  f.onTurn(async(task,prompt)=>{
+    if(task.rsi?.kind==="scan"){
+      for(const key of ["prior","later"])await f.bot.execute(task.id,{...item(key),objective:{reason:"需要更新",acceptance:key,lane:"shared"}});
+      return;
+    }
+    if(!first)first=task.id;
+    else{
+      assert.match(prompt,/排队期间同一委托已有工作结束/);
+      assert.ok(prompt.includes(first));
+    }
+    await f.complete(task);
+  });
+  await f.tick();
+  await f.tick();
+  f.restart();
+  await f.tick();
+  assert.equal(f.runs.length,3);
 });
