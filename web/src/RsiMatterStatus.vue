@@ -2,7 +2,7 @@
 import {computed,ref,watch} from "vue";
 import Icon from "./Icon.vue";
 import {shortTime} from "./task-status.js";
-const props=defineProps({status:Object,employeeId:String,api:Function,readOnly:Boolean,showDirection:Boolean});
+const props=defineProps({status:Object,employeeId:String,api:Function,readOnly:Boolean,showDirection:Boolean,labelOnly:Boolean,menuOnly:Boolean});
 const emit=defineEmits(["refresh"]);
 const menu=ref(false),stopping=ref(false),busy=ref(false),problem=ref("");
 const labels={waiting_origin:"等待原事项交付",checking:"正在检查",working:"本批正在处理",waiting_scan:"等待复扫",paused:"已暂停",needs_owner:"需要你处理",stopped:"已停止",authority_invalid:"授权已失效",waiting_capacity:"等待调度资源",global_off:"自动运行已关闭或休眠"};
@@ -11,31 +11,40 @@ const cadence=computed(()=>props.status?.cadence?.kind==="fixed"?"每批完成�
 const time=n=>Number.isFinite(n)&&n>0?shortTime(n):"";
 const last=computed(()=>{const c=props.status?.lastCheck;if(!c||!time(c.at))return "";return "上次检查 "+time(c.at)+" · "+({found:"发现 "+c.count+" 项新工作",empty:"无新事项",failed:"检查未完成",waiting:"等待外部结果",blocked:"暂时无法核实",unknown:"未收到检查结论"}[c.outcome]||"结果待确认");});
 const next=computed(()=>props.status?.state==="waiting_scan"&&time(props.status.nextCheckAt)?"下次检查 "+time(props.status.nextCheckAt):"");
-const controls=computed(()=>!props.readOnly&&props.status?.controls);
-watch(()=>[props.status?.plan,props.status?.controls?.token,props.employeeId,props.readOnly],()=>{menu.value=false;stopping.value=false;problem.value="";});
+const controls=computed(()=>{
+ const c=props.status?.controls;
+ return !props.readOnly&&c&&(c.pause||c.resume||c.stop)?c:null;
+});
+// A refreshed projection object alone is not a new authorization. Keep
+// the pending confirmation across unchanged receipts, but discard it on
+// a real plan/token/authority change.
+watch([()=>props.status?.plan,()=>props.status?.matter,()=>props.status?.controls?.token,()=>props.employeeId,()=>props.readOnly],()=>{menu.value=false;stopping.value=false;problem.value="";});
 async function act(action){
  const s=props.status,bot=props.employeeId,control=controls.value;if(busy.value||!control?.[action])return;
  if(action==="stop"&&!stopping.value){stopping.value=true;return;}
  busy.value=true;menu.value=false;stopping.value=false;
- try{await props.api("/employees/"+encodeURIComponent(bot)+"/rsi-control","POST",{plan:s.plan,matter:s.matter,token:control.token,action});}
+ let succeeded=false;
+ try{await props.api("/employees/"+encodeURIComponent(bot)+"/rsi-control","POST",{plan:s.plan,matter:s.matter,token:control.token,action});succeeded=true;}
  catch{if(props.employeeId===bot&&props.status?.plan===s.plan)problem.value="委托状态已变化，已刷新。";}
- finally{busy.value=false;if(props.employeeId===bot&&props.status?.plan===s.plan)emit("refresh");}
+ finally{busy.value=false;if(props.employeeId===bot&&props.status?.plan===s.plan)emit("refresh",succeeded);}
 }
 </script>
 <template>
- <section v-if="status" class="rsi-state" :data-rsi-state="status.state" aria-label="持续委托">
-  <div class="rsi-row"><span class="rsi-dot" aria-hidden="true"></span><strong>{{state}}</strong><span class="rsi-cadence">{{cadence}}</span>
-   <div v-if="controls" class="rsi-menu">
-    <button type="button" class="rsi-more" aria-label="持续委托操作" :aria-expanded="menu" :disabled="busy" @click="menu=!menu;stopping=false"><Icon name="more" :size="18"/></button>
-    <div v-if="menu" class="rsi-actions">
-     <button v-if="controls.pause" type="button" @click="act('pause')">暂停</button>
-     <button v-if="controls.resume" type="button" @click="act('resume')">继续</button>
-     <button v-if="controls.stop" type="button" @click="act('stop')">{{stopping?"确认停止":"停止…"}}</button>
+ <section v-if="status&&(!menuOnly||controls)" :class="menuOnly?'rsi-control-group':{'rsi-state':true,'rsi-label-only':labelOnly}" :data-rsi-state="menuOnly?undefined:status.state" :aria-label="menuOnly?'持续委托操作':'持续委托'">
+  <div class="rsi-row"><template v-if="!menuOnly"><span class="rsi-dot" aria-hidden="true"></span><strong>{{state}}</strong><span v-if="!labelOnly" class="rsi-cadence">{{cadence}}</span></template>
+   <div v-if="controls&&!labelOnly" class="rsi-menu" :class="{'rsi-menu-inline':menuOnly}">
+    <button v-if="!menuOnly" type="button" class="rsi-more" aria-label="持续委托操作" :aria-expanded="menu" :disabled="busy" @click="menu=!menu;stopping=false"><Icon name="more" :size="18"/></button>
+    <div v-if="menuOnly||menu" class="rsi-actions" :class="{'rsi-inline-actions':menuOnly}">
+     <small v-if="menuOnly&&showDirection&&status.direction" class="rsi-control-title" :title="status.direction">{{status.direction}}</small>
+     <button v-if="controls.pause" type="button" :disabled="busy" @click="act('pause')">暂停</button>
+     <button v-if="controls.resume" type="button" :disabled="busy" @click="act('resume')">继续</button>
+     <button v-if="controls.stop" type="button" :disabled="busy" @click="act('stop')">{{stopping?"确认停止":"停止…"}}</button>
      <small v-if="stopping">停止后需要新的明确委托才能重新开始。</small>
      <button v-if="stopping" type="button" @click="stopping=false">取消</button>
     </div>
    </div>
   </div>
+  <template v-if="!labelOnly&&!menuOnly">
   <div v-if="showDirection&&status.direction" class="rsi-direction" :title="status.direction">{{status.direction}}</div>
   <details v-if="status.goalGap||status.progress?.length" class="rsi-focus">
    <summary>目标与验收进展<span v-if="status.progress?.length"> · {{status.progress.length}} 项</span></summary>
@@ -48,6 +57,7 @@ async function act(action){
    <div>下次核查 · {{status.focus.next}}</div>
   </details>
   <div v-if="last||next" class="rsi-checks"><span v-if="last">{{last}}</span><span v-if="next">{{next}}</span></div>
+  </template>
   <small v-if="problem" role="status">{{problem}}</small>
  </section>
 </template>
@@ -68,4 +78,17 @@ async function act(action){
 .rsi-actions{position:absolute;right:0;top:100%;z-index:6;width:155px;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:4px;box-shadow:0 6px 20px #0002;display:grid}
 .rsi-actions button{background:transparent;text-align:left;border:0;color:var(--text);min-height:38px;padding:5px 10px;cursor:pointer;border-radius:5px}
 .rsi-actions button:hover{background:var(--surface-2)}.rsi-actions small{padding:5px 10px;color:var(--muted);font-size:12px}
+/* Only the matter title and its own existing menu use these compact modes.
+   The standalone intent list keeps its full original status presentation. */
+.rsi-label-only{display:inline-flex;align-items:center;margin:0;padding:0;max-width:100%}
+.rsi-label-only .rsi-row{gap:5px}.rsi-label-only .rsi-row strong{font-size:12px;font-weight:500;color:var(--text-2)}
+.rsi-label-only .rsi-dot{width:6px;height:6px}
+.rsi-control-group{min-width:0;max-width:100%;border-top:1px solid var(--border);margin-top:3px;padding-top:3px}
+.rsi-control-group .rsi-row{display:grid}
+.rsi-menu-inline{margin:0}
+.rsi-inline-actions{position:static;box-shadow:none;border:0;border-radius:0;padding:0;width:auto;background:transparent}
+.rsi-inline-actions button{min-height:44px;white-space:normal}
+.rsi-inline-actions button:disabled{opacity:.5;cursor:default}
+.rsi-control-title{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;max-width:220px}
+.rsi-control-group>small{display:block;padding:5px 10px;color:var(--muted);font-size:12px}
 </style>

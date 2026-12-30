@@ -411,7 +411,7 @@ function measureRenderedRows() {
   }
   if (changed) {
     heightVersion.value++;
-    if (aboveDelta !== 0 && !stick.stickToBottom.value && transcript.value) {
+    if (aboveDelta !== 0 && !stick.stickToBottom.value && transcript.value && !stick.preserveMeasuredAnchor()) {
       adjustingVirtualScroll = true;
       transcript.value.scrollTop += aboveDelta;
       adjustingVirtualScroll = false;
@@ -930,12 +930,12 @@ async function chooseView(nextMode) {
 
 function openMessageTask(taskId, target) {
   if (!taskId) return;
+  if (target?.view) {emit("task", taskId, target);return;}
   if (selectedTopic.value?.taskId === taskId) {
     if (viewMode.value !== "topic") void chooseView("topic");
-    if (!target?.view) return;
+    return;
   }
-  if (target?.view) emit("task", taskId, target);
-  else emit("task", taskId);
+  emit("task", taskId);
 }
 
 function exitTopic() {

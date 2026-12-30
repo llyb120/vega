@@ -359,6 +359,7 @@ const employee = ref({
   employeeTaskFocus = ref(""),
   employeeIntentAnchor = ref(""),
   employeeMatterLocation = ref(null),
+  employeeMatterTaskFocus = shallowRef(null),
   employeeArtifactFocus = ref(null),
   employeeFocusedTask = ref(null),
   employeeScheduleEditTaskId = ref(""),
@@ -414,6 +415,10 @@ const employee = ref({
   importance = ref(1),
   activeTaskCount = ref(null);
 const employeeMatterAnchor=computed(()=>employeeMatterLocation.value?.employee===selectedEmployee.value?employeeMatterLocation.value.anchor:"");
+watch([selectedEmployee,employeeTab,employeeMatterAnchor],()=>{
+ const focus=employeeMatterTaskFocus.value;
+ if(focus&&(employeeTab.value!=="intent"||focus.employee!==selectedEmployee.value||focus.anchor!==employeeMatterAnchor.value))employeeMatterTaskFocus.value=null;
+});
 watch(selectedEmployee, () => {
   copyModalOpen.value = false;
   employeeIntentAnchor.value = "";
@@ -484,7 +489,7 @@ const selectedChatTopic = computed(() => {
     : (selectedChatTopicMeta.value?.id === id ? selectedChatTopicMeta.value.title : "");
   return { taskId: id, title: title || id, openTick: selectedChatTopicTick.value };
 });
-let chatArtifactFocusSeq = 0, chatMatterNavigationSeq=0, chatMatterNavigation=null;
+let chatArtifactFocusSeq = 0, chatMatterNavigationSeq=0, chatMatterNavigation=null, matterTaskFocusSeq=0;
 // The source may be a genuine child execution, never a route anchor. A
 // delayed source resolution must not replace another BOT/tab or click.
 function cancelChatMatterNavigation(){
@@ -495,7 +500,7 @@ function visibleChatMatterSource(){
   return employeeWorkspaceActive.value&&chatVisible.value&&!creatingEmployee.value&&!employee.value.readOnly&&
     employee.value.id===selectedEmployee.value&&employeeTabs.value.some(([id])=>id==="chat");
 }
-async function openChatMatterSource(taskId){
+async function openChatMatterSource(taskId,meta){
   const bot=selectedEmployee.value,actor=user.value?.id,fromTab=employeeTab.value;
   if(!bot||!actor||!visibleChatMatterSource())return;
   const seq=++chatMatterNavigationSeq;
@@ -507,10 +512,19 @@ async function openChatMatterSource(taskId){
     // The exact authorized historical/native catalogue returns a canonical
     // matter root or null. Do not guess it from the child, active list,
     // title, current selection, or another BOT's task record.
-    if(result?.focused===null){await openEmployeeTask(taskId,undefined,current);return;}
+    if(result?.focused===null){
+      if(meta?.fallback==="topic"){employeeTab.value="chat";setChatTopic(taskId);}
+      else await openEmployeeTask(taskId,undefined,current);
+      return;
+    }
     const focus=result?.focused;
     if(typeof focus?.id!=="string"||!focus.id||typeof focus?.anchor!=="string"||!focus.anchor||focus.anchor.length>128||/[\u0000-\u001f\/]/.test(focus.anchor))throw Error("Invalid matter source");
+    // Header/task-reference links used to open a task topic. Keep that
+    // explicit continuation context while adding the exact matter pane; a
+    // footer's dedicated matter shortcut must not alter the existing chat.
+    if(meta?.fallback==="topic"&&selectedChatTaskId.value!==taskId)setChatTopic(taskId);
     openArtifactMatter(focus);
+    employeeMatterTaskFocus.value={employee:bot,anchor:focus.anchor,task:taskId,tick:++matterTaskFocusSeq};
   }catch(e){if(current())toast("暂时无法打开这条事项记录");}
   finally{if(chatMatterNavigation===request)chatMatterNavigation=null;}
 }
@@ -530,7 +544,7 @@ function openChatTaskTopic(id, meta) {
     void openEmployeeTask(taskId,meta);return;
   }
   if(meta?.view==="matter"){
-    void openChatMatterSource(taskId);return;
+    void openChatMatterSource(taskId,meta);return;
   }
   if (meta?.title) selectedChatTopicMeta.value = { id: taskId, title: String(meta.title) };
   employeeTab.value = "chat";
@@ -3998,7 +4012,7 @@ const unread = useUnread(
                 :key="user.id + ':' + selectedEmployee + ':' + Boolean(employee.mine) + ':' + Boolean(employee.readOnly) + ':' + user.role + ':' + employeeChatEpoch"
                 :employee-id="selectedEmployee" :api="api"
                 :tasks="employee.tasks" :admin="isAdmin" :record-revision="employeeSessionVersion" @inspect-session="matterRecordSession=$event" :active="employeeWorkspaceActive && employeeTab === 'intent'" :live-revision="employeeIntentRevision" @seen-update="seenWorkspaceUpdate"
-                :side-panel="desktopSplit" :preferred-task-id="employeeMatterAnchor || employeeIntentAnchor" :route-anchor="employeeMatterAnchor" :read-only="!canExecute || !!employee.readOnly"
+                :side-panel="desktopSplit" :preferred-task-id="employeeMatterAnchor || employeeIntentAnchor" :route-anchor="employeeMatterAnchor" :task-focus="employeeMatterTaskFocus" :read-only="!canExecute || !!employee.readOnly"
                 @close="closeWorkspacePanel()" @open-chat="employeeTab = 'chat'"
                 @select-anchor="employeeIntentAnchor = $event" @navigate-anchor="navigateMatterAnchor" @invalid-anchor="clearInvalidMatterAnchor" @open-artifacts="openMatterArtifacts"
                 @refresh-list="refreshEmployee(false, { fresh: true })"

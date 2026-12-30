@@ -33,6 +33,94 @@ export function useStickBottom(containerRef, options = {}) {
   let smoothResetTimer = null;
   let preserving = false;
   let anchorVersion = 0;
+  // Detached readers need a message identity and an in-viewport offset, not
+  // just a pixel scrollTop: narrowing a side panel reflows every prior row.
+  // Keep only the current surface's actual DOM reference and geometry.
+  let readingAnchor = null;
+
+  function layoutGeometry(el) {
+    return [el.clientWidth || 0, el.clientHeight || 0, el.scrollHeight || 0];
+  }
+
+  function changedGeometry(el, record = readingAnchor) {
+    return !!record && record.el === el && layoutGeometry(el).some((v, i) => v !== record.geometry[i]);
+  }
+
+  function captureReadingAnchor(el, fresh = false) {
+    const content = options.content?.value;
+    if (!content?.querySelectorAll || !el?.getBoundingClientRect || stickToBottom.value || options.active?.() === false || !el.clientWidth || !el.clientHeight) {
+      readingAnchor = null;
+      return;
+    }
+    // Native clamp/resize scroll events may be delivered before the resize
+    // callback. Do not replace the pre-resize reading position with the
+    // now-wrong message. Explicit reader input invalidates it separately.
+    if (!fresh && changedGeometry(el)) return;
+    const top = el.getBoundingClientRect().top, bottom = top + el.clientHeight;
+    const row = [...content.querySelectorAll("[data-message-seq]")].find(node => {
+      const r = node.getBoundingClientRect();
+      return r.bottom > top + 4 && r.top < bottom;
+    });
+    readingAnchor = row ? {el, content, row, seq: row.dataset.messageSeq, offset:row.getBoundingClientRect().top - top, geometry:layoutGeometry(el)} : null;
+  }
+
+  function restoreReadingAnchor(el, content) {
+    const record = readingAnchor;
+    if (!record || record.el !== el || record.content !== content || preserving || stickToBottom.value || options.active?.() === false || !el.clientWidth || !el.clientHeight) {
+      captureReadingAnchor(el, true);
+      return;
+    }
+    const row = content.contains?.(record.row) ? record.row : [...content.querySelectorAll("[data-message-seq]")].find(node => node.dataset.messageSeq === record.seq);
+    if (row) {
+      const r = row.getBoundingClientRect(), viewport = el.getBoundingClientRect();
+      // If the anchored row itself becomes shorter, keep at least one line
+      // within the viewport rather than retaining an impossible old offset.
+      const offset = Math.max(1 - r.height, Math.min(record.offset, el.clientHeight - 1));
+      const shift = r.top - viewport.top - offset;
+      if (Math.abs(shift) > 1) {
+        preserving = true;
+        try {
+          el.scrollTop += shift;
+          lastScrollTop = anchorTop = el.scrollTop;
+          lastScrollHeight = el.scrollHeight || 0;
+          lastViewportHeight = el.clientHeight || 0;
+          minMaxTop = Math.max(0, lastScrollHeight - lastViewportHeight);
+          awayFromBottom.value = distanceFromBottom(el) > reattachThreshold;
+        } finally { preserving = false; }
+      }
+    }
+    captureReadingAnchor(el, true);
+  }
+
+  // A measured virtual row is already positioned by the real DOM. When
+  // there is a live saved reader anchor, let that single mechanism restore
+  // its offset after the virtual height cache updates, rather than also
+  // applying an estimated above-row delta. If the anchor is absent, the
+  // virtual list retains its previous fallback. Do not win over a new input.
+  function preserveMeasuredAnchor() {
+    const record = readingAnchor, el = containerRef?.value, content = options.content?.value;
+    if (!record || record.el !== el || record.content !== content ||
+        !content?.contains?.(record.row) || preserving || stickToBottom.value ||
+        options.active?.() === false || !el.clientWidth || !el.clientHeight) return false;
+    void nextTick(() => {
+      if (readingAnchor === record && containerRef?.value === el && options.content?.value === content) {
+        restoreReadingAnchor(el, content);
+      }
+    });
+    return true;
+  }
+
+  // A fresh user gesture outranks any saved pre-reflow offset. Only treat a
+  // pointer in the scroll-bar gutter as drag input; clicking a source card
+  // to open a side panel should retain the reading position.
+  function onReadingPointer(event) {
+    const el = containerRef?.value;
+    if (event?.pointerType === "touch" || (event?.target === el && el?.getBoundingClientRect &&
+        event.clientX >= el.getBoundingClientRect().right - Math.max(16,(el.offsetWidth||0)-(el.clientWidth||0)))) readingAnchor=null;
+  }
+  function onReadingKey(event) {
+    if (["ArrowUp","ArrowDown","PageUp","PageDown","Home","End"," "].includes(event?.key) && !event.target?.closest?.("button,a,input,textarea,select,[contenteditable]")) readingAnchor=null;
+  }
   let rafId = 0;
   let pendingForce = false;
   let pendingBehavior = "instant";
@@ -105,6 +193,7 @@ export function useStickBottom(containerRef, options = {}) {
 
   function onWheel(event) {
     if (!event) return;
+    readingAnchor = null;
     if (event.deltaY < 0) {
       detach();
     } else if (event.deltaY > 0 && !stickToBottom.value && isNearBottom()) {
@@ -116,10 +205,12 @@ export function useStickBottom(containerRef, options = {}) {
   }
 
   function onTouchStart(event) {
+    readingAnchor = null;
     lastTouchY = event?.touches?.[0]?.clientY ?? null;
   }
 
   function onTouchMove(event) {
+    readingAnchor = null;
     const y = event?.touches?.[0]?.clientY;
     if (lastTouchY != null && y != null && y - lastTouchY > 2) {
       // Finger dragging downward scrolls content upward toward older messages.
@@ -153,6 +244,12 @@ export function useStickBottom(containerRef, options = {}) {
       anchorTop = top;
       return;
     }
+    // Width/content reflow and its browser scroll clamp are not a genuine
+    // upward/downward gesture and must not relock an old-history reader.
+    if (!stickToBottom.value && changedGeometry(el)) {
+      lastScrollTop = anchorTop = top;
+      return;
+    }
     if (smoothActive) {
       if (dist <= 2) clearSmooth();
       else if (top >= lastScrollTop - 2) armSmoothWatchdog(220);
@@ -163,6 +260,7 @@ export function useStickBottom(containerRef, options = {}) {
       lastScrollTop = top;
       anchorTop = layoutClamp ? top : Math.max(anchorTop, top);
       if (dist <= reattachThreshold) awayFromBottom.value = false;
+      captureReadingAnchor(el);
       return;
     }
     if (movedUp && !layoutClamp) {
@@ -181,6 +279,7 @@ export function useStickBottom(containerRef, options = {}) {
       anchorTop = top;
     }
     lastScrollTop = top;
+    captureReadingAnchor(el);
   }
 
   function bind(el) {
@@ -197,6 +296,10 @@ export function useStickBottom(containerRef, options = {}) {
     el.addEventListener("wheel", onWheel, { passive: true });
     el.addEventListener("touchstart", onTouchStart, { passive: true });
     el.addEventListener("touchmove", onTouchMove, { passive: true });
+    if (options.content) {
+      el.addEventListener("pointerdown", onReadingPointer, { passive: true });
+      el.addEventListener("keydown", onReadingKey, { passive: true });
+    }
   }
 
   function unbind() {
@@ -206,8 +309,13 @@ export function useStickBottom(containerRef, options = {}) {
       boundEl.removeEventListener("wheel", onWheel);
       boundEl.removeEventListener("touchstart", onTouchStart);
       boundEl.removeEventListener("touchmove", onTouchMove);
+      if (options.content) {
+        boundEl.removeEventListener("pointerdown", onReadingPointer);
+        boundEl.removeEventListener("keydown", onReadingKey);
+      }
     }
     boundEl = null;
+    readingAnchor = null;
   }
 
   function performScroll(force, behavior) {
@@ -333,12 +441,14 @@ export function useStickBottom(containerRef, options = {}) {
   }
 
   function lock() {
+    readingAnchor = null;
     stickToBottom.value = true;
     awayFromBottom.value = false;
     unreadCount.value = 0;
   }
 
   function unlock() {
+    readingAnchor = null;
     clearSmooth();
     stickToBottom.value = false;
     cancelPendingScroll(false);
@@ -355,6 +465,7 @@ export function useStickBottom(containerRef, options = {}) {
     const prevHeight = el.scrollHeight;
     const prevTop = el.scrollTop;
     const version = anchorVersion;
+    readingAnchor = null;
     preserving = true;
     try {
       const res = await fn();
@@ -369,7 +480,10 @@ export function useStickBottom(containerRef, options = {}) {
       }
       return res;
     } finally {
-      if (version === anchorVersion) preserving = false;
+      if (version === anchorVersion) {
+        preserving = false;
+        captureReadingAnchor(el, true);
+      }
     }
   }
 
@@ -398,6 +512,7 @@ export function useStickBottom(containerRef, options = {}) {
       if (!awayFromBottom.value) stickToBottom.value = true;
     } finally {
       preserving = false;
+      captureReadingAnchor(el, true);
     }
     return true;
   }
@@ -411,13 +526,17 @@ export function useStickBottom(containerRef, options = {}) {
     ? watch([() => containerRef?.value, () => options.content.value, () => options.active?.() !== false],
         ([el, content, active], _, onCleanup) => {
           if (!active || !el || !content) return;
+          captureReadingAnchor(el, true);
           const observer = new ResizeObserver(() => {
             observeMaxTop(el);
-            if (!preserving && stickToBottom.value && !rafId) void scrollToBottom();
+            if (!preserving && stickToBottom.value) {
+              readingAnchor = null;
+              if (!rafId) void scrollToBottom();
+            } else if (!preserving) restoreReadingAnchor(el, content);
           });
           observer.observe(el);
           observer.observe(content);
-          onCleanup(() => observer.disconnect());
+          onCleanup(() => {observer.disconnect();readingAnchor=null;});
         }, { immediate: true, flush: "post" })
     : null;
 
@@ -449,6 +568,7 @@ export function useStickBottom(containerRef, options = {}) {
     unlock,
     resetUnread,
     preservePosition,
+    preserveMeasuredAnchor,
     saveScrollPosition,
     restoreScrollPosition,
     dispose,
