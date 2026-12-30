@@ -52,6 +52,10 @@ const title = computed(() => assist.value?.title || defaultAssistTitle(kind.valu
 const hint = computed(() => assist.value?.hint || defaultAssistHint(assist.value || undefined));
 const options = computed(() => assist.value?.options || []);
 const fields = computed(() => assist.value?.fields || []);
+// In chat the question is already the heading. Leave approvals, high-risk
+// decisions, forms and the separate matter view in their full presentation.
+const chatChoice = computed(() => props.questionShown && !props.directChoice && kind.value === "choice" &&
+  options.value.length > 0 && !fields.value.length && !options.value.some(o => o.partialDelivery || o.tone === "danger"));
 const allowCustomFields = computed(() => inlineTaskAssist(props.task));
 const images = computed(() => assist.value?.images || []);
 const browser = computed(() => assist.value?.browser || null);
@@ -270,9 +274,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="attention-block assist-card"  :class="['kind-' + kind, { compact }]">
+  <section class="attention-block assist-card"  :class="['kind-' + kind, { compact, 'chat-choice': chatChoice }]">
     <header class="assist-head">
-      <h3><Icon :name="headerIcon" :size="16" /><span>{{ title }}</span></h3>
+      <h3><Icon v-if="!chatChoice" :name="headerIcon" :size="16" /><span>{{ title }}</span></h3>
       <div class="assist-badges">
         <span v-if="isCredentialKind" class="badge ok">加密存密码本</span>
         <span v-if="options.length" class="badge">{{ assist?.multiSelect ? '可多选' : directChoice && !fields.length && options.every(o=>!o.needsDetail&&o.tone!=='danger') ? '点选即回复' : '单选' }}</span>
@@ -378,8 +382,8 @@ onBeforeUnmount(() => {
           </span>
           <span class="option-body">
             <span class="option-title">
-              <strong>{{ opt.label }}</strong>
-              <span v-if="opt.recommended && !/[（(]推荐[）)]$/.test(opt.label)" class="badge ok">推荐</span>
+              <strong>{{ opt.recommended ? opt.label.replace(/\s*[（(]推荐[）)]$/, "") || opt.label : opt.label }}</strong>
+              <span v-if="opt.recommended" class="badge ok">推荐</span>
               <span v-if="opt.partialDelivery" class="badge warn-pill">接受部分交付</span>
               <span v-if="opt.needsDetail" class="badge">需补充说明</span>
             </span>
@@ -480,7 +484,8 @@ onBeforeUnmount(() => {
             rows="2"
             maxlength="8000"
             :disabled="busy"
-            :placeholder="needsDetail ? '请补充具体说明（必填，Ctrl+Enter 提交）…' : '可选：补充其他说明或备注（Ctrl+Enter 提交）'"
+            :aria-required="needsDetail"
+            :placeholder="needsDetail ? '请补充具体说明（必填，Ctrl+Enter 提交）…' : chatChoice ? '补充说明（选填）' : '可选：补充其他说明或备注（Ctrl+Enter 提交）'"
             @keydown="onTextareaKeydown($event, submitStructured)"
           ></textarea>
         </template>
@@ -594,4 +599,8 @@ onBeforeUnmount(() => {
 .assist-submit-form textarea, .assist-manual-form textarea { width: 100%; background: var(--surface); }
 .assist-manual-fold summary { color: var(--text-2); font-size: 12px; font-weight: 500; }
 .assist-manual-fold[open] summary { margin-bottom: 8px; }
+.assist-card.chat-choice { padding: 0; margin-top: 8px; border: 0; background: transparent; }
+.chat-choice .assist-head h3 { font-size: 12px; font-weight: 500; color: var(--text-2); }
+.chat-choice .option-title strong { font-weight: 600; }
+.chat-choice .assist-submit-form textarea:placeholder-shown:not([aria-required="true"]) { height: 42px; }
 </style>

@@ -55,6 +55,15 @@ test("task details and work panel post readable choices with stable keys on narr
           check(decisionCalls.length===1 && decisionCalls[0][0]==="/employees/e/control" && decisionCalls[0][1]==="POST" &&
             decisionCalls[0][2].action==="answer" && decisionCalls[0][2].assistChoice.prompt==="attention:3:123" &&
             decisionCalls[0][2].assistChoice.refs[0].key===key && !getButton(label),"missing, duplicate or unbound chat decision");
+          const recommended={...decision,waitingAssist:{...decision.waitingAssist,options:[
+            {label:label+"（推荐）",value:key,recommended:true},{label:"保持原基线",value:"hold"}]}};
+          await mount(ChatMessage,{...props,tasks:[recommended]});
+          const firstOption=document.querySelector(".assist-option");
+          check(firstOption?.querySelector("strong").textContent===label&&firstOption.querySelector(".badge.ok")?.textContent==="推荐"&&
+            document.querySelector(".assist-card.chat-choice"),"the chat recommendation should appear once, apart from the option label");
+          const danger={...decision,waitingAssist:{...decision.waitingAssist,options:[{label,value:key,tone:"danger"},{label:"取消"}]}};
+          await mount(ChatMessage,{...props,tasks:[danger]});
+          check(document.querySelector(".assist-card:not(.chat-choice) .assist-head .icon-svg"),"dangerous choices must keep their warning");
           for(const change of [{canAnswer:false},{tasks:[{...decision,attentionSeq:4,waitingNoticeId:"next-question"}]},{tasks:[{...decision,status:"done"}]},
             {groupId:"g",tasks:[{...decision,canApprove:false}]},{groupId:"g",tasks:[{...decision,employeeId:"other"}]}]){
             await mount(ChatMessage,{...props,...change});
