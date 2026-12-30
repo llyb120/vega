@@ -53,6 +53,14 @@ export class HostDeliveryGate {
   preflight(task:Task,rows:readonly Readonly<Message>[],delivery:HostDeliveryProposal,renderedReply?:string){
     return this.check(task,rows,delivery,renderedReply);
   }
+  private async currentChecks(rows: readonly Readonly<Message>[]) {
+    const evidence = await designEvidence(this.store, this.session, rows, this.redact, undefined, {includeUiMutations:true});
+    const checks = evidence.proofs.filter(p => p.kind === "verification");
+    return {
+      checkedEdits: new Set(checks.flatMap(p => p.checkedEdits || [])),
+      results: checks.map(({ref, subject, detail}) => ({ref, subject, detail})),
+    };
+  }
   async codingPreflight(task: Task) {
     if (!hasCodingDesign(this.session) || task.workSession !== this.session.id) return;
     const boundary = Math.max(task.cycleBoundarySeq || 0, this.session.checkpointSeq || 0);
@@ -61,7 +69,11 @@ export class HostDeliveryGate {
         buildCodeCheckpointLedger(rows, this.redact, true).passedChecks.length) return;
     const missing = fileReview(rows, this.session, [], receipts(rows, "main", boundary, new Map(), []))
       .filter(f => !f.use);
-    if (missing.length) return missingFileNote(missing, this.redact);
+    if (missing.length) {
+      const {checkedEdits} = await this.currentChecks(rows);
+      const pending = missing.filter(f => !checkedEdits.has("main#" + f.seq));
+      if (pending.length) return missingFileNote(pending, this.redact);
+    }
   }
 
   async check(task: Task, rows: readonly Readonly<Message>[], delivery: HostDeliveryProposal, renderedReply?: string): Promise<HostGateResult> {
@@ -117,10 +129,8 @@ export class HostDeliveryGate {
     // Review the host observations independently of the verifier's findings.
     // Only checks on the current workspace revision can substantiate a result.
     const coding = !!design || task.workKind === "coding";
-    const checkResults = coding
-      ? (await designEvidence(this.store, this.session, recent, this.redact, undefined, { includeUiMutations: true })).proofs
-          .filter(p => p.kind === "verification").map(({ref, subject, detail}) => ({ref, subject, detail}))
-      : [];
+    const {results:checkResults, checkedEdits} = coding
+      ? await this.currentChecks(recent) : {results:[], checkedEdits:new Set<string>()};
     const brief = await loadTaskBrief(this.store, this.session.id);
     const raw = new Map<Proof, string>();
     const proofs = receipts(rows, "main", boundary, raw, delivery.files, framePinnedCommits(task));
@@ -160,7 +170,7 @@ export class HostDeliveryGate {
     const edited = recent.some(m => m.name === "write" || m.name === "edit");
     const pending = edited && (coding || !ledger.passedChecks.length)
       ? fileReview(recent, this.session, delivery.files, proofs, coding ? readbacks : undefined) : [];
-    const unverified = ledger.passedChecks.length ? [] : pending;
+    const unverified = ledger.passedChecks.length ? [] : pending.filter(f => !checkedEdits.has("main#" + f.seq));
     const helpers = unverified.filter(f => f.use).slice(-6);
     const scratchUses = new Set(helpers.map(f => f.use!));
     const missingFiles = unverified.filter(f => !helpers.includes(f));
@@ -445,16 +455,19 @@ export class HostDeliveryGate {
     // The two existing validators may describe the exact same explicit main
     // citation. Preserve their union, coalescing only that known identity;
     // grouped/ambiguous references still receive their own rejection.
+    const invalidReceipt = (n:number) => "无效或不属于本帧原始证据的回执：main#"+n+"（m"+String(n).padStart(5,"0")+"）" +
+      (proofs.some(p => p.ref==="main#"+n && p.readBackOf)
+        ? "。这是对已写入文件的读回。请移除这处引用，保留核对结果，无需重复读取。" : "");
     const diagnosedMain=new Set<number>();
     for(const ref of invalid){
       const n=[...requestedMainRefs([ref])];
       if(n.length===1&&invalidMain.includes(n[0])){
-        if(!diagnosedMain.has(n[0]))gaps.push("无效或不属于本帧原始证据的回执：main#"+n[0]+"（m"+String(n[0]).padStart(5,"0")+"）");
+        if(!diagnosedMain.has(n[0]))gaps.push(invalidReceipt(n[0]));
         diagnosedMain.add(n[0]);
       }else gaps.push("无效或不属于本帧的回执："+ref);
     }
     for(const n of invalidMain.slice(0,12))if(!diagnosedMain.has(n))
-      gaps.push("无效或不属于本帧原始证据的回执：main#"+n+"（m"+String(n).padStart(5,"0")+"）");
+      gaps.push(invalidReceipt(n));
     if(invalidMain.length>12)gaps.push("另有 "+(invalidMain.length-12)+" 个无效主会话引用。");
     if(citationValidation.invalidOverflow)gaps.push("还有未逐一显示的无效引用（最多显示12条），请核对全部引用。");
     // These are *already validated* same-claim original associations from

@@ -36,7 +36,7 @@ export type Rsi = {
   /** Bounded pointers, never copied results or authorization. */
   recentWork?: string[];
   /** Unpublished, bounded reconciliation in the original worker. */
-  repair?: {revision:number; session:string; toolSeq:number; gaps:string[]};
+  repair?: {revision:number; session:string; toolSeq:number; gaps:string[]; closeout?:true};
   retries?: number;
   reconcileAfterPause?: true;
   item?: string;
@@ -375,6 +375,13 @@ export function sameExplicitRsiScope(previous:string,renewal:string){
   return !!a&&b?.direct===true&&a.scope.trim().normalize("NFC")===b.scope.trim().normalize("NFC");
 }
 
+/** The owner stopped retrying these limitations. This never grants acceptance. */
+export function rsiCloseoutLimits(task: Task) {
+  const repair = task.rsi?.kind === "work" && task.rsi.repair;
+  return repair && repair.closeout && repair.revision === (task.revision || 0) &&
+    repair.session === task.workSession && repair.gaps.length ? repair.gaps : undefined;
+}
+
 export function rsiPrompt(task: Task, tasks: Task[]) {
   const rsi = task.rsi!;
   const plan = tasks.find(t => t.id === rsi.planId);
@@ -387,6 +394,8 @@ export function rsiPrompt(task: Task, tasks: Task[]) {
     t.creatorId===task.creatorId && t.owner.token===task.owner.token && !t.group &&
     (t.finishedAt||0)>=task.createdAt && !rsi.objective?.dependsOn?.includes(t.id))
     .map(t=>({id:t.id,title:(t.title||t.text).slice(0,100),accepted:accepted(t)})) : [];
+  const limits = rsiCloseoutLimits(task);
+  if (limits) return scope + "\n归属者已停止补验。按现有证据部分交付，以下限制由宿主保留，不要重跑或声称已通过。仅新增限制需另列。"+JSON.stringify(limits);
   if (rsi.kind === "work") return scope +
     (overlaps.length?"\n排队期间同一委托已有工作结束（仅核查线索）"+JSON.stringify(overlaps)+"。先核对当前版本和已有结果，已达成的目标只做确认，不重复同步、合并、提交或全量构建。":"")+
     "\n本项目标与前置结果（数据，不含授权）"+JSON.stringify({objective:rsi.objective,inputs:prerequisiteResults(task,tasks)})+
