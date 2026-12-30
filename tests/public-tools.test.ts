@@ -4,7 +4,7 @@ import { Store } from "../server/core/store";
 import { Vault } from "../server/core/vault";
 import { Tools, detectPureLongSleepCommand } from "../server/core/tools";
 import {
-  ArgumentError, BROWSER_TOOLS, CHROME_TOOL_DEFINITIONS, STANDALONE_TOOLS, checkArgs, completionInputError, employeeTools, toInternal, vaultTools, type ToolContext,
+  ArgumentError, TASK_SUMMARY_RULE, BROWSER_TOOLS, CHROME_TOOL_DEFINITIONS, STANDALONE_TOOLS, checkArgs, completionInputError, employeeTools, toInternal, vaultTools, type ToolContext,
 } from "../server/core/public-tools";
 import { EMPLOYEE_DECISION_RULES, EMPLOYEE_TASK_RULES } from "../server/core/prompt";
 import { MEMORY_CLAIM_MAX } from "../server/core/memory";
@@ -116,6 +116,24 @@ test("every public tool maps onto the unchanged internal executor arguments", ()
   assert.throws(() => map("task_complete", { summary: "no evidence" }, task), /缺少必填字段 evidence/);
   assert.deepEqual(map("vault_get", { credentialId: "v1", purpose: "login" }, chat), { tool: "employee", args: { action: "vault_get", id: "v1", text: "login" } }, "an employee chat reads its own vault through the employee executor");
   assert.equal(map("employee_task_manage", { taskId: "t1", request: { command: "cancel" } }).target, "task");
+});
+
+test("task chat asks for a decision first and keeps evidence in the report", () => {
+  const question = schemaOf("task_ask_user", task).properties.question.description;
+  const summary = schemaOf("task_complete", task).properties.summary.description;
+  assert.match(question, /第一句直接问.*options.*fields.*任务记录/);
+  assert.match(summary, /第一句直接回答.*限制.*正文或 evidence/);
+  assert.ok(summary.startsWith(TASK_SUMMARY_RULE));
+  for (const rule of [question, TASK_SUMMARY_RULE]) {
+    assert.match(rule, /单独成段.*空一行.*短列表.*每项一行/);
+    assert.match(rule, /\n\n- [^\n]+\n- [^\n]+/);
+    assert.ok(EMPLOYEE_TASK_RULES.includes(rule));
+  }
+  const complete = employeeTools(task).find(tool => tool.name === "task_complete")!;
+  assert.match(complete.description, /尚未收到答复.*task_ask_user.*不能.*nextAction/);
+  assert.match(EMPLOYEE_TASK_RULES, /等其选择后继续.*task_ask_user 挂起/);
+  assert.match(EMPLOYEE_TASK_RULES, /首段写能独立读懂的结论/);
+  assert.match(schemaOf("task_request_approval", task).properties.request.description, /对象.*范围.*风险/);
 });
 
 test("nextAction is optional, canonical, validated before coding verification, and not available to isolated Nova checks", () => {
