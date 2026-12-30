@@ -1,8 +1,7 @@
 import { PLAN_REQUEST, designNotice, reconNotice, PlannerFormatError, parsePlannerOutput, designEvidence, implementationContext, implementationDesign, reviewDesign, verifierRunProofs, ReviewFormatError, type DesignEvidence, type Design, type DesignReview, type ReviewRepair, type PlannerReconNeeded, type Proof } from "./coding-design";
 import { renderModelText, usesModelText } from "./model-protocol.js";
 import { createHash } from "node:crypto";
-import { posix } from "node:path";
-import { isPackageConfigQuery, isReadOnlyShellProbe, parseShellSegmentsForWriteCheck } from "./shell-policy";
+import { shellWritesSource, isPackageConfigQuery, isReadOnlyShellProbe, parseShellSegmentsForWriteCheck } from "./shell-policy";
 import { FRAME_REFERENCE_RULE, framePinnedCommits, isFollowFrame } from "./frame-evidence";
 import { alignmentProfile, currentUnderstanding, supportsAlignment } from "./requirement-alignment";
 import { resolveCompletionBodies, resolveStepOutputBody, type Task } from "./employee";
@@ -135,251 +134,6 @@ function projectCommand(c: Call) {
   }) || false;
 }
 
-const PRE_PLAN_TOOLS = new Set([
-  "read", "polaris", "workspace_probe", "mcp", "vault_list", "vault_get",
-  "recall", "search_context", "phase_context", "task_brief", "task_progress", "employee_status", "employee_task_inspect",
-  "context_budget", "acp_status", "compress", "decompress",
-  "memory_propose", "memory_manage", "bash_poll",
-  "task_ask_user", "task_request_approval", "task_wait", "task_reschedule",
-]);
-const PRE_PLAN_SAFE_CMDS = new Set([
-  "cd", "pushd", "popd", "pwd", "ls", "dir", "mkdir", "echo", "printf", "true",
-  "export", "env", "stat", "test", "[", "which", "command", "cat", "head", "tail",
-  "wc", "find", "rg", "grep", "fd", "tree", "df", "free", "nproc", "uname",
-  "hostname", "date", "realpath", "dirname", "basename", "readlink", "file",
-  "uniq", "cut", "tr", "diff", "cmp", "comm", "md5sum", "sha256sum", "shasum", "cksum", "du", "jq",
-  "set-location", "sl", "get-childitem", "get-location",
-]);
-const PRE_PLAN_GIT_SUBCMDS = new Set([
-  "clone", "fetch", "submodule", "status", "log", "show", "rev-parse",
-  "remote", "ls-remote", "ls-files", "ls-tree", "cat-file", "merge-base",
-  "grep", "diff", "describe",
-]);
-const VERSION_TOOLS = new Set(["git","node","npm","yarn","pnpm","bun","python","python3","go","java","javac","cargo","rustc","tsc","curl","wget","docker","dotnet","cmake"]);
-const SHELL_REDIRECT_RE = /(?:^|[^0-9])>>?(?!\s*\/dev\/null\b)/;
-const TEMP_ENV_PREFIX_RE = /^\$(?:\{(?:TMPDIR|TMP|TEMP)\}|(?:TMPDIR|TMP|TEMP))(?:(?=[\\/])|$)/;
-const PRE_PLAN_CWD_SENTINEL = "/__preplan_cwd__";
-const PRE_PLAN_TMP_SENTINEL = "/__preplan_tmp__";
-
-function resolvePrePlanDir(rawTarget: string, curDir: string): string {
-  const trimmed = rawTarget.trim();
-  if (!trimmed || trimmed === "-") return "";
-  const slash = trimmed.replaceAll("\\", "/");
-  if (TEMP_ENV_PREFIX_RE.test(slash)) {
-    const rest = slash.replace(TEMP_ENV_PREFIX_RE, "");
-    if (/[$`]/.test(rest)) return "";
-    const norm = posix.normalize(PRE_PLAN_TMP_SENTINEL + rest);
-    return norm === PRE_PLAN_TMP_SENTINEL || norm.startsWith(PRE_PLAN_TMP_SENTINEL + "/") ? norm : "";
-  }
-  if (/[$`]/.test(slash)) return "";
-  if (slash.startsWith("/")) return posix.normalize(slash);
-  if (/^[A-Za-z]:\//.test(slash)) {
-    const drive = slash.slice(0, 2).toLowerCase();
-    return drive + posix.normalize(slash.slice(2));
-  }
-  if (!curDir) return "";
-  if (curDir.startsWith(PRE_PLAN_TMP_SENTINEL)) {
-    const norm = posix.normalize(posix.join(curDir, slash));
-    return norm === PRE_PLAN_TMP_SENTINEL || norm.startsWith(PRE_PLAN_TMP_SENTINEL + "/") ? norm : "";
-  }
-  if (curDir.startsWith(PRE_PLAN_CWD_SENTINEL)) {
-    const norm = posix.normalize(posix.join(curDir, slash));
-    return norm === PRE_PLAN_CWD_SENTINEL || norm.startsWith(PRE_PLAN_CWD_SENTINEL + "/") ? norm : "";
-  }
-  if (/^[A-Za-z]:\//.test(curDir)) {
-    const drive = curDir.slice(0, 2).toLowerCase();
-    return drive + posix.normalize(posix.join(curDir.slice(2), slash));
-  }
-  return posix.normalize(posix.join(curDir, slash));
-}
-
-function isPrePlanTempPath(rawPath: string, curDir: string): boolean {
-  const resolved = resolvePrePlanDir(rawPath, curDir);
-  if (!resolved) return false;
-  if (resolved === PRE_PLAN_TMP_SENTINEL || resolved.startsWith(PRE_PLAN_TMP_SENTINEL + "/")) return true;
-  if (
-    resolved === "/tmp" || resolved.startsWith("/tmp/") ||
-    resolved === "/var/tmp" || resolved.startsWith("/var/tmp/") ||
-    resolved === "/private/tmp" || resolved.startsWith("/private/tmp/")
-  ) return true;
-  const pathPart = /^[a-z]:\//.test(resolved) ? resolved.slice(2) : resolved;
-  const segments = pathPart.split("/").filter(Boolean);
-  return segments.some((part) => part === ".tmp" || part === ".vega-attachments");
-}
-
-function isPrePlanAllowedSort(args: string[]): boolean {
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === "--") break;
-    if (a === "-o" || a === "--output" || a.startsWith("--output=")) return false;
-    if (/^-[^-]*o/.test(a)) return false;
-  }
-  return true;
-}
-
-function isPrePlanAllowedCurl(args: string[], curDir: string): boolean {
-  let outputDir = "";
-  let remoteName = false;
-  const outputs: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === "--") break;
-    if (
-      /^--(?:data(?:-[a-z]+)?|json|form(?:-string)?|upload-file|config|netrc-file|cookie-jar|dump-header|trace(?:-ascii)?|remote-name-all)(?:=|$)/.test(a)
-    ) return false;
-    if (a === "--request" || a.startsWith("--request=")) {
-      const method = (a.includes("=") ? a.slice(a.indexOf("=") + 1) : (args[++i] || "")).toUpperCase();
-      if (method !== "GET" && method !== "HEAD") return false;
-      continue;
-    }
-    if (a === "--output" || a.startsWith("--output=")) {
-      const target = a.includes("=") ? a.slice(a.indexOf("=") + 1) : (args[++i] || "");
-      if (!target) return false;
-      outputs.push(target);
-      continue;
-    }
-    if (a === "--output-dir" || a.startsWith("--output-dir=")) {
-      const dir = a.includes("=") ? a.slice(a.indexOf("=") + 1) : (args[++i] || "");
-      if (!dir || !isPrePlanTempPath(dir, curDir)) return false;
-      outputDir = resolvePrePlanDir(dir, curDir);
-      continue;
-    }
-    if (a === "--remote-name") {
-      remoteName = true;
-      continue;
-    }
-    if (a.startsWith("-") && !a.startsWith("--") && a.length > 1) {
-      const flags = a.slice(1);
-      for (let k = 0; k < flags.length; k++) {
-        const ch = flags[k];
-        if ("dFTKcD".includes(ch)) return false;
-        if (ch === "X") {
-          const inline = flags.slice(k + 1);
-          const method = (inline || args[++i] || "").toUpperCase();
-          if (method !== "GET" && method !== "HEAD") return false;
-          break;
-        }
-        if (ch === "o") {
-          const inline = flags.slice(k + 1);
-          const target = inline || args[++i] || "";
-          if (!target) return false;
-          outputs.push(target);
-          break;
-        }
-        if (ch === "O") remoteName = true;
-      }
-    }
-  }
-  const baseDir = outputDir || curDir;
-  for (const out of outputs) {
-    if (out === "-" || out === "/dev/null") continue;
-    if (!isPrePlanTempPath(out, baseDir)) return false;
-  }
-  if (remoteName && !isPrePlanTempPath(baseDir, curDir)) return false;
-  return true;
-}
-
-function isPrePlanAllowedWget(args: string[], curDir: string): boolean {
-  let outDoc = "";
-  let prefixDir = "";
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === "--") break;
-    if (/^--(?:post-data|post-file|body-data|body-file|config|save-cookies)(?:=|$)/.test(a)) return false;
-    if (a === "--method" || a.startsWith("--method=")) {
-      const method = (a.includes("=") ? a.slice(a.indexOf("=") + 1) : (args[++i] || "")).toUpperCase();
-      if (method !== "GET" && method !== "HEAD") return false;
-      continue;
-    }
-    if (a === "-O" || a === "--output-document" || a.startsWith("--output-document=")) {
-      outDoc = a.includes("=") ? a.slice(a.indexOf("=") + 1) : (args[++i] || "");
-      if (!outDoc) return false;
-      continue;
-    }
-    if (a === "-P" || a === "--directory-prefix" || a.startsWith("--directory-prefix=")) {
-      prefixDir = a.includes("=") ? a.slice(a.indexOf("=") + 1) : (args[++i] || "");
-      if (!prefixDir || !isPrePlanTempPath(prefixDir, curDir)) return false;
-      continue;
-    }
-    if (a === "-o" || a === "--output-file" || a.startsWith("--output-file=")) {
-      const logFile = a.includes("=") ? a.slice(a.indexOf("=") + 1) : (args[++i] || "");
-      if (!logFile || (logFile !== "/dev/null" && !isPrePlanTempPath(logFile, curDir))) return false;
-      continue;
-    }
-  }
-  if (outDoc) {
-    return outDoc === "-" || outDoc === "/dev/null" || isPrePlanTempPath(outDoc, prefixDir ? resolvePrePlanDir(prefixDir, curDir) : curDir);
-  }
-  const destDir = prefixDir ? resolvePrePlanDir(prefixDir, curDir) : curDir;
-  return isPrePlanTempPath(destDir, curDir);
-}
-
-function isPrePlanAllowedUnzip(args: string[], curDir: string): boolean {
-  let listOnly = false;
-  let destDir = "";
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === "-d") {
-      destDir = args[++i] || "";
-      if (!destDir) return false;
-      continue;
-    }
-    if (a.startsWith("-d") && a.length > 2) {
-      destDir = a.slice(2);
-      continue;
-    }
-    if (a.startsWith("-") && !a.startsWith("--")) {
-      const flags = a.slice(1);
-      if (/[lZtp]/.test(flags)) listOnly = true;
-    }
-  }
-  if (listOnly) return true;
-  return destDir ? isPrePlanTempPath(destDir, curDir) : isPrePlanTempPath(curDir, curDir);
-}
-
-function isPrePlanAllowedTar(args: string[], curDir: string): boolean {
-  let listOnly = false;
-  let extract = false;
-  let toStdout = false;
-  let destDir = "";
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (/^--(?:to-command|checkpoint-action|use-compress-program|rsh-command)(?:=|$)/.test(a) || a === "-I") return false;
-    if (/^--(?:create|append|update|delete)(?:=|$)/.test(a)) return false;
-    if (a === "--list") { listOnly = true; continue; }
-    if (a === "--extract" || a === "--get") { extract = true; continue; }
-    if (a === "--to-stdout") { toStdout = true; continue; }
-    if (a === "-C" || a === "--directory" || a.startsWith("--directory=")) {
-      destDir = a.includes("=") ? a.slice(a.indexOf("=") + 1) : (args[++i] || "");
-      if (!destDir) return false;
-      continue;
-    }
-    if (i === 0 && /^[a-zA-Z]+$/.test(a)) {
-      if (/[cru]/.test(a)) return false;
-      if (a.includes("t")) listOnly = true;
-      if (a.includes("x")) extract = true;
-      if (a.includes("O")) toStdout = true;
-      continue;
-    }
-    if (a.startsWith("-") && !a.startsWith("--")) {
-      const flags = a.slice(1);
-      if (/[cruI]/.test(flags)) return false;
-      if (flags.includes("t")) listOnly = true;
-      if (flags.includes("x")) extract = true;
-      if (flags.includes("O")) toStdout = true;
-      if (flags.includes("C")) {
-        const idx = flags.indexOf("C");
-        destDir = flags.slice(idx + 1) || args[++i] || "";
-        if (!destDir) return false;
-      }
-    }
-  }
-  if (listOnly && !extract) return true;
-  if (!extract) return false;
-  if (toStdout) return true;
-  return destDir ? isPrePlanTempPath(destDir, curDir) : isPrePlanTempPath(curDir, curDir);
-}
-
 // Shell control words share a segment with their first command. Only unwrap
 // simple directory probes, checking every body command against a narrow list.
 export function isDirectoryProbe(command: string, windows: boolean): boolean {
@@ -410,8 +164,7 @@ export function isDirectoryProbe(command: string, windows: boolean): boolean {
   return !end;
 }
 
-// The full preparation list includes writes (clone, fetch, mkdir, downloads).
-// Only pure queries may be split out of a mixed batch. Never split a shell string.
+// Only split independent queries out of a mixed batch. Never split a shell string.
 const PROBE_COMMANDS = new Set([
   "pwd", "ls", "stat", "cd", "echo", "true", "test", "[", "which", "cat", "head", "tail", "wc",
   "grep", "rg", "cut", "tr", "df", "du", "uname", "nproc", "realpath", "dirname", "basename", "readlink",
@@ -428,83 +181,6 @@ export function isIndependentShellProbe(command: string, windows: boolean): bool
     if (name === "git") return ["status","rev-parse","ls-files","ls-tree","log","diff","show"].includes(args[0]) &&
       !args.some(a => /^--(?:output|ext-diff|textconv)/.test(a));
     return PROBE_COMMANDS.has(name) || isPackageConfigQuery(name, args);
-  });
-}
-
-function isPrePlanAllowedBash(command: string, windows: boolean): boolean {
-  if (!command.trim()) return false;
-  if (projectCommand({ id: "", name: "bash", arguments: { command } })) return false;
-  // Decide from each parsed invocation. A version probe is not a script,
-  // and "git" or "node" in a quoted search expression is not an executable.
-  if (/[\x60]|\$\(/.test(command)) return false;
-  if (SHELL_REDIRECT_RE.test(command)) return false;
-  const segments = parseShellSegmentsForWriteCheck(command, { windows });
-  if (!segments?.length) return false;
-  if (segments.some(([word]) => word === "for" || word === "if")) return isDirectoryProbe(command, windows);
-  let curDir = PRE_PLAN_CWD_SENTINEL;
-  return segments.every((rawSeg) => {
-    let i = 0;
-    while (i < rawSeg.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawSeg[i])) i++;
-    const seg = rawSeg.slice(i);
-    if (!seg.length) return true;
-    // Unwrap only a literal timeout around a Git preparation command.
-    if (!windows && seg[0]==="timeout" && /^\d+[smhd]?$/.test(seg[1]) && seg[2]==="git") seg.splice(0,2);
-    const exec = (seg[0] || "").split(/[\\/]/).at(-1)?.toLowerCase().replace(/\.exe$/, "") || "";
-    if (exec === "cd" || exec === "set-location" || exec === "sl") {
-      const target = seg.slice(1).find((t) => t !== "--" && !t.startsWith("-"));
-      curDir = target ? resolvePrePlanDir(target, curDir) : "";
-      return true;
-    }
-    if (exec === "pushd" || exec === "popd") {
-      curDir = "";
-      return true;
-    }
-    const args=seg.slice(1);
-    if (VERSION_TOOLS.has(exec) && args.length===1 &&
-        (args[0]==="--version" || ["node","npm","pnpm","yarn"].includes(exec) && args[0]==="-v"
-         || ["python","python3"].includes(exec) && args[0]==="-V"
-         || ["go","docker","git"].includes(exec) && args[0]==="version")) return true;
-    if (exec==="exit") return !args.length || args.length===1 && /^\d+$/.test(args[0]);
-    if (exec==="env") return args.every(a=>["-0","--null"].includes(a));
-    if (exec==="command") return ["-v","-V"].includes(args[0]);
-    if (exec==="find") return !args.some(a=>/^-(?:delete|exec(?:dir)?|ok(?:dir)?|fprint0?|fprintf|fls)$/.test(a));
-    if (exec==="ss" || exec==="netstat") return args.every(a=>/^-[ltnpuar46]+$/.test(a));
-    if (exec==="ps") return args.every(a=>/^-?[auxefA]+$/.test(a));
-    if (PRE_PLAN_SAFE_CMDS.has(exec)) return true;
-    if (exec === "sort") return isPrePlanAllowedSort(seg.slice(1));
-    if (exec === "curl") return isPrePlanAllowedCurl(seg.slice(1), curDir);
-    if (exec === "wget") return isPrePlanAllowedWget(seg.slice(1), curDir);
-    if (exec === "unzip") return isPrePlanAllowedUnzip(seg.slice(1), curDir);
-    if (exec === "tar") return isPrePlanAllowedTar(seg.slice(1), curDir);
-    if (exec === "git") {
-      let j = 1;
-      while (j < seg.length) {
-        const tok = seg[j];
-        if (tok === "-C" || tok === "-c" || tok === "--git-dir" || tok === "--work-tree") { j += 2; continue; }
-        if (tok.startsWith("-")) { j += 1; continue; }
-        break;
-      }
-      const sub = (seg[j] || "").toLowerCase();
-      if (sub==="remote") return !seg[j+1] || ["-v","--verbose","get-url","show"].includes(seg[j+1]);
-      if (sub==="submodule") return !seg[j+1] || ["status","summary","init","update"].includes(seg[j+1]) && !seg.includes("--remote");
-      if (seg.some(a=>/^--output(?:=|$)/.test(a))) return false;
-      if (PRE_PLAN_GIT_SUBCMDS.has(sub)) return true;
-      if (sub === "branch") {
-        const rest = seg.slice(j + 1);
-        return rest.every((t) => /^-(?:a|r|v|vv|l|-all|-remotes|-list|-show-current|-contains|-merged|-no-merged)$/i.test(t));
-      }
-      if (sub === "config") {
-        const rest = seg.slice(j + 1);
-        return rest.some(t=>["--list","-l","--get","--get-all","--get-regexp","--get-urlmatch"].includes(t)) &&
-          !rest.some(t=>/^(?:--(?:add|unset(?:-all)?|replace-all|rename-section|remove-section|edit)|-e)$/.test(t));
-      }
-      if (sub === "worktree") {
-        const rest = seg.slice(j + 1);
-        return rest[0]?.toLowerCase() === "list";
-      }
-      return false;
-    }
-    return false;
   });
 }
 
@@ -708,7 +384,7 @@ async function batchPublishesCodePlan(
       if(out.revision){
         const prior=(task.stepOutputs||[]).findLast((v:any)=>v.step===out.step&&v.explicitLabel===true&&v.label===label);
         const revisionText=[label||"",msg,String(prior?.text||""),JSON.stringify(out.revision)].join("\n");
-        if(isCoding||isCodeChangePlanText(revisionText,label))return true;
+        if (isCodeChangePlanText(revisionText, label)) return true;
       }
       const codeSignal = isCoding || hasCodeContext([label || "", msg, body].join("\n"));
       if (Array.isArray(out.paths) && out.paths.some((p) => typeof p === "string" && isCodeChangePlanPath(p, codeSignal))) return true;
@@ -741,15 +417,6 @@ async function batchPublishesCodePlan(
       }
     }
   }
-  return false;
-}
-
-function isPrePlanAllowedCall(c: Call, windows: boolean): boolean {
-  if (PRE_PLAN_TOOLS.has(c.name)) return true;
-  if (c.name === "delegate" && c.arguments?.scene === "computer") return true;
-  if (c.name === "send_message") return true;
-  if (c.name === "code_agent" && c.arguments?.readOnly === true) return true;
-  if (c.name === "bash" && typeof c.arguments?.command === "string") return isPrePlanAllowedBash(c.arguments.command, windows) || isIndependentShellProbe(c.arguments.command, windows);
   return false;
 }
 
@@ -1052,7 +719,7 @@ export class CodingAdviserGate {
             ...(meta.phaseSession && { phaseSession: meta.phaseSession }),
             ...(meta.startMsgSeq && { startMsgSeq: meta.startMsgSeq }),
           },
-          text: note + "\n请先完成上述仓库克隆、附件准备或只读探查，就位后再次调用 consult(role=\"planner\", ...) 制定基于真实源码的实现方案；在此之前不会放行改动方案产出、源码修改、构建或提交。",
+          text: note + "\n请先完成上述仓库克隆、附件准备或只读探查，就位后再次调用 consult(role=\"planner\", ...) 制定基于真实源码的实现方案；在此之前暂缓交付改动方案和修改源码。",
           codingAdvice: {
             role: "planner",
             status: "needs_recon",
@@ -1123,14 +790,6 @@ export class CodingAdviserGate {
       }),
     };
   }
-  // At task startup use the already classified dispatch; no extra worker turn
-  // merely to discard its first proposed write. Untyped older tasks are caught
-  // just-in-time by the same gate, never by a separate classifier model.
-  async prepare(task: Task, signal: AbortSignal) {
-    const s = this.state ??= await this.store.object<GateState>(CODING_ADVISER_GATE_KIND, this.root.id) || {};
-    if ((s.kind || task.workKind || task.profile) !== "coding") return;
-    return this.before(task, [{ id: "host-start", name: "host_start", arguments: {} }], signal);
-  }
   async before(task: Task, calls: Call[], signal: AbortSignal, workPending = false,
     beforeVerifier?: (task: Task, call: Call) => Promise<void>,
     splitRecon?: (windows: boolean) => boolean): Promise<Outcome | undefined> {
@@ -1151,18 +810,19 @@ export class CodingAdviserGate {
     const known = s.kind || task.workKind || (task.profile === "coding" ? "coding" : undefined);
     const explicitCode = calls.some(c => c.name === "delegate" && c.arguments.scene === "coding" && !c.arguments.readOnly ||
       c.name === "code_agent" && !c.arguments.readOnly);
+    const windows = this.root.localPlatform === "windows" || /^[A-Za-z]:[\\/]/.test(this.root.cwd || "");
     const sourceMutation = (c: Call) => (c.name === "edit" || c.name === "write") &&
       typeof c.arguments.path === "string" && this.sourcePath(c.arguments.path);
     const projectWrite = calls.some(c => sourceMutation(c) &&
       /(?:^|[\\/])(?:src|lib|server|crates|packages)[\\/]/i.test(c.arguments.path));
-    const windows = this.root.localPlatform === "windows" || /^[A-Za-z]:[\\/]/.test(this.root.cwd || "");
+    // Task classification and the need for an implementation plan are independent.
+    const writesCode = explicitCode || calls.some(sourceMutation) || calls.some(c =>
+      c.name === "bash" && typeof c.arguments.command === "string" && shellWritesSource(c.arguments.command, this.sourcePath));
     const coding = known === "coding" || mark === "coding" || explicitCode || projectWrite ||
       (task.rsi?.kind==="work" && calls.some(c=>c.name==="rsi_watch")) ||
-      calls.some(projectCommand) || (!known && !mark && calls.some(sourceMutation));
+      (!known && !mark && (writesCode || calls.some(projectCommand)));
     const hasConsult = calls.some(c => c.name === "consult");
     if (!coding && !known && !mark && calls.some(c => c.name === "bash" &&
-        !(this.root.codingDesignV2 && isPrePlanAllowedCall(c,windows) &&
-          (isReadOnlyShellProbe(String(c.arguments.command||""),{windows}) || /\bgit\s+config\b[^;\n]*--get-(?:regexp|urlmatch)\b/.test(c.arguments.command))) &&
         (!isReadOnlyShellProbe(String(c.arguments.command || ""),{windows}) ||
          /(?:^|[\s/&;|])(?:python(?:3)?|node|ruby|perl|powershell|pwsh|sh|bash)(?:\.exe)?\s/i.test(String(c.arguments.command || ""))) ||
         c.name === "mcp"))
@@ -1174,13 +834,13 @@ export class CodingAdviserGate {
     const writesUnderstanding = supportsAlignment(this.root) &&
       calls.some(c => (c.name === "task_progress" || c.name === "task_ask_user") && c.arguments.alignment);
     const needPlanCheck = !hasPlan || (supportsAlignment(this.root) && (writesUnderstanding || !currentUnderstanding(task)));
-    const publishesCodePlan = this.root.codingDesignV2 && !hasConsult && needPlanCheck
+    const publishesCodePlan = !hasConsult && needPlanCheck
       ? await batchPublishesCodePlan(calls, task, coding, async () => (await modelHistoryRows(this.store, this.root.id)).rows, this.sourcePath)
       : false;
     // Only the dispatcher can preserve per-call receipts and dependencies.
     // Fetch independent context before spending a planner turn on this batch.
     if (coding && this.root.codingDesignV2 && !hasPlan && calls.length > 1 && splitRecon &&
-        calls.some(c => !isPrePlanAllowedCall(c, windows)) && splitRecon(windows))
+        writesCode && splitRecon(windows))
       return blocked("coding_recon_first", "本项未执行，尚未调用规划器。先查看同批独立查询的回执，不要重发成功项。取证可拆成只读命令，实施前先完成需求对齐和规划。");
     if (supportsAlignment(this.root)) {
       const multiStep = calls.some(c => c.name === "task_progress" && c.arguments.plan?.length > 1);
@@ -1188,7 +848,7 @@ export class CodingAdviserGate {
       if ((writesUnderstanding || needsUnderstanding) && await alignmentProfile(this.store, this.root, task)) {
         // A plan can be needed to obtain the very material that defines the task.
         // Staging a deliverable is different from registering that plan.
-        const implementing = hasConsult || publishesCodePlan || calls.some(c => !isPrePlanAllowedCall(c, windows));
+        const implementing = hasConsult || publishesCodePlan || writesCode;
         if (writesUnderstanding && implementing)
           return blocked("alignment_batch", "请先单独提交需求理解，可同批只读探查。随后再咨询规划器、实施或交付。");
         if (!writesUnderstanding && (implementing || calls.some(c => c.name === "task_progress" && c.arguments.stepOutput)))
@@ -1213,7 +873,7 @@ export class CodingAdviserGate {
         return blocked("coding_plan_pending", "本批尚未执行。还有未交回的专家或后台命令（如仓库克隆、附件准备）；请先等待实际回执就位，再调用 consult(role=\"planner\", ...) 制定方案后提交。");
       return blocked("coding_plan_needed", "本批未执行。产出或提交代码改动方案前，须先单独调用 consult(role=\"planner\", question=...)，提供需求、源码位置和已确认约束；取得规划器方案后再整理提交。");
     }
-    if (!coding || calls.every(c => ["task_ask_user", "task_request_approval", "task_wait", "task_reschedule"].includes(c.name))) return;
+    if (!coding && !publishesCodePlan) return;
     const final = calls.find(c=>closeout(c) || task.rsi?.kind==="work" && c.name==="rsi_watch");
     if (final && closeout(final) && this.root.codingDesignV2) {
       const summary = final.arguments.summary;
@@ -1231,31 +891,9 @@ export class CodingAdviserGate {
     }
     const live = () => this.isLive(task, scope, signal);
     if (!hasPlan) {
-      if (calls.every(c => isUiPolishCall(c) || (this.root.codingDesignV2 && isPrePlanAllowedCall(c, windows)))) return;
-      if (this.root.codingDesignV2 && workPending && calls.some(c => c.name === "bash"))
-        return blocked("coding_plan_pending", "本批含需规划或未识别的命令，尚未执行。可立即单独进行不依赖后台结果的只读查询；不要把查询与写入、构建混在同一条命令里。没有独立工作时再等待回执。");
-      if (this.root.codingDesignV2 && workPending)
-        return blocked("coding_plan_pending", "本批尚未执行。还有未交回的专家或后台命令（如仓库克隆、附件准备）；请先等待实际回执就位后再规划和实施。");
-      if (this.root.codingDesignV2 && task.rsi?.kind==="work" &&
-          calls.every(c=>isPrePlanAllowedCall(c,windows) || c.name==="bash" && typeof c.arguments.command==="string" &&
-            /\bcurl\b[^\n]*\s(?:-x|--proxy)\s+[^\n]*(?:127\.0\.0\.1|localhost):/i.test(c.arguments.command))) {
-        return blocked("coding_recon_command","本批未执行。先用 workspace_probe 查看 GitHub 中继与 Git 代理是否已配置；不要循环猜测本机代理端口。");
-      }
-      if (this.root.codingDesignV2 && calls.every(c=>c.name==="bash" && typeof c.arguments.command==="string" &&
-          !projectCommand(c) && /\bgit\s+(?:ls-remote|fetch)\b/.test(c.arguments.command) &&
-          !isPrePlanAllowedCall(c,windows))) {
-        return blocked("coding_recon_command","本批未执行。请把 Git 查询或 fetch 单独调用，直接读取命令回执，超时通过 bash 的 timeout 参数指定，不要重定向到文件。");
-      }
-      // Diagnose an unsupported clone *without* splitting, executing or
-      // treating any part of the original shell as a safe preparation call.
-      if (this.root.codingDesignV2 && calls.every(c => c.name === "bash" && typeof c.arguments.command === "string" &&
-          !projectCommand(c) && /(?:^|&&|;|\|\|)\s*(?:(?:timeout\s+[\d.]+[smhd]?|nohup|setsid)\s+)*git\s+clone\b/i.test(c.arguments.command) && !isPrePlanAllowedCall(c,windows))) {
-        return blocked("coding_recon_command", "准备命令形式不受支持，本批未执行，未调用规划器。"+RECON_NEXT);
-      }
-      if (this.root.codingDesignV2 && calls.every(c => c.name === "bash" && typeof c.arguments.command === "string" &&
-          !projectCommand(c) && /(?:^|[;&|\s])(?:for\s+\w+\s+in\b[^;]*;\s*do\b.*?\b(?:ls|find|stat|tree)\b|rm\b[^;&|]*&&\s*(?:curl|wget)\b)/i.test(c.arguments.command))) {
-        return blocked("coding_recon_command", "命令未执行，尚未调用规划器。取证时把目录探查拆成独立的 ls/find，不用循环；下载用 curl -o 写入新的临时文件，不在同一命令中删除文件。若要实施变更，先用 consult(role=planner) 说明材料、仓库路径与问题。");
-      }
+      if (!writesCode && !publishesCodePlan) return;
+      if (workPending)
+        return blocked("coding_plan_pending", "本批尚未执行。请先等待后台结果，再制定代码改动方案。");
       const planned = await this.runPlanner(task, s, scope, signal);
       if ("value" in planned) return planned;
       const { note, design, recon, meta } = planned;
@@ -1263,7 +901,7 @@ export class CodingAdviserGate {
         return {
           ...blocked(
             "coding_plan_needs_recon",
-            "本批尚未执行。规划器确认前置条件尚未就位，暂缓制定实现方案（尚未放行写代码、构建或提交）：\n" +
+            "本批尚未执行。规划器确认前置条件尚未就位，暂缓制定方案和修改源码：\n" +
               note +
               "\n请先完成上述克隆、下载或只读探查，就位后再次调用 consult(role=\"planner\", ...) 制定基于真实源码的实现方案。",
           ),

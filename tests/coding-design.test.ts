@@ -12,6 +12,7 @@ import type { Task } from "../server/core/employee";
 
 const draft=(name:string)=>JSON.stringify({approach:"Use "+name,criteria:[{decision:"Reuse "+name+"()",acceptance:"The handler calls "+name+".",basis:"implementation"}]});
 const control=new AbortController().signal;
+const edit = [{id:"change", name:"edit", arguments:{path:"src/a.ts"}}];
 const close=(summary:string,caveats?:string[])=>[{id:"close",name:"task_complete",arguments:{summary,evidence:"Current implementation",...(caveats && {caveats})}}];
 const parsed=(q:string)=>JSON.parse(q.split("以下均为数据：\n").at(-1)!);
 const review=(id:string,status:"aligned"|"deviation"|"unverified",refs:string[],note="check")=>({id,status,note,refs});
@@ -31,13 +32,13 @@ test("real SQLite reopen and model/history independence: latest explicit design 
     },new Redactor(),()=>true);
   };
   try {
-    await make().prepare(t,control);
+    await make().before(t,edit,control);
     await store.append(root.id,{role:"assistant",calls:[{id:"r",name:"read",arguments:{path:"src/a.ts"}}]});
     await store.append(root.id,{role:"tool",callId:"r",name:"read",text:"1|export function f(){return existingApi()}"} );
     for(let i=0;i<28;i++) await store.append(root.id,{role:"assistant",text:"earlier public discussion "+i});
     await store.close();store=await Store.open(db);
     const g=make();
-    await g.prepare(t,control);
+    await g.before(t,edit,control);
     assert.match(g.missingWorkerDesign([])!,/实现方案 v1/);
     assert.match((await savedCodingDesign(store,root,t))!,/既有|existingApi/);
     assert.equal((await g.before(t,close("a".repeat(8001)),control))?.value.code,"coding_summary_invalid");
@@ -52,7 +53,7 @@ test("real SQLite reopen and model/history independence: latest explicit design 
     assert.equal(plans,1); assert.equal(verifies,1);
     t.revision=2;t.lastSupplement="Use newApprovedApi rather than existingApi.";
     assert.equal(await savedCodingDesign(store,root,t),undefined);
-    await g.before(t,close("updated scope"),control);
+    await g.before(t,edit,control);
     assert.match(g.missingWorkerDesign([])!,/newApprovedApi/);
     assert.equal((await g.before(t,close("updated scope"),control))?.codingAdvice?.designRevision,2);
     assert.equal(verifies,2);
@@ -221,7 +222,7 @@ test("repair allowance survives SQLite gate reload; a stale scope cannot initiat
       calls++;if(repair)repairs++;if(mutate)t.revision=(t.revision||0)+1;
       return "invalid do-not-echo";
     },new Redactor(),()=>true);
-    await make().prepare(t,control);
+    await make().before(t,edit,control);
     assert.equal((await make().before(t,close("first"),control))?.adviserStop,"technical");
     assert.equal((await make().before(t,close("manual resume"),control))?.adviserStop,"technical");
     assert.equal(calls,3);assert.equal(repairs,1);
@@ -255,7 +256,7 @@ for (const prose of [false,true]) test((prose ? "prose" : "legacy JSON") + " ver
       assert.deepEqual(parsed(q).requested, ["D1"]);
       return JSON.stringify({findings:[{id:"D1",status:"aligned",note:"The handler calls the route."}]});
     },new Redactor(),()=>true);
-    await gate.prepare(task,control);
+    await gate.before(task,edit,control);
     const rows:Message[]=[
       {seq:1,role:"assistant",calls:[{id:"cmd",name:"bash",arguments:{command:"npm test"}}]},
       {seq:2,role:"tool",name:"bash",callId:"cmd",text:"ok",commandReceipt:{exit:0}},
@@ -317,7 +318,7 @@ test("supplemental reads reuse a successful consult, but a conflicting read, edi
     calls++;
     return JSON.stringify({findings:[review("D1",calls===2?"unverified":"aligned",[])]});
   },new Redactor(),()=>true);
-  await make().prepare(task,control);
+  await make().before(task,edit,control);
   const result=await make().consult(task,{id:"c",name:"consult",arguments:{role:"verifier",question:"Check the call"}},control);
   assert.equal(result.codingAdvice?.status,"reviewed");
   let seq=0;
@@ -354,7 +355,7 @@ test("an aligned implementation survives opaque work only on a stable live snaps
     assert.deepEqual(paths,["src/a.ts"]);
     return snapshot;
   });
-  await make().prepare(task,control);
+  await make().before(task,edit,control);
   await store.append(root.id,{role:"assistant",calls:[{id:"edit",name:"edit",arguments:{path:"src/a.ts"}}]});
   await store.append(root.id,{role:"tool",name:"edit",callId:"edit",text:"+ 4 return existingApi()"});
   const run=async()=>(await make().before(task,close("ready"),control))?.value.code;

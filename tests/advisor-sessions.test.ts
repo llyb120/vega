@@ -365,7 +365,7 @@ test("verifier_read cannot be forged when verifier did not actually read workspa
   assert.deepEqual(withRead.review.findings[0].refs, ["advStage#4"]);
 });
 
-test("V2 coding gate allows recon and repo setup before planning, but blocks edits, scripts, builds and commits until planned", async () => {
+test("V2 plans for source edits, not setup, scripts, builds or commits", async () => {
   const { CodingAdviserGate } = await import("../server/core/coding-adviser-gate");
   const { Redactor } = await import("../server/core/util");
   const store = await Store.open(":memory:");
@@ -395,11 +395,13 @@ test("V2 coding gate allows recon and repo setup before planning, but blocks edi
     }
     assert.equal(plans, 0);
 
-    // Mutating / build / script / commit calls MUST trigger planning before execution.
+    for (const command of ["python3 task.py", "npm run build", "git commit -m wip"]) {
+      assert.equal(await gate.before(t, [{id:"b",name:"bash",arguments:{command}}], sig), undefined);
+    }
+    assert.equal(plans, 0);
     for (const blockedCall of [
-      { id: "b1", name: "bash", arguments: { command: "python3 rewrite.py" } },
-      { id: "b2", name: "bash", arguments: { command: "npm run build" } },
-      { id: "b3", name: "bash", arguments: { command: "git commit -m 'wip'" } },
+      { id: "b1", name: "bash", arguments: { command: "sed -i s/x/y/ src/a.tsx" } },
+      { id: "b2", name: "bash", arguments: { command: "echo x | tee src/a.tsx" } },
       { id: "b4", name: "edit", arguments: { path: join(workDir, "src", "a.tsx"), edits: [{ oldText: "a", newText: "b" }] } },
     ]) {
       const freshStore = await Store.open(":memory:");
@@ -778,7 +780,7 @@ test("advisor child sessions perform bounded retries on transient errors and fal
   }
 });
 
-test("V2 coding gate allows pre-plan attachment downloads/extraction into temp dirs and read-only pipes, while blocking repo writes and unsafe requests", async () => {
+test("V2 distinguishes preparation from downloads that write a source file", async () => {
   const { CodingAdviserGate } = await import("../server/core/coding-adviser-gate");
   const { Redactor } = await import("../server/core/util");
   const store = await Store.open(":memory:");
@@ -823,16 +825,13 @@ test("V2 coding gate allows pre-plan attachment downloads/extraction into temp d
     assert.equal(pendingWrite?.value.code, "coding_plan_pending");
     assert.equal(plans, 0, "pending background recon must not waste a planner invocation");
 
+    for (const command of ["unzip -o .tmp/ICON.zip", "tar -czf .tmp/out.tar.gz src", "sort -o sorted.txt .tmp/list.txt"]) {
+      assert.equal(await gate.before(t, [{id:"archive",name:"bash",arguments:{command}}],sig),undefined);
+    }
+    assert.equal(plans, 0);
     for (const unsafeCmd of [
       'curl -sSL -o src/app.ts "https://example.com/app.ts"',
       'cd .tmp/icons && curl -sSL -o ../../src/app.ts "https://example.com/app.ts"',
-      'curl -X POST "https://api.example.com/deploy"',
-      'curl -d "payload=1" "https://api.example.com/hook"',
-      "unzip -o .tmp/ICON.zip",
-      "cd .tmp/icons && unzip -o ../ICON.zip -d ../../src",
-      "tar -xf .tmp/a.tar --to-command=sh -C .tmp/out",
-      "tar -czf .tmp/out.tar.gz src",
-      "sort -o src/sorted.txt .tmp/list.txt",
       'wget -q -O src/file.ts "https://example.com/file.ts"',
     ]) {
       const freshStore = await Store.open(":memory:");
@@ -1075,7 +1074,7 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
       await writeFile(targetFile, "export const MIN_DATE = '2025-12-24';\n");
 
       const { value: { id } } = await emp.execute("", { action: "add", kind: "todo", text: "调研 FilterBar.tsx 输出调研报告和详版改动方案后放开日期下限到 2024-10-11", workKind: "coding" });
-      // Pre-create a V2 task session stamped with legacy frozenSystemVersion=6 to verify one-time upgrade to FROZEN_SYSTEM_VERSION (7).
+      // Pre-create a V2 task session with the previous planner rules to verify a one-time upgrade.
       const preRoot = await store.newSession({
         taskId: id,
         ownerId: "owner",
@@ -1089,9 +1088,9 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
         modelTextV1: true,
         advisorRolesFrozen: ["planner", "verifier"],
         phaseToolsFrozen: ["browser_agent", "ui_polish_agent"],
-        frozenSystem: "stale-v6-system-without-research-plan-rule",
+        frozenSystem: "stale-v7-system-without-research-plan-rule",
         frozenPrefixLayout: 1,
-        frozenSystemVersion: 6,
+        frozenSystemVersion: 7,
       });
       await emp.update((s) => {
         const t = emp.task(s, id);
@@ -1260,8 +1259,9 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
 
       const upgradedSession = await store.session(preRoot.id);
       assert.equal(upgradedSession.frozenSystemVersion, FROZEN_SYSTEM_VERSION);
-      assert.doesNotMatch(observedSystems[0], /stale-v6-system/);
-      assert.match(observedSystems[0], /调研阶段/);
+      assert.doesNotMatch(observedSystems[0], /stale-v7-system/);
+      assert.match(observedSystems[0], /调研阶段只提交方案、不写代码，也要先规划/);
+      assert.match(observedSystems[0], /拉取仓库、检索、调研、构建、测试和提交已有改动本身无需规划/);
       assert.ok(observedSystems.every((s) => s === observedSystems[0]), "upgraded frozenSystem stays byte-identical across subsequent turns");
     } finally {
       await engine.close();

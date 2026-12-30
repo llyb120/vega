@@ -49,13 +49,15 @@ test("explicit work kind is semantic, not the tool or lightweight model", () => 
   assert.equal((await g.before(t,[call("consult",{role:"planner"})],signal))?.value.code,"adviser_host_managed");
   assert.deepEqual(roles, []);
 }));
-test("unclassified shell must state deliverable; explicit code or typed engineering work promotes before execution", async()=>{
+test("only coding actions require planning after work classification", async()=>{
   await unit(async(g,t,_s,_id,roles)=>{
     assert.equal((await g.before(t,[call("bash",{command:"python3 task.py"})],signal))?.value.code,"task_kind_needed");
-    assert.equal((await g.before(t,[call("bash",{command:"python3 task.py",_workKind:"coding"})],signal))?.value.code,"coding_plan_ready");
-    assert.deepEqual(roles,["planner"]);
+    assert.equal(await g.before(t,[call("bash",{command:"python3 task.py",_workKind:"coding"})],signal),undefined);
+    assert.equal(await g.before(t,[call("bash",{command:"npm run build"})],signal),undefined);
+    assert.equal(await g.before(t,[proposal()],signal),undefined);
+    assert.deepEqual(roles,[]);
   });
-  for (const action of [call("delegate",{scene:"coding"}),call("edit",{path:"x.ts"}),call("bash",{command:"npm run build"})])
+  for (const action of [call("delegate",{scene:"coding"}),call("edit",{path:"x.ts"})])
     await unit(async(g,t,_s,_id,roles)=>{
       assert.equal((await g.before(t,[action],signal))?.value.code,"coding_plan_ready");
       assert.deepEqual(roles,["planner"]);
@@ -63,7 +65,8 @@ test("unclassified shell must state deliverable; explicit code or typed engineer
 });
 test("verify the current implementation once per unchanged plan, reopen after edits or scope change; late results do not authorize completion", () => unit(async(g,t,s,id,roles,make)=>{
   t.workKind = "coding";
-  assert.equal((await g.before(t,[call("read")],signal))?.value.code, "coding_plan_ready");
+  assert.equal(await g.before(t,[call("read")],signal),undefined);
+  assert.equal((await g.before(t,[call("edit",{path:"src/a.ts"})],signal))?.value.code, "coding_plan_ready");
   assert.equal(await g.before(t,[call("write")],signal),undefined);
   await s.append(id,{role:"tool",name:"write",text:"ok"});
   assert.equal((await g.before(t,[call("bash"),proposal()],signal))?.value.code,"coding_verify_after_work");
@@ -73,13 +76,14 @@ test("verify the current implementation once per unchanged plan, reopen after ed
   await s.append(id,{role:"tool",name:"edit",text:"ok"});
   assert.equal((await g.before(t,[proposal()],signal))?.value.code,"coding_review_ready");
   t.revision = 2;
-  assert.equal((await g.before(t,[call("read")],signal))?.value.code,"coding_plan_ready");
+  assert.equal(await g.before(t,[call("read")],signal),undefined);
+  assert.equal((await g.before(t,[call("edit",{path:"src/a.ts"})],signal))?.value.code,"coding_plan_ready");
   const ctl = new AbortController(); ctl.abort();
   await assert.rejects(g.before(t,[proposal()],ctl.signal));
   assert.deepEqual(roles,["planner","verifier","verifier","planner"]);
 }));
-test("general label cannot skip real project builds or repository source edits; UI polish closes its own loop without advisers", async()=>{
-  for (const action of [call("edit",{path:"src/main.ts"}), call("bash",{command:"npm run build"})])
+test("general label cannot skip repository source edits; UI polish closes its own loop without advisers", async()=>{
+  for (const action of [call("edit",{path:"src/main.ts"}), call("write",{path:"lib/main.ts"})])
     await unit(async(g,t,_s,_id,roles)=>{
       t.workKind="general";
       assert.equal((await g.before(t,[action],signal))?.value.code,"coding_plan_ready");
@@ -101,14 +105,15 @@ test("changed scope or cancellation while the adviser is running never authorize
       if (mode==="mutate") t.revision=(t.revision||0)+1;
       if (mode==="cancel") ctl.abort();
       return role==="planner"?"先核实范围。":'{"ready":true,"note":"基于原范围。"}';
-    },new Redactor(),()=>false);
-    await gate.prepare(t,signal); mode="mutate";
+    },new Redactor(),()=>true);
+    const edit = call("edit",{path:"src/main.ts"});
+    await gate.before(t,[edit],signal); mode="mutate";
     assert.equal((await gate.before(t,[proposal()],signal))?.value.code,"coding_scope_changed");
-    mode="cancel"; await assert.rejects(gate.before(t,[call("write")],ctl.signal));
+    mode="cancel"; await assert.rejects(gate.before(t,[edit],ctl.signal));
   });
 });
 test("explicit verifier gaps do not grant completion or spend on an identical retry", () => unit(async(g,t,_s,_id,roles)=>{
-  t.profile = "coding"; await g.before(t,[call("read")],signal);
+  t.profile = "coding"; await g.before(t,[call("edit",{path:"a.ts"})],signal);
   for (let i=0;i<2;i++) assert.equal((await g.before(t,[proposal()],signal))?.value.code, "coding_verifier_gaps");
   assert.deepEqual(roles,["planner","verifier"]);
 },role=>role === "planner" ? "先改后测" : '{"ready":false,"note":"缺当前提交的测试回执"}'));
@@ -253,7 +258,7 @@ test("legacy resume after failed verifier and failed planner restores the saved 
       assert.equal(unpack(q).design.revision,3);
       return finding("deviation","","实现使用了另一条路径");
     },new Redactor(),()=>true);
-    assert.equal(await make().prepare(live,signal),undefined);
+    assert.equal(await make().before(live,[call("read")],signal),undefined);
     const request=call("consult",{role:"planner",question:"请按已有实现修改验收条件"});
     const reuse=await make().consult(live,request,signal);
     assert(reuse.value.reused && reuse.value.designRevision===3 && !reuse.codingAdvice);
@@ -645,7 +650,7 @@ test("worker executes two independent MCP queries once before planning, retainin
   } finally { await engine.close();await store.close();await rm(dir,{recursive:true,force:true}); }
 });
 
-test("independent diagnostics run during background work without releasing builds or writes", async () => {
+test("only code writes wait for pending planner context", async () => {
   const store = await Store.open(":memory:");
   try {
     const root = await store.newSession({taskId:"a", employeeId:"b", asyncCoordinator:true, codingDesignV2:true});
@@ -662,12 +667,13 @@ test("independent diagnostics run during background work without releasing build
       return selected.size > 0 && selected.size < calls.length;
     });
     assert.equal(await pending([env,dirs]),undefined);
-    assert.equal((await pending([env,dirs,build]))?.value.code,"coding_recon_first");
+    assert.equal(await pending([env,dirs,build]),undefined);
+    assert.equal((await pending([env,dirs,call("edit",{path:"src/a.ts"})]))?.value.code,"coding_recon_first");
     assert.deepEqual([...independentRecon([env,dirs,build],false,{})],[env,dirs]);
     for (const command of ["npm config set registry example", "pip config set global.index-url example",
         "ls; npm run build", "ls; echo x > src/a", "npm config get registry && git commit -m x"]) {
       const mixed = bash(command);
-      assert.equal((await pending([mixed]))?.value.code,"coding_plan_pending",command);
+      assert.equal((await pending([mixed]))?.value.code,command.includes("> src/a") ? "coding_plan_pending" : undefined,command);
       assert.equal(independentRecon([mixed,build],false,{}).size,0,command);
     }
     assert.equal(independentRecon([build,env],false,{}).size,0);
@@ -690,7 +696,7 @@ test("pending recon keeps terminal clone failure, duplicate consults and a gate 
         assert.equal(role,"planner"); rounds++;
         if (rounds===2) assert.match(q,/克隆.*失败|clone.*失败/);
         return {phaseSession:"same",text:ready ? designAnswer : "待探查（缺少入口源码）\n先读取实现，再确定改动。"};
-      },new Redactor(),()=>true)};
+      },new Redactor(),p=>p.endsWith(".ts"))};
     const consult=(question="制定方案")=>gate().consult(task,call("consult",{role:"planner",question}),signal);
     const before=(c:Call)=>gate().before(task,[c],signal);
     const edit=call("write",{path:join(dir,"src.ts"),content:"unexpected"});
@@ -709,7 +715,7 @@ test("pending recon keeps terminal clone failure, duplicate consults and a gate 
     await store.close(); store=await Store.open(db);
     for(const command of ["timeout 600 git clone --depth 1 origin fresh > progress.log","rm -r partial && git clone origin fresh"]) {
       const res=await before(call("bash",{command}));
-      assert(res?.error && !res.codingAdvice); assert.match(res.value.reason,/git clone --depth 1/);
+      assert.equal(res,undefined,command);
     }
     assert.equal((await before(edit))?.value.code,"coding_plan_needs_recon");
     await store.append(root.id,{role:"assistant",text:"源码已确认，准备好开工了"});
@@ -728,6 +734,15 @@ test("pending recon keeps terminal clone failure, duplicate consults and a gate 
     assert.equal((await consult()).value.designRevision,1);
     assert.equal(await before(edit),undefined); assert.equal(rounds,4);
   } finally {await store.close();await rm(dir,{recursive:true,force:true});}
+});
+
+test("a mirror URL followed by a Chinese parenthesis only requires repository context", async () => {
+  const {plannerContext} = await import("../server/core/planner-context");
+  const task = {text:"https://mirror.example/project.git（镜像地址）"} as Task;
+  const context = plannerContext(task, [], new Redactor());
+  assert.equal(context.needsRepo, true);
+  assert.equal(context.missing.length, 1);
+  assert.match(context.missing[0], /仓库/);
 });
 
 test("recon progress ignores elapsed time, duplicate probes, transfer meters and unavailable source",async()=>{
@@ -772,7 +787,7 @@ test("preparation commands and incomplete web/repo context do not spend planner 
       assert.equal(role,"planner");
       requests.push(q);
       return designAnswer;
-    },new Redactor(),()=>true);
+    },new Redactor(),p=>!p.startsWith("/tmp/") && /\.(ts|html)$/.test(p));
     const bash=(command:string)=>gate().before(task,[call("bash",{command})],signal);
     const consult=()=>gate().consult(task,call("consult",{role:"planner",question:"结合上面的需求制定方案"}),signal);
     assert.equal(await bash('cd work && ls -la && for d in chains/*/; do echo "$d"; ls -la "$d"; done'),undefined);
@@ -780,8 +795,6 @@ test("preparation commands and incomplete web/repo context do not spend planner 
     assert.equal(await bash('B=./src; for d in "$B"/*; do\n echo "$d"\n ls -la "$d"\ndone'),undefined);
     for(const op of ['rm -f x','echo x > file','npm run build','echo $(touch file)'])
       assert.equal(isDirectoryProbe('for d in chains/*/; do ls -la "$d"; '+op+'; done',false),false);
-    assert.equal((await bash('for d in chains/*/; do ls -la "$d"; rm -f file; done'))?.value.code,"coding_recon_command");
-    assert.equal((await bash("cd /tmp && rm -f p.html && curl -sS -o p.html "+url))?.value.code,"coding_recon_command");
     assert.equal(await bash("cd /tmp && curl -sS -o fresh.html "+url),undefined);
     assert.equal(await gate().before(task,[call("employee_task_inspect",{taskId:"prior"})],signal),undefined);
     await store.append(root.id,{role:"tool",name:"read",text:"<html><title>分享链接已失效</title>HTTP 410 "+url+"</html>"});
@@ -881,7 +894,7 @@ test("ui_polish decouples from planner/verifier, preserves coding main proofs, i
       assert.deepEqual(roles, ["planner"]);
     });
 
-    // 2. End-to-end pure ui_polish task dispatched from chat via employee_task_create(workKind="general") -> startup prepare() -> delegate(scene="ui_polish") -> DeliveryReview:
+    // 2. End-to-end pure ui_polish task dispatched from chat via employee_task_create(workKind="general") -> delegate(scene="ui_polish") -> DeliveryReview:
     //    ZERO planner/verifier invocations, and collectTaskPhaseAudit does not block on ui_polish_agent internal status!
     const chatSession = await emp.chat("owner");
     const chatTools = (await import("../server/core/public-tools")).employeeTools({ kind: "chat" });
@@ -1236,6 +1249,9 @@ test("research-phase code change plans require planner across stepOutput/ref/fil
     const gate = makeGate();
     // 1. Pure research probes, plan registration, alignment, pure research reports (even mentioning existing implementation),
     //    pure test cases, clarification asks, and task_wait must NOT trigger or require planner.
+    assert.equal(await gate.before(task, [call("task_progress", {
+      message: "更正测试报告", stepOutput: { step: 2, label: "测试报告", revision: { text: "修正测试时间" } },
+    })], signal), undefined);
     assert.equal(await gate.before(task, [call("read", { path: join(repoDir, "src/FilterBar/index.tsx") })], signal), undefined);
     assert.equal(await gate.before(task, [call("task_progress", {
       message: "登记计划，下一步输出改动方案。",
@@ -1604,7 +1620,7 @@ test("planner recovers a first confirmable correction only in its original sessi
  }finally{await store.close();}
 });
 
-test("V2 defers planning for environment, proxy and checkout preparation but fences mixed implementation batches",async()=>{
+test("V2 skips planning for checkout, queries and builds, then plans once for an explicit source write",async()=>{
   const store=await Store.open(":memory:");
   try{
     const root=await store.newSession({taskId:"w",employeeId:"bot",asyncCoordinator:true,codingAdvisersV1:true,codingDesignV2:true});
@@ -1612,7 +1628,7 @@ test("V2 defers planning for environment, proxy and checkout preparation but fen
       createdAt:1,profile:"lightweight",cwd:"/tmp",owner:{token:"o",name:"fixture"}};
     store.employeeTask=async()=>({task} as any);
     const roles:string[]=[];
-    const make=()=>new CodingAdviserGate(store,root,async role=>{roles.push(role);return designAnswer;},new Redactor(),()=>true);
+    const make=()=>new CodingAdviserGate(store,root,async role=>{roles.push(role);return designAnswer;},new Redactor(),p=>p.endsWith(".ts"));
     const bash=(command:string)=>call("bash",{command});
     task.rsi={kind:"work",source:"principles",planId:"p"};
     const g=make();
@@ -1624,14 +1640,21 @@ test("V2 defers planning for environment, proxy and checkout preparation but fen
       ["git clone https://example.test/sample.git fresh"],["git -C fresh fetch origin master"]
     ])assert.equal(await g.before(task,commands.map(bash),signal),undefined,commands.join(", "));
     assert.deepEqual(roles,[]);
-    assert.equal((await g.before(task,[bash('for p in 1 2; do curl -x "http://127.0.0.1:$p" https://example.test; done'),bash("pwd")],signal))?.value.code,"coding_recon_command");
-    assert.equal((await g.before(task,[bash("timeout 120 git ls-remote origin > out")],signal))?.value.code,"coding_recon_command");
+    for (const command of [
+      "git pull --ff-only", "npm test", "npm run build", "git commit -m fix",
+      "timeout 120 git ls-remote origin > out", "git clone origin repo 2>&1 | tail -15",
+      `rg -n '"done"' server/core/employee.ts | awk -F: '$1>6600 && $1<9400' | head -40`,
+      `cd repo || exit 1\nrg -n "syncTemplateFromChild" server/core/employee.ts | awk -F: '$1>13400'`,
+      `git log -1; git branch -a; git status --porcelain | head -5
+echo "=== sync call sites >13400 ==="
+rg -n "syncTemplateFromChild" server/core/employee.ts | awk -F: '$1>13400'`,
+      "echo 'x > src/app.ts'", "custom-tool src/app.ts",
+    ]) assert.equal(await g.before(task,[bash(command)],signal),undefined,command);
+    assert.equal(await g.before(task,[call("write",{path:"notes.md",content:"排查记录"})],signal),undefined);
     assert.deepEqual(roles,[]);
-    for(const command of ["node -v; npm test","find . -exec touch file \\;","env node script.js","git remote set-url origin x","node --version -e script","git config --global key value","echo text > src.ts"]){
-      const result=await make().before(task,[bash("git --version"),bash(command)],signal);
-      assert.ok(result,command);
-      await store.remove(CODING_ADVISER_GATE_KIND,root.id);
-    }
-    assert.ok(roles.length>0);
+    const batch = [bash("git --version"),bash("echo text > src.ts")];
+    assert.equal((await g.before(task,batch,signal))?.value.code,"coding_plan_ready");
+    assert.equal(await g.before(task,batch,signal),undefined);
+    assert.deepEqual(roles,["planner"]);
   }finally{await store.close();}
 });

@@ -6,7 +6,7 @@ import type { Task } from "./employee";
 import type { Message } from "./store";
 import { clip, type Redactor } from "./util";
 
-const http = /https?:\/\/[^\s<>"'，。；）】」\x60]+/ig;
+const http = /https?:\/\/[^\s<>"'，。；（）】」\x60]+/ig;
 const repoUrl = /(?:\.git(?:[?#]|$)|^https?:\/\/(?:github\.com|gitlab\.com|git\.)[^/]*\/[^/]+\/[^/?#]+\/?$)/i;
 const sourceFile = /\.(?:[cm]?[jt]sx?|vue|rs|go|py|cs|java|cpp|php|css|swift|kt|toml|json)\b/i;
 const inaccessible = /(?:http(?:\/[\d.]+)?\s*[=: ]\s*(?:40[134]|410|5\d\d)|^\s*(?:分享链接已失效|链接已过期|需要登录)|<title>[^<]*(?:登录|login|过期|失效)|fatal: |not a git repository)/i;
