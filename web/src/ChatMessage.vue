@@ -1,6 +1,7 @@
 <script setup vapor>
 import { displayDeliveryReviewLabel, displayDeliveryReviewReason } from "../../shared/delivery-review-mode";
 import { displayDeliveryVersionStatusLabel } from "../../shared/delivery-version-history";
+import ChatReplyBody from "./ChatReplyBody.vue";
 import ChatDeliveryGaps from "./ChatDeliveryGaps.vue";
 import { hostDeliveryIssues } from "./host-coverage-display.js";
 import { ordinaryDeliveryBody, deliveryMarkerHeading, modelDeliveryTail } from "../../shared/delivery-receipt-marker";
@@ -25,7 +26,7 @@ import { inlineTaskAssist } from "../../shared/task-assist";
 import { DELIVERY } from "../../shared/artifact-annotations";
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { deliveryReviewLabel, deliveryReviewReasonText, isPendingDeliveryReview } from "../../shared/delivery-review-mode";
-import { taskDisplayStatus, taskLabel, taskTone, shortTime } from "./task-status";
+import { isEnded, needsAttention, taskDisplayStatus, taskLabel, taskTone, shortTime } from "./task-status";
 import { cleanTaskTitle, taskDisplayTitle } from "./conversation";
 import { chainEdgeLabel } from "../../shared/task-chain";
 import PressMention from "./PressMention.vue";
@@ -193,31 +194,14 @@ const bodyText = computed(() => {
   return ordinaryDeliveryBody(m,text);
 });
 const ordinaryTailHidden = computed(() => ordinaryDeliveryBody(props.message, chatReceiptText(props.message)) !== chatReceiptText(props.message));
-const replyExpanded = ref(false);
-const longDeliveryReceipt = computed(() => {
+const ordinaryReply = computed(() => {
   const m = props.message;
-  return m.role === "assistant" && !!m.delivery && (m.conclusion === "success" || !!m.deliveryQuality) && !m.error && !m.streaming;
-});
-function splitReceiptBody(text, terminalReceipt) {
-  const body = String(text || "");
-  const action = terminalReceipt ? body.indexOf("\n\n**下一步**：") : -1;
-  // Keep the host's canonical next action (and following caveats) visible.
-  // The full original stays in bodyText/activeVersionBody for copy and history.
-  return action > 0 && body.length > 800
-    ? { lead: body.slice(0, action), tail: body.slice(action + 2) }
-    : { lead: body, tail: "" };
-}
-const receiptParts = computed(() => splitReceiptBody(bodyText.value, longDeliveryReceipt.value));
-const longReply = computed(() => {
-  const m = props.message;
-  return m.role === "assistant" && (longDeliveryReceipt.value || !m.delivery && !m.deliveryVersion) && !m.error && !m.streaming &&
-    !legacyOutput.value && receiptParts.value.lead.length > 800;
+  return m.role === "assistant" && !m.delivery && !m.deliveryVersion && !m.error && !m.streaming && !legacyOutput.value;
 });
 const versionCard = computed(() => props.message.chatVersionCard);
 const isHistoryVersionCard = computed(() => Boolean(versionCard.value) || isHistoryDeliveryVersionMessage(props.message));
 const versionEntries = computed(() => versionCard.value?.entries || (isHistoryVersionCard.value ? entriesFromMessage(props.message) : []));
 const selectedVersionId = ref("");
-watch(() => [props.message?.seq, props.message?.clientMessageId], () => { replyExpanded.value = false; });
 watch(() => `${props.message?.seq ?? ""}\0${props.message?.clientMessageId ?? ""}`, () => { selectedVersionId.value = ""; });
 const activeVersionIndex = computed(() => {
   const list = versionEntries.value;
@@ -286,10 +270,25 @@ const activeVersionBody = computed(() => {
 // ordinary receipt's long-summary/next-action UI on the selected exact version.
 const terminalVersionReceipt = computed(() => Boolean(versionCard.value && activeVersion.value &&
   !activeVersion.value.manifestOnly && isFinalDeliveryVersionStatus(activeVersion.value.status)));
-const versionReceiptParts = computed(() => splitReceiptBody(activeVersionBody.value, terminalVersionReceipt.value));
-const longVersionReceipt = computed(() => terminalVersionReceipt.value && versionReceiptParts.value.lead.length > 800);
-const versionExpanded = ref(false);
-watch(() => activeVersion.value?.id, () => { versionExpanded.value = false; });
+const replyMode = computed(() => {
+  const m = props.message;
+  if (m.role !== "assistant" || m.error || m.streaming || m.conclusion === "failed") return {};
+  const terminal = isHistoryVersionCard.value ? terminalVersionReceipt.value
+    : m.delivery && (m.conclusion === "success" || !!m.deliveryQuality);
+  if (terminal) return {
+    terminal: true,
+    partial: (currentVersionVisible.value && m.deliveryQuality === "partial") ||
+      ["accepted", "host_partial"].includes(activeVersion.value?.status) || chatAcceptance.value?.kind === "host_partial",
+  };
+  // Use the snapshot for what this message was, and live state only to
+  // retire its prompt. Never borrow the text of a newer question.
+  const snapshot = m.tasks?.[0];
+  if (!m.delivery || !snapshot || !needsAttention(snapshot.status) || m.displayText ||
+      (isHistoryVersionCard.value && !requirementCard.value)) return {};
+  const resolved = !currentVersionVisible.value || isEnded(statusOf(snapshot));
+  if (snapshot.status === "approval" && !resolved) return {};
+  return { waiting: true, resolved, hasChoices: !!choiceTask.value };
+});
 function selectVersionFromJump(event) {
   const seq=event.detail?.seq;
   if(!Number.isSafeInteger(seq))return;
@@ -1039,26 +1038,17 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <p v-if="reviewReason && !chatAcceptance" class="chat-review-reason">{{ reviewReason }}</p>
-          <div v-if="activeVersionBody" class="chat-vh-body">
-            <div :class="['chat-reply-fold', { collapsed: longVersionReceipt && !versionExpanded }]">
-              <MessageText :text="versionReceiptParts.lead" :verification-media="historyVideoAssets" :archive-base="archiveBase" :report="!requirementCard" :annotate-image="canReviewReport ? openReport : undefined" />
-            </div>
-            <button v-if="longVersionReceipt" class="chat-bubble-link chat-report-toggle" type="button" :aria-expanded="versionExpanded" @click="versionExpanded = !versionExpanded">
-              {{ versionExpanded ? "收起正文" : `展开正文 · ${versionReceiptParts.lead.length} 字符` }}
-            </button>
-            <MessageText v-if="versionReceiptParts.tail" :text="versionReceiptParts.tail" :verification-media="historyVideoAssets" :archive-base="archiveBase" :report="true" :annotate-image="canReviewReport ? openReport : undefined" />
+          <div v-if="activeVersionBody" class="chat-vh-body" :class="{ 'answer-first': terminalVersionReceipt }">
+            <ChatReplyBody :key="activeVersion.id" :text="activeVersionBody" :mode="replyMode" :verification-media="historyVideoAssets"
+              :archive-base="archiveBase" :report="!requirementCard" :annotate-image="canReviewReport ? openReport : undefined" />
           </div>
           <ChatDeliveryGaps v-if="chatIssues" :issues="chatIssues" :can-see-version="!!versionLink" />
         </div>
         <template v-else-if="bodyText">
           <p v-if="displayDeliveryReviewLabel(reviewState) && !['skipped_by_setting','host_checked','host_partial','host_gaps'].includes(reviewState)" class="chat-review-state" role="note">{{ displayDeliveryReviewLabel(reviewState) }}<small v-if="reviewReason">{{ reviewReason }}</small></p>
-          <div :class="['chat-reply-fold', { collapsed: longReply && !replyExpanded }]">
-            <MessageText :annotate-image="canReviewReport ? openReport : undefined" :text="receiptParts.lead" :verification-media="bodyVideoAssets" :report="!!(message.delivery || archiveRow?.delivery)" :streaming="message.streaming" :archive-base="archiveBase" />
-          </div>
-          <button v-if="longReply" class="chat-bubble-link chat-report-toggle" type="button" :aria-expanded="replyExpanded" @click="replyExpanded = !replyExpanded">
-            {{ replyExpanded ? "收起正文" : `展开正文 · ${receiptParts.lead.length} 字符` }}
-          </button>
-          <MessageText v-if="receiptParts.tail" :text="receiptParts.tail" :verification-media="bodyVideoAssets" :report="true" :archive-base="archiveBase" />
+          <ChatReplyBody :key="message.seq ?? message.clientMessageId" :text="bodyText" :mode="replyMode" :ordinary="ordinaryReply"
+            :verification-media="bodyVideoAssets" :report="!!(message.delivery || archiveRow?.delivery)" :streaming="message.streaming"
+            :archive-base="archiveBase" :annotate-image="canReviewReport ? openReport : undefined" />
           <ChatDeliveryGaps v-if="chatIssues" :issues="chatIssues" :can-see-version="!!versionLink" />
           <p v-if="['host_checked','host_partial','host_gaps'].includes(reviewState) && !footerTasks.length && !promotedTopicTask" class="chat-review-state" role="note">{{ reviewState === 'host_gaps' ? '待补证 · 原稿保留' : reviewState === 'host_partial' ? '部分交付' : '已交付' }}</p>
         </template>
@@ -1177,10 +1167,6 @@ onBeforeUnmount(() => {
   object-fit: contain;
   filter: drop-shadow(0 2px 3px rgb(28 34 51 / 12%));
 }
-.chat-report-toggle { margin-top: 6px; }
-.chat-reply-fold { min-width: 0; max-width: 100%; }
-.chat-reply-fold.collapsed { position: relative; max-height: 220px; overflow: hidden; }
-.chat-reply-fold.collapsed::after { content: ""; position: absolute; right: 0; bottom: 0; left: 0; height: 48px; background: linear-gradient(to bottom, transparent, var(--assistant-bubble-bg, var(--surface-2))); pointer-events: none; }
 .chat-receipt { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin: 1px 0 6px; color: var(--accent); font-size: 12px; font-weight: 650; }
 .chat-receipt.partial { color: var(--warn); }
 .chat-bubble:has(.chat-receipt) :deep(.preview-card) { flex-wrap: wrap; }
@@ -1332,6 +1318,7 @@ onBeforeUnmount(() => {
 .chat-vh-btn:hover:not(:disabled) { background: var(--accent-softer); color: var(--accent); }
 .chat-vh-btn:disabled { opacity: .35; cursor: default; }
 .chat-vh-count { padding: 0 4px; color: var(--text-2); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.chat-vh-body.answer-first { order: -1; }
 .chat-vh-body { min-width: 0; max-width: 100%; overflow-anchor: none; }
 .chat-vh-body :deep(.message-text) { font-size: 13.5px; line-height: 1.55; }
 .chat-vh-body :deep(.markdown > :first-child), .chat-vh-body :deep(p:first-child) { margin-top: 0; }

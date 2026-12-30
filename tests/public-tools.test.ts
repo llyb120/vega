@@ -118,6 +118,16 @@ test("every public tool maps onto the unchanged internal executor arguments", ()
   assert.equal(map("employee_task_manage", { taskId: "t1", request: { command: "cancel" } }).target, "task");
 });
 
+test("task chat asks for a decision first and keeps evidence in the report", () => {
+  const question = schemaOf("task_ask_user", task).properties.question.description;
+  const summary = schemaOf("task_complete", task).properties.summary.description;
+  assert.match(question, /第一句直接问.*options.*fields.*任务记录/);
+  assert.match(summary, /第一句直接回答.*限制.*正文或 evidence/);
+  assert.ok(EMPLOYEE_TASK_RULES.includes(question));
+  assert.match(EMPLOYEE_TASK_RULES, /首段写能独立读懂的结论/);
+  assert.match(schemaOf("task_request_approval", task).properties.request.description, /对象.*范围.*风险/);
+});
+
 test("nextAction is optional, canonical, validated before coding verification, and not available to isolated Nova checks", () => {
   const summary = "已确认两处日期差异，付款未验证。";
   const nextAction = "建议财务按结算日复核两笔订单；先核实付款记录。";

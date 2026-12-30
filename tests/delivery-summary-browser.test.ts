@@ -19,7 +19,18 @@ const action="建议核对实际权限后执行。";
 const caveat="注意：正式环境尚未核验。";
 const full=lead+"\n\n**下一步**："+action+"\n\n"+caveat;
 const make=(seq,text)=>({seq,role:"assistant",at:1000+seq,delivery:true,deliveryQuality:"full",conclusion:"success",text});
-const app=createApp({render:()=>h("main",{class:"chat-column"},[make(1,short),make(2,full)].map(message=>h(ChatMessage,{key:message.seq,message,name:"BOT"})))});
+const finding="手动调整日期没有同步到里程碑，所以看不到延迟标签。历史记录的删除线已修复。";
+const trace="一、根因与证据\n\n"+("构建号与接口字段已核对。\n".repeat(15));
+const question="是否也要同步历史数据？";
+const help=(seq,status)=>({seq,role:"assistant",delivery:true,taskNoticeId:"notice"+seq,
+ text:"**需要你处理**\n\n"+finding+"\n\n"+trace+"\n\n"+question,
+ tasks:[{id:"t"+seq,status,title:"排查里程碑延迟标签"}]});
+const medium=finding+"\n\n"+trace+"\n\n**下一步**："+action;
+const rows=[make(1,short),make(2,full),help(3,"waiting"),help(4,"waiting"),help(5,"approval"),make(6,medium),
+ {...make(7,finding+"\n\n"+trace+"\n\n"+caveat+"\n\n**有 1 项待你确认**\n\n- A · 确认环境"),deliveryQuality:"partial"},
+ {...help(8,"waiting"),text:"**需要你处理**\n\n"+finding+"\n\n"+trace+"\n\n最后一段仍需处理，不能推断要点。"}];
+const app=createApp({render:()=>h("main",{class:"chat-column"},rows.map(message=>h(ChatMessage,{key:message.seq,message,name:"BOT",
+ taskStatus:{t3:"done",t4:"waiting",t5:"approval",t8:"waiting"}})))});
 app.use(vaporInteropPlugin);const errors=[];app.config.errorHandler=e=>errors.push(String(e));app.mount("#app");
 const pause=async()=>{await nextTick();await new Promise(r=>setTimeout(r,30));await nextTick();check(!errors.length,errors.join(";"));};
 (async()=>{
@@ -35,10 +46,19 @@ const pause=async()=>{await nextTick();await new Promise(r=>setTimeout(r,30));aw
  check(!block.classList.contains("collapsed")&&button.getAttribute("aria-expanded")==="true"&&block.textContent.includes("最后一句必须保留。"),"cannot expand complete original answer");
  button.click();await pause();
  check(block.classList.contains("collapsed"),"cannot fold again");
+ const row=n=>document.querySelector('[data-message-seq="'+n+'"]');
+ const old=row(3),live=row(4);
+ check(old.innerText.includes(finding)&&!old.innerText.includes("构建号")&&!old.innerText.includes("需要你处理")&&!old.innerText.includes(question),"finished task still shows old request or trace");
+ check(live.innerText.includes(finding)&&live.innerText.includes(question)&&!live.innerText.includes("构建号"),"pending question buried in trace");
+ live.querySelector(".chat-report-toggle").click();await pause();
+ check(live.innerText.includes("构建号")&&live.innerText.split(question).length===2&&!old.innerText.includes("构建号"),"expanded details lost or wrong message expanded");
+ check(row(5).innerText.includes("构建号")&&!row(5).querySelector(".chat-report-toggle"),"approval scope must stay visible");
+ check(row(6).innerText.includes(action)&&row(6).innerText.includes(finding)&&!row(6).innerText.includes("构建号"),"medium receipt needs answer and next action only");
+ check(row(7).innerText.includes(caveat)&&row(8).innerText.includes("最后一段仍需处理"),"unstructured limits or pending request hidden");
  document.querySelector("#result").textContent="PASS";
 })().catch(e=>document.querySelector("#result").textContent="FAIL "+(e.stack||e.message));
 `;
-test("real Chromium long delivery keeps complete answer and visible next action; ordinary over-target answer is open",{skip:process.env.VEGA_TEST_CHROME!=="1",timeout:90000},async()=>{
+test("Chromium keeps conclusions, live questions and limitations visible while folding task details",{skip:process.env.VEGA_TEST_CHROME!=="1",timeout:90000},async()=>{
  const dir=await mkdtemp(join(tmpdir(),"vega-summary-receipt-"));
  const entry=resolve("tests/__delivery_summary_fixture__.js");
  const assets=new Map<string,{type:string,body:Buffer|string}>();

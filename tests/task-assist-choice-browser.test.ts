@@ -47,7 +47,9 @@ test("task details and work panel post readable choices with stable keys on narr
           const props={message:{role:"assistant",seq:13,delivery:true,taskNoticeId:"n",decisionSeq:3,text:task.waiting,
             tasks:[{id:task.id,status:"waiting",title:"修复预览"}]},tasks:[decision],taskStatus:{[task.id]:"waiting"},
             name:"审查员",employeeId:"e",canAnswer:true,reportApi:async(...args)=>{decisionCalls.push(args);}};
-          await mount(ChatMessage,props);
+          const longQuestion="**需要你处理**\\n\\n"+task.waiting+"\\n\\n"+"构建记录与接口证据。".repeat(40);
+          await mount(ChatMessage,{...props,message:{...props.message,text:longQuestion},tasks:[{...decision,waiting:longQuestion}]});
+          check(document.body.innerText.includes(task.waiting)&&!document.body.innerText.includes("构建记录")&&getButton("展开详情"),"decision must stay visible above folded evidence");
           check(document.querySelectorAll(".assist-option").length===2,"pending decision absent from chat");
           await tap(label);await tap("确认选择并继续");
           check(decisionCalls.length===1 && decisionCalls[0][0]==="/employees/e/control" && decisionCalls[0][1]==="POST" &&
