@@ -2,6 +2,8 @@
 import { computed, onMounted, ref } from "vue";
 import PageHeader from "./PageHeader.vue";
 import Icon from "./Icon.vue";
+import UsageMultiFilter from "./UsageMultiFilter.vue";
+import { inputCacheHitRate as cacheRateOf } from "../../shared/usage-cache";
 import { beijingDateTime, beijingParts, beijingTimestamp, formatBeijing } from "../../shared/time";
 import { formatUsdAmount } from "../../shared/token-budget";
 import { isSystemUsageTask, systemUsageTaskLabel } from "../../shared/usage-tasks";
@@ -47,12 +49,12 @@ const pageSize = ref(20);
 const trendMetric = ref("total");
 const showTrend = ref(true);
 
-const userId = ref("");
-const employeeId = ref("");
-const groupId = ref("");
-const modelFilter = ref("");
-const sceneFilter = ref("");
-const providerScope = ref("all");
+const userId = ref([]);
+const employeeId = ref([]);
+const groupId = ref([]);
+const modelFilter = ref([]);
+const sceneFilter = ref([]);
+const providerScope = ref([]);
 const range = ref("7d");
 const isAdmin = ref(!!props.admin);
 const displayedRange = ref("近 7 天");
@@ -102,12 +104,11 @@ function buildQuery(number, customPageSize, customTrend) {
     dimension: dimension.value,
     sort: sort.value,
   });
-  if (isAdmin.value && userId.value) query.set("userId", userId.value);
-  if (employeeId.value) query.set("employeeId", employeeId.value);
-  if (groupId.value) query.set("groupId", groupId.value);
-  if (modelFilter.value) query.set("model", modelFilter.value);
-  if (sceneFilter.value) query.set("scene", sceneFilter.value);
-  if (isAdmin.value && providerScope.value !== "all") query.set("providerScope", providerScope.value);
+  const append = (name, ids) => ids.forEach(id => query.append(name, id));
+  if (isAdmin.value) append("userId", userId.value);
+  append("employeeId", employeeId.value); append("groupId", groupId.value);
+  append("model", modelFilter.value); append("scene", sceneFilter.value);
+  if (isAdmin.value) append("providerScope", providerScope.value);
   const { from, to } = bounds();
   if (from !== undefined) query.set("from", String(from));
   if (to !== undefined) query.set("to", String(to));
@@ -164,94 +165,35 @@ function setDimension(id) {
   if (id === "task" && sort.value === "total") sort.value = "created";
   load(1);
 }
+const filterRefs = { user: userId, employee: employeeId, group: groupId, model: modelFilter, scene: sceneFilter, scope: providerScope };
+const userOptions = computed(() => stats.value.users.map(u => ({ id: u.id, label: u.name + (u.id === props.selfId ? "（我）" : "") })));
+const employeeOptions = computed(() => facets.value.employees.map(e => ({ id: e.id, label: e.name })));
+const groupOptions = computed(() => facets.value.groups.map(g => ({ id: g.id, label: g.name })));
+const scopeOptions = [{ id: "system", label: "管理员配置" }, { id: "user", label: "个人配置" }];
+function updateFilter(kind, values) { filterRefs[kind].value = values; load(1); }
 function drillBy(dim, key) {
-  const val = key || "__none__";
-  if (dim === "employee") {
-    employeeId.value = employeeId.value === val ? "" : val;
-    if (employeeId.value && dimension.value === "employee") {
-      dimension.value = "task";
-      sort.value = "total";
-    }
-  } else if (dim === "user" && isAdmin.value) {
-    userId.value = userId.value === val ? "" : val;
-    if (userId.value && dimension.value === "user") {
-      dimension.value = "task";
-      sort.value = "total";
-    }
-  } else if (dim === "group") {
-    groupId.value = groupId.value === val ? "" : val;
-    if (groupId.value && dimension.value === "group") {
-      dimension.value = "task";
-      sort.value = "total";
-    }
-  } else if (dim === "model") {
-    modelFilter.value = modelFilter.value === val ? "" : val;
-    if (modelFilter.value && dimension.value === "model") {
-      dimension.value = "task";
-      sort.value = "total";
-    }
-  } else if (dim === "scene") {
-    sceneFilter.value = sceneFilter.value === val ? "" : val;
-    if (sceneFilter.value && dimension.value === "scene") {
-      dimension.value = "task";
-      sort.value = "total";
-    }
-  }
+  if (dim === "user" && !isAdmin.value) return;
+  const target = filterRefs[dim]; if (!target) return;
+  const val = key || "__none__", added = !target.value.includes(val);
+  if (added && target.value.length >= 128) return;
+  target.value = added ? [...target.value, val] : target.value.filter(x => x !== val);
+  if (added && dimension.value === dim) { dimension.value = "task"; sort.value = "total"; }
   load(1);
 }
-function isDrilled(dim, key) {
-  const val = key || "__none__";
-  if (dim === "employee") return employeeId.value === val;
-  if (dim === "user") return userId.value === val;
-  if (dim === "group") return groupId.value === val;
-  if (dim === "model") return modelFilter.value === val;
-  if (dim === "scene") return sceneFilter.value === val;
-  return false;
-}
-function clearAllFilters() {
-  userId.value = "";
-  employeeId.value = "";
-  groupId.value = "";
-  modelFilter.value = "";
-  sceneFilter.value = "";
-  providerScope.value = "all";
-  load(1);
-}
-function removeFilter(kind) {
-  if (kind === "user") userId.value = "";
-  else if (kind === "employee") employeeId.value = "";
-  else if (kind === "group") groupId.value = "";
-  else if (kind === "model") modelFilter.value = "";
-  else if (kind === "scene") sceneFilter.value = "";
-  else if (kind === "scope") providerScope.value = "all";
-  load(1);
-}
-
+function isDrilled(dim, key) { return !!filterRefs[dim]?.value.includes(key || "__none__"); }
+function clearAllFilters() { for (const target of Object.values(filterRefs)) target.value = []; load(1); }
+function removeFilter(kind, id) { updateFilter(kind, filterRefs[kind].value.filter(x => x !== id)); }
 const activeFilters = computed(() => {
   const chips = [];
-  if (isAdmin.value && userId.value) {
-    const found = stats.value.users.find((u) => u.id === userId.value);
-    chips.push({ kind: "user", label: "用户：" + (found?.name || userId.value) });
-  }
-  if (employeeId.value) {
-    const found = facets.value.employees.find((e) => e.id === employeeId.value);
-    chips.push({ kind: "employee", label: "Bot：" + (found?.name || (employeeId.value === "__none__" ? "无归属热心市民" : employeeId.value)) });
-  }
-  if (groupId.value) {
-    const found = facets.value.groups.find((g) => g.id === groupId.value);
-    chips.push({ kind: "group", label: "群聊：" + (found?.name || (groupId.value === "__none__" ? "非群聊" : groupId.value)) });
-  }
-  if (modelFilter.value) {
-    const found = facets.value.models.find((m) => m.id === modelFilter.value);
-    chips.push({ kind: "model", label: "模型：" + (found?.label || modelFilter.value) });
-  }
-  if (sceneFilter.value) {
-    const found = facets.value.scenes.find((s) => s.id === sceneFilter.value);
-    chips.push({ kind: "scene", label: "场景：" + (found?.label || sceneFilter.value) });
-  }
-  if (isAdmin.value && providerScope.value !== "all") {
-    chips.push({ kind: "scope", label: "配置：" + (providerScope.value === "system" ? "管理员配置" : "个人配置") });
-  }
+  const add = (kind, label, options, fallback = id => id) => {
+    for (const id of filterRefs[kind].value) chips.push({ kind, id, label: label + "：" + (options.find(x => x.id === id)?.label || fallback(id)) });
+  };
+  if (isAdmin.value) add("user", "用户", userOptions.value);
+  add("employee", "Bot", employeeOptions.value, id => id === "__none__" ? "无归属热心市民" : id);
+  add("group", "群聊", groupOptions.value, id => id === "__none__" ? "非群聊" : id);
+  add("model", "模型", facets.value.models);
+  add("scene", "场景", facets.value.scenes);
+  if (isAdmin.value) add("scope", "配置", scopeOptions);
   return chips;
 });
 
@@ -273,11 +215,6 @@ const totalCostOf = (cost) => {
   if (!cost) return null;
   if (cost.reportedUsd == null && cost.estimatedUsd == null) return null;
   return (cost.reportedUsd || 0) + (cost.estimatedUsd || 0);
-};
-const cacheRateOf = (row) => {
-  const denom = (row?.input || 0) + (row?.cacheRead || 0) + (row?.cacheWrite || 0);
-  if (denom <= 0) return null;
-  return (row.cacheRead || 0) / denom;
 };
 const formatPercent = (rate) => rate == null ? "—" : (rate * 100).toFixed(1) + "%";
 const cacheRateTone = (rate) => rate == null ? "" : rate >= 0.6 ? "good" : rate < 0.2 ? "warn" : "";
@@ -314,7 +251,7 @@ const trendBars = computed(() => {
     const pct = maxVal > 0 ? Math.max(val > 0 ? 4 : 0, Math.round((val / maxVal) * 100)) : 0;
     const costVal = totalCostOf(pt.cost);
     const hitRate = cacheRateOf(pt);
-    const title = `${fullLabel}\n请求：${formatTokens(pt.n)} 次\n合计：${formatTokens(pt.total)} tokens（缓存命中率 ${formatPercent(hitRate)}）\n费用：${formatCost(costVal)}`;
+    const title = `${fullLabel}\n请求：${formatTokens(pt.n)} 次\n合计：${formatTokens(pt.total)} tokens（输入缓存命中率 ${formatPercent(hitRate)}）\n费用：${formatCost(costVal)}`;
     const showLabel = idx === 0 || idx === pts.length - 1 || idx % stride === 0;
     return { at: pt.at, shortLabel, showLabel, pct, title, val };
   });
@@ -375,14 +312,14 @@ async function exportCsv() {
   error.value = "";
   try {
     const query = buildQuery(1, 500, "none");
+    const dim = dimension.value, col = activeDimMeta.value.col;
     const result = await props.api("/usage?" + query.toString());
-    const dim = dimension.value;
     const isTask = dim === "task";
     const rows = isTask ? (result.taskPage?.tasks || []) : (result.breakdown?.rows || []);
     const header = isTask
-      ? ["任务", "用户", "Bot（热心市民）", "请求次数", "合计 Tokens", "输入", "输出", "缓存命中", "缓存写入", "缓存命中率", "回报费用(USD)", "估算费用(USD)", "合计费用(USD)", "缺价笔数", "未取得用量笔数", "最近时间"]
-      : [activeDimMeta.value.col, "说明", "请求次数", "合计 Tokens", "占比", "输入", "输出", "缓存命中", "缓存写入", "缓存命中率", "关联任务数", "回报费用(USD)", "估算费用(USD)", "合计费用(USD)", "缺价笔数", "未取得用量笔数", "最近时间"];
-    const totalTokensAll = result.total || stats.value.total || 0;
+      ? ["任务", "用户", "Bot（热心市民）", "请求次数", "合计 Tokens", "输入", "输出", "缓存命中", "缓存写入", "输入缓存命中率", "回报费用(USD)", "估算费用(USD)", "合计费用(USD)", "缺价笔数", "未取得用量笔数", "最近时间"]
+      : [col, "说明", "请求次数", "合计 Tokens", "占比", "输入", "输出", "缓存命中", "缓存写入", "输入缓存命中率", "关联任务数", "回报费用(USD)", "估算费用(USD)", "合计费用(USD)", "缺价笔数", "未取得用量笔数", "最近时间"];
+    const totalTokensAll = result.total ?? 0;
     const lines = [header.map(csvEscape).join(",")];
     for (const row of rows) {
       const rate = cacheRateOf(row);
@@ -475,51 +412,20 @@ onMounted(() => load(1));
       </div>
 
       <div class="filter-bar" aria-label="多维筛选">
-        <label v-if="isAdmin" class="user-filter">用户
-          <select v-model="userId" :disabled="busy" @change="load(1)">
-            <option value="">全部用户</option>
-            <option v-for="item in stats.users" :key="item.id" :value="item.id">{{ item.name + (item.id === selfId ? "（我）" : "") }}</option>
-          </select>
-        </label>
-        <label class="user-filter">Bot
-          <select v-model="employeeId" :disabled="busy" @change="load(1)">
-            <option value="">全部 Bot</option>
-            <option v-for="item in facets.employees" :key="item.id" :value="item.id">{{ item.name }}</option>
-          </select>
-        </label>
-        <label class="user-filter">群聊
-          <select v-model="groupId" :disabled="busy" @change="load(1)">
-            <option value="">全部群聊</option>
-            <option v-for="item in facets.groups" :key="item.id" :value="item.id">{{ item.name }}</option>
-          </select>
-        </label>
-        <label class="user-filter">模型
-          <select v-model="modelFilter" :disabled="busy" @change="load(1)">
-            <option value="">全部模型</option>
-            <option v-for="item in facets.models" :key="item.id" :value="item.id">{{ item.label }}</option>
-          </select>
-        </label>
-        <label class="user-filter">场景
-          <select v-model="sceneFilter" :disabled="busy" @change="load(1)">
-            <option value="">全部场景</option>
-            <option v-for="item in facets.scenes" :key="item.id" :value="item.id">{{ item.label }}</option>
-          </select>
-        </label>
-        <label v-if="isAdmin" class="user-filter">配置来源
-          <select v-model="providerScope" :disabled="busy" @change="load(1)">
-            <option value="all">全部</option>
-            <option value="system">管理员配置</option>
-            <option value="user">个人配置</option>
-          </select>
-        </label>
+        <UsageMultiFilter v-if="isAdmin" label="用户" all-label="全部用户" :options="userOptions" :model-value="userId" :disabled="exporting" @update:model-value="updateFilter('user', $event)" />
+        <UsageMultiFilter label="Bot" all-label="全部 Bot" :options="employeeOptions" :model-value="employeeId" :disabled="exporting" @update:model-value="updateFilter('employee', $event)" />
+        <UsageMultiFilter label="群聊" all-label="全部群聊" :options="groupOptions" :model-value="groupId" :disabled="exporting" @update:model-value="updateFilter('group', $event)" />
+        <UsageMultiFilter label="模型" all-label="全部模型" :options="facets.models" :model-value="modelFilter" :disabled="exporting" @update:model-value="updateFilter('model', $event)" />
+        <UsageMultiFilter label="场景" all-label="全部场景" :options="facets.scenes" :model-value="sceneFilter" :disabled="exporting" @update:model-value="updateFilter('scene', $event)" />
+        <UsageMultiFilter v-if="isAdmin" label="配置来源" all-label="全部配置" :options="scopeOptions" :model-value="providerScope" :disabled="exporting" @update:model-value="updateFilter('scope', $event)" />
       </div>
 
       <div v-if="activeFilters.length" class="active-filters" aria-label="已生效筛选">
         <span class="hint">当前筛选：</span>
-        <button v-for="chip in activeFilters" :key="chip.kind" type="button" class="filter-chip" :disabled="busy" @click="removeFilter(chip.kind)">
+        <button v-for="chip in activeFilters" :key="chip.kind + ':' + chip.id" type="button" class="filter-chip" :disabled="exporting" @click="removeFilter(chip.kind, chip.id)">
           <span>{{ chip.label }}</span><span class="chip-x" aria-hidden="true">×</span>
         </button>
-        <button type="button" class="sm ghost" :disabled="busy" @click="clearAllFilters">清空筛选</button>
+        <button type="button" class="sm ghost" :disabled="exporting" @click="clearAllFilters">清空筛选</button>
       </div>
 
       <div class="usage-grid" aria-label="费用（美元）">
@@ -561,7 +467,7 @@ onMounted(() => load(1));
         <article class="stat"><span class="hint">输出</span><strong>{{ formatCompactTokens(stats.output) }}</strong><small v-if="stats.output >= 1000" class="hint">{{ formatTokens(stats.output) }}</small></article>
         <article class="stat"><span class="hint">缓存命中</span><strong>{{ formatCompactTokens(stats.cacheRead) }}</strong><small v-if="stats.cacheRead >= 1000" class="hint">{{ formatTokens(stats.cacheRead) }}</small></article>
         <article class="stat"><span class="hint">缓存写入</span><strong>{{ formatCompactTokens(stats.cacheWrite) }}</strong><small v-if="stats.cacheWrite >= 1000" class="hint">{{ formatTokens(stats.cacheWrite) }}</small></article>
-        <article class="stat"><span class="hint">缓存命中率</span><strong :class="cacheRateTone(summaryCacheRate)">{{ formatPercent(summaryCacheRate) }}</strong></article>
+        <article class="stat"><span class="hint" title="命中的输入 tokens ÷ 已知输入总 tokens（普通输入、缓存读取、缓存写入），不计输出；无已知输入时显示 —">输入缓存命中率</span><strong :class="cacheRateTone(summaryCacheRate)">{{ formatPercent(summaryCacheRate) }}</strong></article>
       </div>
     </section>
 
@@ -633,7 +539,7 @@ onMounted(() => load(1));
           <span class="num optional" role="columnheader">输入</span>
           <span class="num optional" role="columnheader">输出</span>
           <span class="num optional" role="columnheader">缓存</span>
-          <span class="num optional" role="columnheader">命中率</span>
+          <span class="num optional" role="columnheader" title="仅输入 tokens">输入命中率</span>
           <span class="time optional" role="columnheader">最近</span>
         </div>
         <div v-for="row in page.tasks" :key="row.task + row.user + row.employee + row.last" class="task-row" :class="{ admin: isAdmin }" role="row">
@@ -681,7 +587,7 @@ onMounted(() => load(1));
           <span class="num optional" role="columnheader">输入</span>
           <span class="num optional" role="columnheader">输出</span>
           <span class="num optional" role="columnheader">缓存</span>
-          <span class="num optional" role="columnheader">命中率</span>
+          <span class="num optional" role="columnheader" title="仅输入 tokens">输入命中率</span>
           <span class="time optional" role="columnheader">最近</span>
           <span class="action-col" role="columnheader">钻取</span>
         </div>

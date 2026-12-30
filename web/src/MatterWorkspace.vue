@@ -16,12 +16,13 @@ import PublicationActions from "./PublicationActions.vue";
 import {shortTime} from "./task-status.js";
 import {filesArchiveBase} from "./markdown.js";
 import {coalescedViewportRead,refreshVisiblePages,transientRefreshError} from "./stable-viewport-refresh.js";
-const props=defineProps({employeeId:String,api:Function,tasks:Array,preferredTaskId:String,routeAnchor:String,readOnly:Boolean,sidePanel:Boolean,liveRevision:Number,recordRevision:Number,admin:Boolean,active:{type:Boolean,default:true}});
+const props=defineProps({employeeId:String,api:Function,tasks:Array,preferredTaskId:String,routeAnchor:String,taskFocus:Object,readOnly:Boolean,sidePanel:Boolean,liveRevision:Number,recordRevision:Number,admin:Boolean,active:{type:Boolean,default:true}});
 const emit=defineEmits(["open-task","inspect-session","select-anchor","navigate-anchor","open-artifacts","invalid-anchor","close","open-chat","seen-update"]);
 const recordSearch=ref(false), recordOrigin=shallowRef(null);
-let recordScroll=0,recordOpener;
+let recordScroll=0,recordOpener,explicitSecondaryEpoch=0;
 function showExecutions(event,task){
  const c=choice.value;if(!c||!props.active)return;
+ explicitSecondaryEpoch++;
  rememberPosition();recordScroll=detailScroll.value?.scrollTop||0;recordOpener=event?.currentTarget;
  recordOrigin.value={id:c.id,anchor:c.anchor,bot:props.employeeId,task};
 }
@@ -132,11 +133,13 @@ async function continuePausedWork(task){
  }catch(e){if(stillHere())decisionNotice.value=e?.status===409?"原工作或授权已变化，请刷新事项。":"未能确认续做，正在刷新原事项。";}
  finally{if(stillHere())await list(false,props.preferredTaskId,true);if(decisionPosting.value===w.token)decisionPosting.value="";}
 }
+const taskFocusRow=shallowRef(null);
 const chronological=computed(()=>{
  const extra=[...Object.values(outsideActivities.value).filter(c=>!cards.value.some(x=>x.activity?.task===c.task)),...Object.values(outsideDecisions.value).filter(Boolean)];
  const all=[...new Map([...cards.value,...extra].map(c=>[c.key,c])).values()].filter(c=>
   c.kind!=="decision_reply"&&!(c.kind==="clarification"&&c.answerNotice)&&
   (c.kind!=="decision"||matchingDecision(c,pendingRequest(c.task))));
+ if(taskFocusRow.value&&!all.some(x=>(x.activity?.task||x.task)===taskFocusRow.value.task))all.push(taskFocusRow.value);
  // A resolved/replaced request never becomes a historical question node.
  // Actual original messages and answers remain available in the conversation.
  for(const w of pausedWork.value)if(!all.some(c=>c.kind==="activity"&&c.activity?.task===w.task))
@@ -216,6 +219,14 @@ function entryTitle(item){
 function nodeDone(item){return ["report","step","clarification","history_edge","archive_report","archive_step","start"].includes(item.kind)||item.kind==="intent"&&!item.current;}
 function openEntry(item){if(item.historical){void showArchive();return;}detailPosition=detailScroll.value?.scrollTop||0;void open(item.key);}
 async function closeEntry(){detailAbort?.abort();busyDetail.value=false;detailRootKey="";detail.value=null;inline.value=null;await nextTick();if(detailScroll.value)detailScroll.value.scrollTop=detailPosition;}
+async function backToTimeline(){
+ const key=detailRootKey||detail.value?.card.key;
+ if(detail.value){await closeEntry();}
+ else{archiveOpen.value=false;await nextTick();}
+ const row=[...(detailScroll.value?.querySelectorAll("[data-timeline-key]")||[])].find(el=>el.dataset.timelineKey===key);
+ (row?.querySelector(".milestone-link")||detailHeading.value)?.focus({preventScroll:true});
+}
+
 
 const recentResult=computed(()=>cards.value.find(c=>c.kind==="report"||c.kind==="archive_report"||c.kind==="step")?.key);
 
@@ -322,6 +333,7 @@ async function readArchive(c,bot,token,append=false){
 }
 async function showArchive(more=false){
  const c=choice.value;if(!c)return;
+ explicitSecondaryEpoch++;
  const token=generation;busyDetail.value=true;
  try{await readArchive(c,props.employeeId,token,more);}catch{if(token===generation)problem.value="暂时无法读取原记录。";}
  finally{if(token===generation)busyDetail.value=false;}
@@ -517,6 +529,7 @@ function publicationWitness(source,card){
   saved?[saved.id,saved.status,saved.ownerOnly||null]:null]:null]);
 }
 async function open(key,summary=false){
+ explicitSecondaryEpoch++;
  inline.value=null;
  const req=(detailAbort?.abort(),detailAbort=new AbortController()),c=choice.value,bot=props.employeeId,token=generation,validity=intentReadFence,startProjection=projectionEpoch;
  if(!c)return;busyDetail.value=true;problem.value="";
@@ -562,6 +575,7 @@ async function open(key,summary=false){
  finally{if(token===generation&&!req.signal.aborted)busyDetail.value=false;}
 }
 async function openArchivedReport(r){
+ explicitSecondaryEpoch++;
  inline.value=null;
  const req=(detailAbort?.abort(),detailAbort=new AbortController()),token=generation,startArchive=archiveEpoch,bot=props.employeeId;
  busyDetail.value=true;
@@ -594,6 +608,43 @@ watch(()=>props.routeAnchor,(anchor,prior)=>{
   if(compact.value&&mobileDetail.value)void backToDirectory(false);
   else if(!compact.value){rememberPosition();selected.value="";invalidate();clear();void list(false,"",true);}
  }
+});
+// One-shot, authorized source navigation. Passive timeline updates and
+// ordinary browsing must keep their existing read position. For a source
+// outside the loaded page, read only its exact activity from this matter.
+let completedTaskFocus=0;
+const focusScope=computed(()=>JSON.stringify([props.employeeId,selected.value,props.readOnly,props.active,props.liveRevision,props.taskFocus?.tick,
+ (props.tasks||[]).filter(t=>t.id===props.taskFocus?.task).map(t=>[t.id,t.matterId,t.creatorId,t.status,t.revision,t.attentionSeq])]));
+// Extra point-read projections are only a transient result of an explicit
+// click, never a cached access grant or a substitute for a refreshed feed.
+watch(focusScope,()=>{taskFocusRow.value=null;},{flush:"sync"});
+watch([focusScope,()=>loaded.value,()=>choice.value?.anchor,()=>showingDetail.value],async(_v,_old,onCleanup)=>{
+ const focus=props.taskFocus,c=choice.value,bot=props.employeeId;
+ if(!focus||focus.tick===completedTaskFocus||!props.active||!loaded.value||!showingDetail.value||
+  focus.employee!==bot||focus.anchor!==c?.anchor)return;
+ completedTaskFocus=focus.tick;
+ const scope=focusScope.value,epoch=explicitSecondaryEpoch,token=generation,req=new AbortController();onCleanup(()=>req.abort());
+ const same=()=>!req.signal.aborted&&!dead&&props.active&&props.employeeId===bot&&choice.value?.id===c.id&&props.taskFocus?.tick===focus.tick&&scope===focusScope.value&&epoch===explicitSecondaryEpoch&&token===generation;
+ // Clicking the source is explicit navigation even if its matter was already
+ // selected beside a report, old archive or execution-record detail. Return
+ // to the original timeline; a newer user-requested secondary view wins.
+ if(recordOrigin.value)closeExecutions();
+ if(detail.value||inline.value||busyDetail.value)await closeEntry();
+ if(!same())return;
+ if(archiveOpen.value)archiveOpen.value=false;
+ const current=()=>same()&&!recordOrigin.value&&!detail.value&&!archiveOpen.value&&!busyDetail.value;
+ // Let existing load/restore scroll settle first; this explicit click wins.
+ await nextTick();await new Promise(r=>requestAnimationFrame(r));if(!current())return;
+ const find=()=>[...(detailScroll.value?.querySelectorAll('li[data-timeline-task]')||[])].find(n=>n.dataset.timelineTask===focus.task);
+ if(!find()){
+  try{const page=await props.api("/employees/"+E(bot)+"/matters?view=records&lane=activity&anchor="+E(c.anchor)+"&task="+E(focus.task),"GET",undefined,{signal:req.signal});
+   if(!current())return;
+   const a=page?.id===c.id&&page.records?.find(x=>x.task===focus.task);
+   if(a&&Number.isFinite(a.at)){taskFocusRow.value={kind:"activity",key:"focus-task:"+a.task,at:a.at,task:a.task,title:a.title,activity:a};await nextTick();}
+  }catch{if(!current())return;}
+ }
+ if(!current())return;
+ const row=find(),pane=detailScroll.value;if(row&&pane){const r=row.getBoundingClientRect(),p=pane.getBoundingClientRect();pane.scrollTop+=r.top-p.top-(pane.clientHeight-r.height)/2;row.querySelector('button')?.focus({preventScroll:true});}
 });
 const membership=computed(()=>JSON.stringify((props.tasks||[]).map(t=>[t.id,t.matterId,t.status,t.tag,t.revision,t.requirementHistory?.at(-1)?.version,t.stepOutputCount,t.deliveryVersions?.at(-1)?.id,t.attentionSeq])));
 const signature=computed(()=>JSON.stringify((props.tasks||[]).filter(t=>t.matterId===selected.value||!t.matterId).map(t=>
@@ -649,17 +700,17 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
     <div ref="detailScroll" @scroll.passive="rememberDetailScroll" class="detail-scroll">
      <div class="detail-column" :class="{'secondary-reading':detail||archiveOpen}">
       <div class="detail-header">
-       <div class="detail-nav">
-        <button v-if="compact" type="button" class="circle-control directory-back" aria-label="返回事项列表" @click="backToDirectory()"><Icon name="back" :size="20"/></button>
-        <span class="matter-symbol" :data-state="choice.activity"><Icon :name="choice.activity==='waiting'?'clock':choice.historical?'archive':'tasks'" :size="20"/></span>
-        <div class="matter-heading"><h2 ref="detailHeading" tabindex="-1">{{title||choice.title||'未命名事项'}}</h2><span v-if="!rsiStatuses.length" class="matter-status" :data-state="choice.activity">{{attentionText(choice)||statusLabel(choice)}}</span><span v-if="choice.tag" class="item-tag matter-tag">#{{choice.tag}}</span>
+       <div class="detail-nav" :data-opened="!!(detail||archiveOpen)">
+        <button v-if="compact||detail||archiveOpen" type="button" class="circle-control directory-back" :class="{'return-record':detail||archiveOpen}" :aria-label="detail||archiveOpen?'返回时间线':'返回事项列表'" :title="detail||archiveOpen?'返回时间线':'返回事项列表'" @click="detail||archiveOpen?backToTimeline():backToDirectory()"><Icon name="back" :size="20"/><span v-if="detail||archiveOpen" class="timeline-back-label">返回时间线</span></button>
+        <span v-if="compact||!(detail||archiveOpen)" class="matter-symbol" :data-state="choice.activity"><Icon :name="choice.activity==='waiting'?'clock':choice.historical?'archive':'tasks'" :size="20"/></span>
+        <div class="matter-heading"><h2 ref="detailHeading" tabindex="-1">{{title||choice.title||'未命名事项'}}</h2><span v-if="!rsiStatuses.length" class="matter-status" :data-state="choice.activity">{{attentionText(choice)||statusLabel(choice)}}</span><RsiMatterStatus v-for="status in rsiStatuses" :key="status.plan" :status="status" label-only/><span v-if="choice.tag" class="item-tag matter-tag">#{{choice.tag}}</span>
         </div>
         <div class="menu-position"><button type="button" class="circle-control" aria-label="事项菜单" :aria-expanded="menu" @click="menu=!menu"><Icon name="more" :size="20"/></button>
-         <div v-if="menu" class="detail-menu"><button type="button" @click="menu=false;list()"><Icon name="refresh" :size="16"/>刷新事项</button><button type="button" @click="menu=false;showExecutions($event)"><Icon name="tasks" :size="16"/>执行记录</button><button type="button" @click="menu=false;showArchive()"><Icon name="archive" :size="16"/>历史原件</button><button type="button" @click="menu=false;emit('open-artifacts',choice)"><Icon name="archive" :size="16"/>查看此事项产物</button><button v-if="choice.attention?.marked" type="button" :disabled="changingAttention" @click="menu=false;removeLegacyPreference()">移除旧个人收藏</button></div>
+         <div v-if="menu" class="detail-menu"><button type="button" @click="menu=false;list()"><Icon name="refresh" :size="16"/>刷新事项</button><button type="button" @click="menu=false;showExecutions($event)"><Icon name="tasks" :size="16"/>执行记录</button><button type="button" @click="menu=false;showArchive()"><Icon name="archive" :size="16"/>历史原件</button><button type="button" @click="menu=false;emit('open-artifacts',choice)"><Icon name="archive" :size="16"/>查看此事项产物</button><button v-if="choice.attention?.marked" type="button" :disabled="changingAttention" @click="menu=false;removeLegacyPreference()">移除旧个人收藏</button><RsiMatterStatus v-for="status in rsiStatuses" :key="status.plan" :status="status" :employee-id="employeeId" :api="api" :read-only="readOnly" :show-direction="rsiStatuses.length>1" menu-only @refresh="ok=>{if(ok)menu=false;queueRefresh()}"/></div>
         </div>
         <button v-if="sidePanel&&compact" class="circle-control" type="button" aria-label="关闭右侧工作区" title="收起右侧工作区" @click="emit('close')"><Icon name="close" :size="18"/></button>
        </div>
-       <RsiMatterStatus v-for="status in rsiStatuses" :key="status.plan" :status="status" :employee-id="employeeId" :api="api" :read-only="readOnly" :show-direction="(title||choice.title)!=='RSI · '+status.direction&&(title||choice.title)!==status.direction" @refresh="queueRefresh"/>
+
        <p v-if="attentionError" class="attention-error" role="status">{{attentionError}}</p>
       </div>
       <p v-if="intentNoteNotice" class="reply-notice" role="status">{{intentNoteNotice}}</p>
@@ -667,13 +718,12 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
       <p v-if="problem" role="alert" class="empty">{{problem}} <button v-if="retryTimeline" type="button" class="ghost" @click="load()">重新读取</button></p>
       <p v-else-if="busy&&!cards.length" role="status" class="empty">正在读取…</p>
       <article v-if="detail" class="opened">
-       <div class="opened-bar"><button type="button" class="ghost return-record" @click="closeEntry()"><Icon name="back" :size="16"/>返回时间线</button><RevisionButtons :older="detail.card.older" :newer="detail.card.newer" :busy="busyDetail" label="切换产物版本" :caption="shortTime(detail.card.at)" @select="open($event)"/></div>
        <div v-if="detail.report||detail.card.stepSource" class="opened-publication-heading">
-        <div class="opened-publication-copy"><small>{{label(detail.card)}} · {{shortTime(detail.card.at)}} <span v-if="detail.card.tag&&detail.card.tag!==choice.tag" class="item-tag">#{{detail.card.tag}}</span></small><h3>{{detail.card.title}}</h3></div>
+        <div class="opened-publication-copy"><div class="opened-entry-meta"><small>{{label(detail.card)}} · {{shortTime(detail.card.at)}} <span v-if="detail.card.tag&&detail.card.tag!==choice.tag" class="item-tag">#{{detail.card.tag}}</span></small><RevisionButtons :older="detail.card.older" :newer="detail.card.newer" :busy="busyDetail" label="切换产物版本" :caption="shortTime(detail.card.at)" @select="open($event)"/></div><h3>{{detail.card.title}}</h3></div>
         <PublicationActions :key="detail.card.key||detail.card.version" :employee-id="employeeId" :api="api"
          :card="detail.card" :report="detail.report" :read-only="readOnly" :exact-path="'/employees/'+E(employeeId)+'/tasks/'+E(choice.anchor)+'/matter-feed?lane=timeline&exact='+E(detail.card.key)"/>
        </div>
-       <template v-else><small>{{label(detail.card)}} · {{shortTime(detail.card.at)}} <span v-if="detail.card.tag&&detail.card.tag!==choice.tag" class="item-tag">#{{detail.card.tag}}</span></small><h3>{{detail.card.title}}</h3></template>
+       <template v-else><div class="opened-entry-meta"><small>{{label(detail.card)}} · {{shortTime(detail.card.at)}} <span v-if="detail.card.tag&&detail.card.tag!==choice.tag" class="item-tag">#{{detail.card.tag}}</span></small><RevisionButtons :older="detail.card.older" :newer="detail.card.newer" :busy="busyDetail" label="切换产物版本" :caption="shortTime(detail.card.at)" @select="open($event)"/></div><h3>{{detail.card.title}}</h3></template>
        <MatterDecisionActions v-if="detail.card.decision&&!readOnly" :key="detail.card.decision.binding" :card="detail.card" show-question :busy="!!decisionPosting" @decide="decide"/>
        <div v-if="detail.card.kind==='report'&&detail.card.text" class="detail-summary">
         <strong>结论概述</strong><p>{{detail.card.text}}</p>
@@ -693,7 +743,6 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
        <button v-if="detail.card.kind==='archive_report'&&detail.card.task" class="ghost" @click="emit('open-task',detail.card.task)">查看报告所属任务</button>
       </article>
       <section v-else-if="archiveOpen" class="archive">
-       <button type="button" class="ghost return-record" @click="archiveOpen=false"><Icon name="back" :size="16"/>返回时间线</button>
        <h3>历史原件</h3><small>查看保留的原任务和当时发布的报告。</small>
        <ol><li v-for="r in archive" :key="r.task"><div><strong>{{r.title}}</strong><button v-if="r.version" type="button" class="ghost" @click="openArchivedReport(r)">查看当时的原报告</button><button type="button" class="ghost" @click="emit('open-task',r.task)">查看原任务</button></div><time v-if="r.at">{{shortTime(r.at)}}</time></li></ol>
        <button v-if="archiveCursor" type="button" class="ghost" :disabled="busyDetail" @click="showArchive(true)">更早的原件</button>
@@ -701,7 +750,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
       <template v-else-if="loaded">
        <div class="timeline-toolbar"><h3 class="timeline-heading timeline-date">{{chronological.length?day(chronological[0].at):'时间线'}}</h3><button type="button" class="section-action" @click="showExecutions">全部执行记录 <Icon name="right" :size="13"/></button></div>
        <ol aria-label="事项时间线" class="feed unified-timeline">
-        <li v-for="(item,index) in chronological" :key="item.key" :data-timeline-key="item.key" :data-at="item.at"  :data-kind="item.kind" :data-current-intent="item.kind==='intent'&&item.current?'true':undefined" :data-record-only="item.recordOnly?'true':undefined" :data-activity-task="item.activity?.task" :data-status="item.activity?.status" :class="{'recent-result':item.key===recentResult}">
+        <li v-for="(item,index) in chronological" :key="item.key" :data-timeline-key="item.key" :data-timeline-task="item.activity?.task||item.task" :data-at="item.at"  :data-kind="item.kind" :data-current-intent="item.kind==='intent'&&item.current?'true':undefined" :data-record-only="item.recordOnly?'true':undefined" :data-activity-task="item.activity?.task" :data-status="item.activity?.status" :class="{'recent-result':item.key===recentResult}">
          <div v-if="index>0&&!sameDay(item.at,chronological[index-1]?.at)" class="timeline-date">{{day(item.at)}}</div>
          <span class="milestone-dot" :class="stateTone(item)" aria-hidden="true">
           <Icon v-if="eventIcons[item.kind]" :name="eventIcons[item.kind]" :size="13"/>
@@ -807,7 +856,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .detail-nav{display:grid;grid-template-columns:44px 34px minmax(0,1fr) 44px;align-items:center;gap:7px}
 .directory-back{width:44px;justify-self:center}
 .matter-symbol{width:34px;height:34px;border-radius:10px}
-.menu-position{position:relative;justify-self:end}.detail-menu{position:absolute;z-index:5;right:0;top:44px;min-width:155px;border:1px solid var(--border);border-radius:12px;background:var(--surface);box-shadow:0 6px 20px #0001;padding:5px;display:grid}
+.menu-position{position:relative;justify-self:end}.detail-menu{position:absolute;z-index:5;right:0;top:44px;min-width:155px;max-width:calc(100vw - 24px);max-height:min(70dvh,480px);overflow:auto;border:1px solid var(--border);border-radius:12px;background:var(--surface);box-shadow:0 6px 20px #0001;padding:5px;display:grid}
 .detail-menu button{display:flex;gap:8px;align-items:center;white-space:nowrap;min-height:44px;text-align:left;border:0;background:transparent;color:var(--text);padding:8px}
 .matter-heading{text-align:left;min-width:0;display:flex;flex-wrap:wrap;align-items:center;gap:3px 8px}
 .matter-heading h2{flex:0 0 100%;font-size:17px;line-height:1.45;font-weight:500;margin:0;white-space:normal;overflow-wrap:anywhere;min-width:0}
@@ -829,10 +878,10 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .personal-requests :deep(.assist-card.compact){border:0;background:none;padding:0;box-shadow:none}
 
 
-.opened,.archive{display:grid;gap:10px;min-width:0;padding-top:12px}.opened h3,.archive h3{font-size:18px;margin:0;line-height:1.45}.opened small,.archive small,.archive time{font-size:13px;color:var(--muted)}.opened>a,.opened>button,.archive>button{justify-self:start}.return-record{color:var(--text-2);display:inline-flex;align-items:center;gap:4px;min-height:44px}.opened-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px}.opened-bar .revision-buttons{margin-left:auto}.detail-summary{border-bottom:1px solid var(--border);padding:0 0 10px}.detail-summary p{white-space:pre-wrap;margin:4px 0}.matter-citation{color:var(--accent-text);border:0;background:transparent;font-size:13px;padding:4px 0}
+.opened,.archive{display:grid;gap:10px;min-width:0;padding-top:12px}.opened h3,.archive h3{font-size:18px;margin:0;line-height:1.45}.opened small,.archive small,.archive time{font-size:13px;color:var(--muted)}.opened>a,.opened>button,.archive>button{justify-self:start}.detail-nav .return-record{position:relative}.timeline-back-label{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}.opened-entry-meta{display:flex;align-items:center;gap:2px 8px;flex-wrap:wrap;min-width:0;max-width:100%}.opened-entry-meta>small{min-width:0;overflow-wrap:anywhere}.detail-summary{border-bottom:1px solid var(--border);padding:0 0 10px}.detail-summary p{white-space:pre-wrap;margin:4px 0}.matter-citation{color:var(--accent-text);border:0;background:transparent;font-size:13px;padding:4px 0}
 .opened-publication-heading{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;min-width:0;border-bottom:1px solid var(--border);padding-bottom:8px}
 .opened-publication-copy{flex:1 1 auto;min-width:min(10rem,100%);max-width:100%;overflow-wrap:anywhere}
-.opened-publication-copy>small{display:block;contain:inline-size}
+.opened-publication-copy .opened-entry-meta{contain:inline-size}
 .archive ol{list-style:none;margin:.4rem 0;padding:0}.archive li{display:flex;align-items:start;gap:8px;min-width:0;flex-wrap:wrap;border-bottom:1px solid var(--border);padding:12px 0}.archive li>div{min-width:0;flex:1}.archive li strong{display:block;font-size:15px}.archive li button{white-space:normal;text-align:left;overflow-wrap:anywhere}
 .matter-reply-footer{flex:none;overflow:auto;scrollbar-width:thin;scrollbar-gutter:stable;background:var(--surface);border-top:1px solid var(--border);padding:6px var(--matter-gutter) max(6px,env(safe-area-inset-bottom));min-width:0}.reply-section,.reply-notice{max-width:calc(var(--matter-content-width) - 2 * var(--matter-gutter));margin:0 auto}.matter-reply{display:flex;align-items:flex-end;gap:8px;border:1px solid var(--border);background:var(--bg);border-radius:24px;min-width:0;padding:0 2px 0 12px}.matter-reply textarea{border:0;border-radius:0;background:transparent;padding:11px 0;min-width:0;flex:1;resize:none;color:var(--text);min-height:44px;max-height:130px;font-size:15px;line-height:1.4}.matter-reply button{width:44px;height:44px;flex:none;border-radius:50%;display:grid;place-items:center;background:var(--text);color:var(--surface);border:0;padding:0}.matter-reply button:disabled{opacity:.35}.reply-status,.reply-notice{font-size:12px;color:var(--muted);padding:3px 0;line-height:1.5}.reply-status button,.reply-notice button{font-size:12px;color:var(--accent-text);border:0;background:none;min-height:44px;padding:2px 4px}
 .matter-workspace[data-wide="true"]{--matter-gutter:24px}
@@ -843,6 +892,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .matter-workspace[data-wide="true"] .detail-column{padding-top:14px}
 .matter-workspace[data-wide="true"] .detail-column.secondary-reading{max-width:920px}
 .matter-workspace[data-wide="true"] .detail-nav{grid-template-columns:34px minmax(0,1fr) 44px;gap:10px}
+.matter-workspace[data-wide="true"] .detail-nav[data-opened="true"]{grid-template-columns:44px minmax(0,1fr) 44px;gap:7px}
 .matter-workspace[data-wide="true"] .matter-heading h2{font-size:18px}
 .matter-workspace[data-wide="true"] .headline-summary{font-size:14px}
 .matter-workspace[data-wide="true"] .timeline-heading{margin:15px 0 12px}

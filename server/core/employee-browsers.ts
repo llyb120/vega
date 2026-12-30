@@ -8,7 +8,7 @@ import { ChromeBridge } from "./chrome-bridge";
 import { HeadlessBrowser } from "./headless";
 import { privateDownloadReceipt } from "./private-downloads";
 import { assert, sleep, workspaceFile } from "./util";
-import type { CloudRuntime } from "./cloud";
+import { ownerDockerEnabled, type CloudRuntime } from "./cloud";
 
 type StartFailure = { count: number; error: string; at: number; retryAt: number };
 export type BrowserInUseContext = {
@@ -224,7 +224,7 @@ export class EmployeeBrowsers {
           throw Error(`${failure.error}；已连续失败 ${failure.count} 次，${Math.ceil((failure.retryAt - Date.now()) / 1000)} 秒后才会再次尝试启动`);
         current.chrome.observations.clear();
         current.chrome.snapshots.clear();
-        await current.cloud?.closeLoopback("bridge");
+        if(ownerDockerEnabled())await current.cloud?.closeLoopback("bridge");
         current.chrome.bridge.close();
         current.probedAt = undefined;
         current.proxySynced = false;
@@ -243,7 +243,7 @@ export class EmployeeBrowsers {
           current.profile = ident ? join(ident.home, "browsers", id) : this.profile(id);
           if (current.cloud) current.chrome.workspaceFile = (cwd, file) => workspaceFile(cwd, file, current.cloud!.fs, [ident!.cwd, ident!.home, ident!.tmp]);
           await current.chrome.bridge.start();
-          await current.cloud?.exposeLoopback("bridge", current.chrome.bridge.port);
+          if(ownerDockerEnabled())await current.cloud?.exposeLoopback("bridge", current.chrome.bridge.port);
           const pool=this.tabPool,bridge=current.chrome.bridge;
           const launchOpts={profile:current.profile,port:bridge.port,token:bridge.token,proxy:await this.networkProxy?.(id),
             ...(pool && {confirmExit:true}),managedTabs:bridge.requireTabAdmission};
@@ -337,7 +337,7 @@ export class EmployeeBrowsers {
             };
           }
         } catch (error) {
-          if(!current.browser.child)await current.cloud?.closeLoopback("bridge");
+          if(ownerDockerEnabled()&&!current.browser.child)await current.cloud?.closeLoopback("bridge");
           if (this.closed || current.stopping || current.startupControl?.signal.aborted ||
             (!nativeAttempted && error instanceof TabAdmissionCancelled)) throw error;
           const message = error instanceof Error ? error.message : String(error);
@@ -385,7 +385,7 @@ export class EmployeeBrowsers {
     await entry.proxySync?.catch(() => {});
     await entry.browser.close();
     await entry.capacityRelease;
-    await entry.cloud?.closeLoopback("bridge");
+    if(ownerDockerEnabled())await entry.cloud?.closeLoopback("bridge");
     entry.chrome.bridge.close();
     entry.chrome.observations.clear();
     entry.chrome.snapshots.clear();

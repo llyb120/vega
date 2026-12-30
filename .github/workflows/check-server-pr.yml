@@ -69,6 +69,7 @@ jobs:
           node --import tsx --test --test-timeout=30000 tests/read-crop-recovery.test.ts
           node --import tsx --test --test-timeout=30000 tests/xlsx-read.test.ts
           node --import tsx --test --test-timeout=30000 tests/headless-downloads.test.ts
+          node --import tsx --test --test-timeout=30000 tests/employee-browsers.test.ts
       - name: Real background shell receipts, host waiting and foreground replies
         run: >-
           node --import tsx --test --test-concurrency=1 --test-timeout=120000
@@ -92,6 +93,7 @@ jobs:
           tests/flow-audit-detail.test.ts
           tests/audit-input-archive.test.ts
           tests/employee-session-ui.test.ts
+          tests/ui-perf-fixes.test.ts
           tests/coding-adviser-gate.test.ts
           tests/frame-evidence.test.ts
           tests/git-sync-guard.test.ts
@@ -266,6 +268,7 @@ jobs:
             tests/adaptive-review-browser.test.ts \
             tests/flow-audit-detail.test.ts \
             tests/task-artifacts-tab.test.ts
+          node --import tsx --test --test-concurrency=1 --test-timeout=240000 tests/usage-multi-filter.test.ts tests/token-usage.test.ts tests/request-usage.test.ts
           node --import tsx --test --test-concurrency=1 --test-timeout=250000 tests/private-chat-completion-browser.test.ts
           node --import tsx --test --test-concurrency=1 --test-timeout=180000 tests/avatar-series-browser.test.ts
           # All 60 real HD roles, 12-frame masks, unchanged action paths and redraws.
@@ -316,6 +319,7 @@ jobs:
           VEGA_MATTER_SCENARIOS=active-order,active-order-readonly,active-order-directory,matter-revisions,matter-revisions-readonly,chat-matter-link,rsi-record-fallback,rsi-native-regrant,rsi-native-regrant-readonly,unified-shell,unified-shell-readonly,revision-reference,intention-markdown,nav-cold-readonly,artifact-versions node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
           node --import tsx --test --test-concurrency=1 --test-timeout=120000 tests/rsi-matter-status-browser.test.ts
           node --import tsx --test --test-concurrency=1 --test-timeout=180000 tests/rsi-paused-work-browser.test.ts
+          node --import tsx --test --test-concurrency=1 --test-timeout=180000 tests/rsi-current-attention-browser.test.ts
           VEGA_MATTER_SCENARIOS=rsi-natural-control node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
           VEGA_MATTER_SCENARIOS=intention-correction,intention-annotations,intention-annotation-stale node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
           VEGA_MATTER_SCENARIOS=matter-note-apply node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
@@ -325,6 +329,7 @@ jobs:
           VEGA_MATTER_SCENARIOS=refresh-matter,refresh-artifact,refresh-matter-revoke,refresh-artifact-revoke,refresh-paged-matter,refresh-paged-artifact,refresh-ended-intent,refresh-remove-matter-slot,refresh-remove-artifact-slot,refresh-remove-opened-slot,refresh-pending-older,refresh-remove-recheck-slot,responsive-tag-long,responsive node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
           VEGA_MATTER_SCENARIOS=responsive-reading node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
           VEGA_MATTER_SCENARIOS=desktop-side-panel,desktop-side-panel-readonly,desktop-side-panel-artifacts,desktop-side-panel-switch,chat-side-matter-link,desktop-side-badge-switch,navigation,nav-cold node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
+          VEGA_MATTER_SCENARIOS=desktop-side-panel-virtual node --import tsx --test --test-concurrency=1 --test-timeout=120000 tests/matter-intent-app-browser.test.ts
           node --import tsx --test --test-concurrency=1 --test-timeout=180000 tests/employee-aux-workspace-browser.test.ts
           VEGA_MATTER_SCENARIOS=artifact-directory-compact,artifacts,artifact-preview,artifact-readonly,artifact-cross-bot,artifact-revoke node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/matter-intent-app-browser.test.ts
           VEGA_MATTER_SCENARIOS=artifact-header-layout,artifact-header-readonly node --import tsx --test --test-concurrency=1 --test-timeout=120000 tests/matter-intent-app-browser.test.ts

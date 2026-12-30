@@ -41,6 +41,7 @@ import { searchTasks as searchTaskEntries, type TaskSearchStatusFilter } from ".
 import { isSystemUsageTask, systemUsageTaskLabel, usageSceneLabel } from "../../../shared/usage-tasks";
 import { sanitizeTaskForDisplay } from "../../../shared/phase-audit-display";
 import type { UsageDimension, UsageQueryFilter, UsageSortKey } from "../../core/store";
+import { inputCacheHitRate } from "../../../shared/usage-cache";
 import { canConfigureEmployee, employeeCapabilities } from "../../core/employee-capabilities";
 import { submitTaskCredential } from "../../core/task-credential";
 import { decideVegaControl } from "../../core/vega-control";
@@ -2818,12 +2819,17 @@ export default defineEventHandler(async (event) => {
     if (path[0] === "usage" && method === "GET") {
       const query = getRequestURL(event).searchParams;
       const isAdmin = user.role === "admin";
-      const requested = query.get("userId") || undefined;
+      const multi = (name: string) => {
+        const values = query.getAll(name);
+        check(values.length <= 128 && values.every(v => v.length <= 512), 400, "Invalid usage filter");
+        return [...new Set(values.map(v => v.trim()).filter(Boolean))];
+      };
+      const requested = multi("userId");
       const userId = isAdmin ? requested : user.id;
-      if (!isAdmin) check(!requested || requested === user.id, 403, "只能查看自己的用量");
-      const rawScope = (query.get("providerScope") || "").trim();
-      check(!rawScope || rawScope === "all" || rawScope === "system" || rawScope === "user", 400, "Invalid providerScope");
-      let providerScope: "system" | "user" | undefined = rawScope === "system" || rawScope === "user" ? rawScope : undefined;
+      if (!isAdmin) check(requested.every(id => id === user.id), 403, "只能查看自己的用量");
+      const rawScope = multi("providerScope");
+      check(rawScope.every(v => ["all", "system", "user"].includes(v)), 400, "Invalid providerScope");
+      const providerScope = rawScope.includes("all") ? undefined : rawScope as ("system" | "user")[];
       const rawDim = (query.get("dimension") || "task").trim();
       check(["task", "employee", "user", "group", "model", "scene"].includes(rawDim), 400, "Invalid dimension");
       const dimension = rawDim as UsageDimension;
@@ -2834,26 +2840,16 @@ export default defineEventHandler(async (event) => {
       const pageSize = Math.min(500, Math.max(1, Math.trunc(Number(query.get("pageSize")) || 20)));
       const from = query.get("from") ? Number(query.get("from")) : undefined;
       const to = query.get("to") ? Number(query.get("to")) : undefined;
-      const employeeId = (query.get("employeeId") || "").trim() || undefined;
-      const groupId = (query.get("groupId") || "").trim() || undefined;
-      const scene = (query.get("scene") || "").trim() || undefined;
-      let model = (query.get("model") || "").trim() || undefined;
-      if (!isAdmin && model) {
-        if (model === "__admin_opaque__") {
-          model = undefined;
-          providerScope = "system";
-        } else {
-          providerScope = "user";
-        }
-      }
+      const employeeId = multi("employeeId"), groupId = multi("groupId"), scene = multi("scene"), model = multi("model");
       const rawTrend = (query.get("trend") || "").trim();
       check(!rawTrend || rawTrend === "day" || rawTrend === "hour" || rawTrend === "none", 400, "Invalid trend");
       const trendGranularity: "day" | "hour" | "none" = rawTrend
         ? (rawTrend as "day" | "hour" | "none")
         : (from !== undefined && (to === undefined ? Date.now() - from : to - from) <= 36 * 3_600_000 ? "hour" : "day");
 
-      const filter: UsageQueryFilter = { userId, from, to, providerScope, employeeId, groupId, model, scene };
-      const facetFilter = { userId: isAdmin ? undefined : user.id, from, to, providerScope: isAdmin ? providerScope : undefined };
+      const filter: UsageQueryFilter = { userId, from, to, providerScope, employeeId, groupId, model, scene, opaqueSystemModels: !isAdmin };
+      // Keep selection choices within the time/authorized-user scope, not narrowed by a selected dimension.
+      const facetFilter = { userId: isAdmin ? undefined : user.id, from, to };
 
       const [summary, tasks, rawBreakdown, trendPoints, facets, allGroups, empMetaRows] = await Promise.all([
         store.tokenUsageSummary({ ...filter, includeScopeBreakdown: true }),
@@ -2945,7 +2941,7 @@ export default defineEventHandler(async (event) => {
                   sublabel: "管理员配置",
                   provider: "",
                   providerScope: "system",
-                  n: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0,
+                  n: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, cacheHitInput: 0, cacheHitRead: 0,
                   cost: { ...MASKED_COST },
                   first: row.first, last: row.last,
                   distinctTasks: 0, distinctEmployees: 0, distinctUsers: 1,
@@ -2956,6 +2952,8 @@ export default defineEventHandler(async (event) => {
               opaque.output += row.output;
               opaque.cacheRead += row.cacheRead;
               opaque.cacheWrite += row.cacheWrite;
+              opaque.cacheHitInput += row.cacheHitInput;
+              opaque.cacheHitRead += row.cacheHitRead;
               opaque.total += row.total;
               opaque.first = opaque.first && row.first ? Math.min(opaque.first, row.first) : (opaque.first || row.first);
               opaque.last = Math.max(opaque.last, row.last);
@@ -2969,6 +2967,7 @@ export default defineEventHandler(async (event) => {
                 provider: row.provider || "",
                 providerScope: "user",
                 n: row.n, input: row.input, output: row.output, cacheRead: row.cacheRead, cacheWrite: row.cacheWrite, total: row.total,
+                cacheHitInput: row.cacheHitInput, cacheHitRead: row.cacheHitRead,
                 cost: row.cost,
                 first: row.first, last: row.last,
                 distinctTasks: row.distinctTasks, distinctEmployees: row.distinctEmployees, distinctUsers: row.distinctUsers,
@@ -2977,10 +2976,7 @@ export default defineEventHandler(async (event) => {
           }
           const merged = opaque ? [opaque, ...userModelRows] : userModelRows;
           const totalCostOf = (r: any) => (r.cost?.reportedUsd || 0) + (r.cost?.estimatedUsd || 0);
-          const cacheRateOf = (r: any) => {
-            const denom = r.input + r.cacheRead + r.cacheWrite;
-            return denom > 0 ? r.cacheRead / denom : -1;
-          };
+          const cacheRateOf = (r: any) => inputCacheHitRate(r) ?? -1;
           merged.sort((a, b) => {
             if (sort === "cost") return totalCostOf(b) - totalCostOf(a) || b.total - a.total;
             if (sort === "n") return b.n - a.n || b.total - a.total;
@@ -3105,9 +3101,7 @@ export default defineEventHandler(async (event) => {
         : undefined;
       const topCost = isAdmin
         ? summary.cost
-        : providerScope === "system"
-          ? { ...MASKED_COST }
-          : (summary.byProviderScope?.user?.cost ? { ...summary.byProviderScope.user.cost } : { ...MASKED_COST });
+        : (summary.byProviderScope?.user?.cost ? { ...summary.byProviderScope.user.cost } : { ...MASKED_COST });
       return {
         ...summary,
         cost: topCost,

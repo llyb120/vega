@@ -1,3 +1,4 @@
+import {taskNoticeId} from "../server/core/task-notice-id";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -416,7 +417,12 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   assert.equal(await count(al.session.id, "仅创建人"), 1);
   assert.equal(await count(myChat, "仅创建人"), 0);
   assert.equal(await count(bo.session.id, "仅创建人"), 0);
-  const ask = () => employee.toChat(myChat, undefined, { role: "assistant", text: "需要协助", delivery: true, taskNoticeId: "assist",
+  // Exercise a real current host waiting notice (rather than a running
+  // task with a made-up question identifier) through the actual publisher.
+  await employee.updateTask(task.id,t=>{t.status="waiting";t.waiting="需要协助";});
+  const awaiting=(await employee.findTask(task.id))!;
+  const ask = () => employee.publishCurrentAttentionNotice(myChat, undefined, { role: "assistant", text: "需要协助", delivery: true,
+    taskNoticeId: taskNoticeId(employee.employeeId,awaiting,"waiting"), decisionSeq:awaiting.attentionSeq,
     tasks: [{ ...topics[0], status: "waiting" }], quote: { seq: 1, text: "私聊内容", role: "user" } }, false);
   await ask(); await ask();
   assert.equal(await count(al.session.id, "需要协助"), 1);

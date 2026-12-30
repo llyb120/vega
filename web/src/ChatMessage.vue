@@ -347,6 +347,9 @@ const topicStatus = computed(() => props.topicContext ? (props.taskStatus?.[prop
 const topicDeleted = computed(() => topicStatus.value === "deleted");
 const topicTitle = computed(() => cleanTaskTitle(props.topicContext?.title) || (topicDeleted.value ? "已删除的任务" : "关联任务"));
 const showTopicHeader = computed(() => !!props.topicContext && !props.continued);
+// Private chat links are exact task references. Resolve through the host's
+// authorized matter catalogue; keep group/topic-only compatibility.
+function openChatTaskReference(id) { emit("task", id, props.groupId ? undefined : {view:"matter", fallback:"topic"}); }
 const promotedTopicTask = computed(() => showTopicHeader.value && attachedTasks.value.some((task) => task.id === props.topicContext.id));
 const footerTasks = computed(() => promotedTopicTask.value ? attachedTasks.value.filter((task) => task.id !== props.topicContext.id) : attachedTasks.value);
 const resolvedTaskMap = computed(() => {
@@ -980,7 +983,7 @@ onBeforeUnmount(() => {
       </div>
       <button v-if="message.quote" type="button" class="chat-quote" :aria-label="'跳转到 ' + quoteName + ' 的消息：' + message.quote.text" @click="emit('jump', message.quote.seq)"><Icon name="reply" :size="12" /><strong>{{ quoteName }}</strong><span>{{ message.quote.text }}</span></button>
       <div v-if="message.taskRefs?.length" class="chat-task-refs">
-        <button v-for="ref in message.taskRefs" :key="ref.id" type="button" class="chat-task-ref" @click="emit('task', ref.id)">
+        <button v-for="ref in message.taskRefs" :key="ref.id" type="button" class="chat-task-ref" @click="openChatTaskReference(ref.id)">
           <Icon :name="(ref.scheduleTemplateId || ref.isScheduleTemplate || resolvedTaskMap.get(ref.id)?.scheduleTemplateId) ? 'repeat' : 'tasks'" :size="12" />
           <span v-if="ref.runSeq || resolvedTaskMap.get(ref.id)?.runSeq" class="ref-seq">定时 #{{ ref.runSeq || resolvedTaskMap.get(ref.id).runSeq }}</span>
           <span v-else-if="ref.chainSeq" class="ref-seq">#{{ ref.chainSeq }}</span>
@@ -995,7 +998,7 @@ onBeforeUnmount(() => {
           :class="[{ 'has-topic': segIdx === 0 && !!topicContext?.color }, segmentPosClass(segIdx, bubbleSegments.length)]"
           :style="segIdx === 0 ? bubbleStyle : undefined"
         >
-          <button v-if="segIdx === 0 && showTopicHeader" type="button" class="chat-topic-header" :class="{ 'chat-task-link': promotedTopicTask }" :data-task-id="promotedTopicTask ? topicContext.id : undefined" :disabled="taskLinkUnavailable(topicStatus)" :title="topicContext.title || topicTitle" :aria-label="(topicDeleted ? '任务已删除：' : topicStatus === 'unavailable' ? '任务状态待确认：' : '查看任务话题：') + topicTitle" @click="emit('task', topicContext.id)">
+          <button v-if="segIdx === 0 && showTopicHeader" type="button" class="chat-topic-header" :class="{ 'chat-task-link': promotedTopicTask }" :data-task-id="promotedTopicTask ? topicContext.id : undefined" :disabled="taskLinkUnavailable(topicStatus)" :title="topicContext.title || topicTitle" :aria-label="(topicDeleted ? '任务已删除：' : topicStatus === 'unavailable' ? '任务状态待确认：' : (groupId ? '查看任务话题：' : '打开所属事项：')) + topicTitle" @click="openChatTaskReference(topicContext.id)">
             <i class="topic-dot" :style="{ background: topicContext.color }" aria-hidden="true"></i>
             <span class="chat-link-text">{{ topicTitle }}</span>
             <span v-if="topicStatus" :class="['badge', taskTone(topicStatus)]">{{ deliveryLabel(topicContext.id, topicStatus) }}</span>
@@ -1005,7 +1008,7 @@ onBeforeUnmount(() => {
         </div>
       </template>
       <div v-else class="chat-bubble" :class="{ failed: message.error, tinted: !!tint, 'has-topic': !!topicContext?.color && !message.error }" :style="bubbleStyle" :role="message.error ? 'alert' : undefined">
-        <button v-if="showTopicHeader" type="button" class="chat-topic-header" :class="{ 'chat-task-link': promotedTopicTask }" :data-task-id="promotedTopicTask ? topicContext.id : undefined" :disabled="taskLinkUnavailable(topicStatus)" :title="topicContext.title || topicTitle" :aria-label="(topicDeleted ? '任务已删除：' : topicStatus === 'unavailable' ? '任务状态待确认：' : '查看任务话题：') + topicTitle" @click="emit('task', topicContext.id)">
+        <button v-if="showTopicHeader" type="button" class="chat-topic-header" :class="{ 'chat-task-link': promotedTopicTask }" :data-task-id="promotedTopicTask ? topicContext.id : undefined" :disabled="taskLinkUnavailable(topicStatus)" :title="topicContext.title || topicTitle" :aria-label="(topicDeleted ? '任务已删除：' : topicStatus === 'unavailable' ? '任务状态待确认：' : (groupId ? '查看任务话题：' : '打开所属事项：')) + topicTitle" @click="openChatTaskReference(topicContext.id)">
           <i class="topic-dot" :style="{ background: topicContext.color }" aria-hidden="true"></i>
           <span class="chat-link-text">{{ topicTitle }}</span>
           <span v-if="topicStatus" :class="['badge', taskTone(topicStatus)]">{{ deliveryLabel(topicContext.id, topicStatus) }}</span>
