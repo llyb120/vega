@@ -286,7 +286,7 @@ onBeforeUnmount(() => {
     </header>
 
     <div v-if="!questionShown" class="assist-question">
-      <slot><MessageText :text="task.waiting" :archive-base="archiveBase" /></slot>
+      <slot><MessageText :text="task.waiting" :archive-base="archiveBase" decision-tables /></slot>
     </div>
 
     <p v-if="hint" class="assist-hint" role="note">

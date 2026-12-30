@@ -1809,16 +1809,16 @@ export default defineEventHandler(async (event) => {
       }
       if(path[2]==="tasks"&&path[4]==="matter-decisions"&&path.length===5&&method==="GET"){
         setHeader(event,"Cache-Control","no-store");
-        const ids=query.getAll("task"),recent=query.get("recent")==="1",anchor=await employee.findTask(decodeURIComponent(path[3]));
+        const ids=query.getAll("task"),recent=query.get("recent")==="1",currentOnly=query.get("current")==="1",anchor=await employee.findTask(decodeURIComponent(path[3]));
         check(anchor&&(recent||ids.length>0)&&ids.length<=32&&ids.every(id=>!!id&&id.length<=128)&&new Set(ids).size===ids.length&&
-          (!query.has("recent")||recent&&query.getAll("recent").length===1)&&[...query.keys()].every(k=>k==="task"||k==="recent"),400,"无效事项问题查询");
+          (!query.has("recent")||recent&&query.getAll("recent").length===1)&&(!query.has("current")||currentOnly&&!recent&&query.getAll("current").length===1)&&[...query.keys()].every(k=>k==="task"||k==="recent"||k==="current"),400,"无效事项问题查询");
         check(access.writable,403,"事项只读");
         const dialog=access.mine?profile.chatSession:share?.members.find(m=>m.userId===user.id)?.session;
         check(dialog,404,"原问题不可用");
         const grant=await historyPublicationGrant(store,employee.employeeId,base.ownerId,user.id,dialog);
         const epoch=access.mine?undefined:await store.object<string>("bot-history-grant",base.id+":"+user.id);
         const attention=personalAttentionScope(base.id,base.ownerId,user.id,access.mine,user.role,access.writable,epoch,access.member?.access);
-        const result=await readMatterConversationDecisions(store,employee.employeeId,base.ownerId,anchor,ids,{user:user.id,mine:access.mine,writable:access.writable,alignment:false,share,grant,dialog,attention},recent);
+        const result=await readMatterConversationDecisions(store,employee.employeeId,base.ownerId,anchor,ids,{user:user.id,mine:access.mine,writable:access.writable,alignment:false,share,grant,dialog,attention},recent,currentOnly);
         const liveUser=await auth.user(user.id),p=await employee.profile(),sh=await getShare(store,p),now=liveUser&&botAccess(p,sh,liveUser);
         const liveDialog=now?.mine?p.chatSession:sh?.members.find(m=>m.userId===user.id)?.session;
         const liveEpoch=now?.mine?undefined:await store.object<string>("bot-history-grant",base.id+":"+user.id);

@@ -292,7 +292,7 @@ async function projectionInputs(store:Store,employee:string,groups:ProjectionGro
  const cuts=await store.objectsByIds<{generation?:string;whole?:boolean}>("retired-session-context",[...sessions]);
  return {tasks,members,retired,releases,snaps,cuts,work,workRecords,workMembers,linked,grants:new Map<string,string|undefined>()};
 }
-async function project(store:Store,employee:string,record:MatterRecord,view:ReadView,rows:ProjectionRows,full:boolean,timeline=false,grant?:RsiMatterGrant,prepared?:Awaited<ReturnType<typeof projectionInputs>>,intentRecords=false) {
+async function project(store:Store,employee:string,record:MatterRecord,view:ReadView,rows:ProjectionRows,full:boolean,timeline=false,grant?:RsiMatterGrant,prepared?:Awaited<ReturnType<typeof projectionInputs>>,intentRecords=false,overview=false) {
  const {tasks,members,retired,releases,snaps,cuts,work,workRecords,workMembers,linked,grants}=prepared||await projectionInputs(store,employee,[{record,rows,grant}],view);
  const out:(Card & {kind:Kind})[]=[];
  for(const {id,ref:r} of rows){
@@ -335,6 +335,9 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
    out.push({...base,title:"结论报告",task:t.id,version:v.id,...((p.summaryForm==="exact_statement"||p.summaryForm==="exact_overview")&&{text:p.summary}),...(p.summaryForm==="exact_statement"&&{wholeSummary:true as const,...(v.hostAcceptance?.digest&&{inspectSummary:true as const})})});
   }else if(r.kind==="clarification"){
    const c=r.clarification;if(!timeline||!c||c.actor!==view.user||c.text&&digest(c.text.replace(/\r\n?/g,"\n").trim())!==c.sourceDigest)continue;
+   // A host-captured answer is retained as an exact historical record, not
+   // a second progress milestone on the compact matter rail.
+   if(overview&&c.answerNotice)continue;
    const gkey=digest([c.actor,c.dialog]);if(!grants.has(gkey))grants.set(gkey,await historyPublicationGrant(store,employee,record.scope.ownerId,c.actor,c.dialog));
    const grant=grants.get(gkey);if(!grant||digest(grant)!==c.grant)continue;
    let correction:string|undefined;
@@ -348,6 +351,16 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
     if(c.text&&row.taskControlEcho&&a?.taskId===t.id&&Array.isArray(a.notes)&&a.notes.length&&
        a.notes.every(n=>n&&typeof n.comment==="string"&&n.comment&&c.text!.includes(n.comment))){
      correction=a.notes.map(n=>n.comment).join(" · ");
+    }
+    // Older host-generated reply echoes may predate answerNotice. Quoting
+    // alone is not an answer receipt: an authenticated user can quote an
+    // old question to add a new requirement. Retain that supplement and
+    // explicit intent annotations, even when the original was answered.
+    const quote=row.quote;
+    if(overview&&!correction&&row.taskControlEcho===true&&quote?.seq&&quote.seq<c.source.seq&&(row.topicTaskId||quote.taskId)===t.id){
+     const question=await modelHistoryMessage(store,c.source.session,quote.seq);
+     if(question?.role==="assistant"&&question.taskNoticeId&&question.tasks?.length===1&&question.tasks[0].id===t.id&&
+       ["waiting","approval"].includes(question.tasks[0].status||"")&&!question.privateResultRef&&!question.retiredContextReceipt)continue;
     }
    }
    out.push({...base,older:undefined,title:correction?"意图批注":"用户补充",...(c.answerNotice&&{answerNotice:c.answerNotice}),...(c.source&&{sourceRef:digest([c.source.session,c.source.seq])}),...(c.text&&{text:correction||c.text}),...(full&&c.text&&{detail:c.text})});
@@ -1039,7 +1052,11 @@ async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecor
  const size=Math.max(16,Math.min(64,limit+1)),cards:Card[]=[],eventRefs=new Map<string,EventRef>(),observedActivity=new Map(priorActivity.map(c=>[c.key,c]));
  let more=false;
  for(let page=0;page<4;page++){
-  const seek=(stream:string)=>stream?store.all("SELECT id,data FROM objects WHERE kind=?"+audienceRows(view)+(tail?" AND id<?":"")+" ORDER BY id DESC LIMIT ?",stream,...(tail?[tail]:[]),size):Promise.resolve([]);
+  // Exclude explicitly indexed answers before pagination, not after
+  // consuming a display slot. Exact and non-unified history remain intact.
+  const seek=(stream:string)=>stream?store.all("SELECT id,data FROM objects WHERE kind=?"+audienceRows(view)+
+   (unified&&stream===outcomes?" AND JSON_EXTRACT(data,'$.clarification.answerNotice') IS NULL":"")+
+   (tail?" AND id<?":"")+" ORDER BY id DESC LIMIT ?",stream,...(tail?[tail]:[]),size):Promise.resolve([]);
   const [a,b,l,h,p]=await Promise.all([seek(outcomes),seek(intents),legacy?legacy.projectedIntentTimelinePage(anchor,legacyCeiling,tail,size):Promise.resolve({cards:[],frontier:"",more:false}),
    archives?archives.projectedArchiveTimelinePage(anchor,archiveCeiling,cutoff,tail,size):Promise.resolve({cards:[],frontier:"",more:false}),activities?activities.activityTimelinePage(anchor,activityCeiling,cutoff,tail,size):Promise.resolve({cards:[] as TimelineActivity[],frontier:"",more:false})]);
   for(const c of p.cards)observedActivity.set(c.key,c);
@@ -1051,7 +1068,7 @@ async function readTimeline(store:Store,e:string,owner:string,matter:MatterRecor
    return r.seq<=ceiling&&(publication||r.kind==="intent"||!r.replaced||r.replaced>ceiling)?[{id:row.id,ref:r}]:[];
   });
   for(const x of refs)eventRefs.set(x.id,x.ref);
-  const nativeCards:Card[]=matter?await project(store,e,matter,view,refs,false,true,grant):[],nativeCurrent=new Set(nativeCards.filter(c=>c.kind==="intent"&&c.current).map(c=>c.task));
+  const nativeCards:Card[]=matter?await project(store,e,matter,view,refs,false,true,grant,undefined,false,unified):[],nativeCurrent=new Set(nativeCards.filter(c=>c.kind==="intent"&&c.current).map(c=>c.task));
   if(includeHistory&&matter){
    const seen=new Set(nativeCards.map(c=>c.key));
    const old=await project(store,e,matter,view,refs.filter(r=>r.ref.kind==="intent"&&!seen.has(r.id)),false,true,undefined,undefined,true);
@@ -1161,11 +1178,11 @@ type ConversationDecisionCard={requestStamp?:string;kind:"decision"|"decision_re
 const decisionDisplay=(v:unknown,fallback:string,limit=800)=>{
  const value=text(v);return value&&value.length<=limit*2&&Array.from(value).length<=limit&&!containsSensitiveEnvelope(value)?value:fallback;
 };
-export async function readMatterConversationDecisions(store:Store,e:string,owner:string,anchor:Task,ids:string[],view:MatterDecisionView,recent=false){
+export async function readMatterConversationDecisions(store:Store,e:string,owner:string,anchor:Task,ids:string[],view:MatterDecisionView,recent=false,currentOnly=false){
  if(!view.writable||!view.grant||!view.dialog||!view.attention.writable)return;
  const catalog=new HistoryCatalog(store,{employee:e,owner,user:view.user,mine:view.mine,share:view.share,alignment:view.alignment,attention:view.attention});
  const entry=await catalog.byTask(anchor.id);if(!entry||entry.anchor!==anchor.id)return;
- const recentRows=recent?await catalog.recentPrivateDecisions(anchor.id,view.dialog):[];
+ const recentRows=recent&&!currentOnly?await catalog.recentPrivateDecisions(anchor.id,view.dialog):[];
  const recentIds=new Set(recentRows.flatMap(m=>{
   const id=m.role==="assistant"&&m.tasks?.length===1?m.tasks[0].id:m.role==="user"?(m.topicTaskId||m.quote?.taskId):undefined;return id?[id]:[];
  }));
@@ -1181,7 +1198,9 @@ export async function readMatterConversationDecisions(store:Store,e:string,owner
  // current UI page named the same tasks. Only a saturated bounded result
  // needs the requested older task fallback. Exact action reads remain
  // restricted to their nominated task, independent of other history.
- const explicit=await store.matterDecisionMessages(view.dialog,requested.filter(id=>authorized.has(id)&&(!recent||recentRows.length===256&&!recentIds.has(id))));
+ // The compact rail requests just its current blockers. Their exact host
+ // notices are recovered below by indexed client identity, not a history scan.
+ const explicit=currentOnly?[]:await store.matterDecisionMessages(view.dialog,requested.filter(id=>authorized.has(id)&&(!recent||recentRows.length===256&&!recentIds.has(id))));
  const messages=[...new Map([...recentRows,...explicit].map(m=>[m.seq,m])).values()];
  // A quiet current question can predate arbitrarily many recent replies.
  // Recover its exact host-issued notice by the indexed client identity, not
@@ -1241,7 +1260,7 @@ export async function readMatterConversationDecisions(store:Store,e:string,owner
    card.current=false;card.title="原问题";delete card.decision;delete card.requestStamp;
   }
  }
- return {matterId:entry.id,cards:cards.sort((a,b)=>b.at-a.at||b.conversationOrder-a.conversationOrder||b.key.localeCompare(a.key))};
+ return {matterId:entry.id,cards:cards.filter(c=>!currentOnly||c.current).sort((a,b)=>b.at-a.at||b.conversationOrder-a.conversationOrder||b.key.localeCompare(a.key))};
 }
 
 /** Point lookup for a current decision outside the visible timeline page. Its

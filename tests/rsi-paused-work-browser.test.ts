@@ -25,12 +25,12 @@ import App from '/web/src/App.vue';
 import '/web/src/style.css';
 const result=document.querySelector('#result');
 const check=(ok,label)=>{if(!ok)throw Error(label+' | '+document.body.innerText.slice(0,1200))};
-async function wait(fn,label){const end=Date.now()+18000;while(Date.now()<end){await nextTick();const v=fn();if(v)return v;await new Promise(r=>setTimeout(r,30))}throw Error(label+' | '+document.body.innerText.slice(0,1500))}
+async function wait(fn,label){const end=Date.now()+18000;while(Date.now()<end){await nextTick();const v=await fn();if(v)return v;await new Promise(r=>setTimeout(r,30))}throw Error(label+' | '+document.body.innerText.slice(0,1500))}
 const tab=text=>[...document.querySelectorAll('.employee-tabs button')].find(x=>x.querySelector('.tab-name')?.textContent.trim()===text&&x.getClientRects().length);
 const buttons=()=>[...document.querySelectorAll('.matter-workspace .rsi-continue-work')].filter(x=>x.getClientRects().length);
 async function run(){
- const member=new URLSearchParams(location.search).get('member');
- const decision=new URLSearchParams(location.search).has("decision");
+ const params=new URLSearchParams(location.search),member=params.get('member');
+ const decision=params.has("decision");
  const log=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:member||'rsi-action-owner',password:'synthetic-rsi-action-password'})});
  check(log.ok,'login');
  createVaporApp(App).mount('#app');
@@ -48,12 +48,30 @@ async function run(){
   check(!document.querySelector(".attention-strip,.attention-notice"),"no top banner");
   const original=form.closest("li[data-kind=decision]"),at=Number(original.dataset.at),url=location.href;
   check(!original.querySelector(".special-decision")&&form.innerText.includes("请选择统计口径"),"question and choices directly present");
+  const bot=location.pathname.split("/")[2],plan=params.get("plan"),work=params.get("work");
+  check(plan&&work,"exact RSI grant and original work identity");
+  const path="/api/employees/"+encodeURIComponent(bot)+"/tasks/"+encodeURIComponent(plan)+"/matter-decisions?task="+encodeURIComponent(work);
+  const read=async(pathname)=>{const response=await fetch(pathname);check(response.ok,"read actual authorized original decision");return response.json()};
+  const before=await read(path),current=before.cards.find(c=>c.current&&c.task===work);
+  check(current?.decision&&current.at===at&&current.text.includes("请选择统计口径"),"current visible question binds the actual original RSI work");
+  const start=timeline().querySelector("[data-kind=start]"),startedAt=Number(start?.dataset.at);
+  check(start&&startedAt<=at,"original matter starts before the current question");
+  const stable=[...timeline().querySelectorAll('[data-kind=step],[data-kind=report]')].map(n=>n.dataset.timelineKey);
   (await wait(()=>form.querySelector(".assist-option"),"actual original option")).click();
-  const answer=await wait(()=>timeline()?.querySelector("[data-kind=decision_reply]"),"actual reply appears as a new timeline row");
-  check(Number(answer.dataset.at)>=at&&answer!==original,"actual answer at latest timestamp");
-  await wait(()=>!timeline().querySelector(".matter-decision-actions"),"old question read only");
-  const prior=timeline().querySelector("[data-kind=decision]"),start=timeline().querySelector("[data-kind=start]");
-  check(prior&&start&&Number(start.dataset.at)<=Number(prior.dataset.at)&&location.href===url,"original matter begins at its own older event and remains on the same route");
+  // Settled questions and the user's replies are chat history, not
+  // progress milestones. The exact original record remains readable.
+  await wait(()=>timeline()&&!timeline().querySelector(".matter-decision-actions,[data-kind=decision],[data-kind=decision_reply]"),"answered question and reply leave the matter timeline");
+  await wait(()=>document.querySelector('.matter-workspace .rsi-state')?.dataset.rsiState==='working',"same original RSI work resumes");
+  const history=await wait(async()=>{const h=await read(path);return h.cards.some(c=>c.kind==="decision_reply"&&c.text.includes("已交付")&&c.task===work)&&h;},"actual persisted answer remains available in original history");
+  const prior=history.cards.find(c=>c.key===current.key&&c.kind==="decision"),answers=history.cards.filter(c=>c.kind==="decision_reply"&&c.text.includes("已交付")&&c.task===work);
+  check(prior&&!prior.current&&!prior.decision&&prior.at===at&&answers.length===1&&answers[0].at>=at&&answers[0].key!==prior.key,"actual original question and one reply retained with ordered timestamps");
+  check((await read(path+"&current=1")).cards.length===0,"no settled original can become an actionable current question");
+  await new Promise(r=>setTimeout(r,300));await nextTick();
+  const rail=timeline(),retainedStart=rail?.querySelector("[data-kind=start]");
+  check(rail&&retainedStart&&Number(retainedStart.dataset.at)===startedAt&&location.href===url,"original matter start and route remain unchanged");
+  check(rail.querySelector('[data-kind=activity][data-activity-task="'+work+'"]'),"original work remains a progress milestone");
+  check(stable.every(key=>[...rail.querySelectorAll('[data-kind=step],[data-kind=report]')].some(n=>n.dataset.timelineKey===key)),"existing important result and artifact milestones survive");
+  check(!rail.querySelector(".matter-decision-actions,[data-kind=decision],[data-kind=decision_reply]"),"async refresh cannot resurrect answered questions or replies");
   result.textContent="ok";return;
  }
  const b=await wait(()=>buttons()[0],'direct continue button in the original timeline');
@@ -196,10 +214,16 @@ test("real H3 owner-only paused work: exact grant/matter/root, one explicit retr
    assert.equal(report,"ok",width+"px "+report);const queued=(await x.employee.findTask(x.work.id))!;assert.equal(queued.status,"queued");assert.equal(queued.workSession,x.work.workSession);assert.equal(queued.matterId,x.work.matterId);await x.submit(a,409);
   }
   for(const width of [390,1280]){
-   const x=await f.prepare("decision"),url=f.origin+"/employees/"+x.profile.id+"?decision=1";
+   const x=await f.prepare("decision"),url=f.origin+"/employees/"+x.profile.id+"?"+new URLSearchParams({decision:"1",plan:x.plan.id,work:x.work.id});
    const report=await browserFixtureResult(process.env.VEGA_CHROME_PATH||"chromium",url,join(f.dir,"decision-"+width),{width,height:844,timeoutMs:45000});
    assert.equal(report,"ok",width+"px direct decision "+report);
-   const queued=(await x.employee.findTask(x.work.id))!;assert.equal(queued.status,"queued");assert.equal(queued.workSession,x.work.workSession);
+   const queued=(await x.employee.findTask(x.work.id))!;assert.equal(queued.status,"queued");assert.equal(queued.workSession,x.work.workSession);assert.equal(queued.matterId,x.work.matterId);
+   assert.equal((await x.employee.state()).tasks.filter(t=>t.rsi?.kind==="work").length,1,"one original work item, not redispatched");
+   const dialog=(await x.employee.profile()).chatSession!,rows=await f.store.messages(dialog);
+   const original=rows.find(m=>m.role==="assistant"&&m.taskNoticeId&&m.tasks?.[0]?.id===x.work.id&&m.text?.includes("请选择统计口径"));
+   assert(original?.seq,"actual original question retained in private chat");
+   const replies=rows.filter(m=>m.role==="user"&&m.taskControlEcho&&m.quote?.seq===original.seq&&m.text?.includes("已交付"));
+   assert.equal(replies.length,1,"actual original chat keeps the one exact answer receipt");
   }
   const x=await f.prepare();
   for(const [user,width] of [["rsi-action-member",390],["rsi-action-viewer",1280]] as const){

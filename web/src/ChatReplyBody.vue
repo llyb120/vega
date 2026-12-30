@@ -2,19 +2,23 @@
 import { computed, ref, watch } from "vue";
 import MessageText from "./MessageText.vue";
 import { formatTaskLead, taskReplyParts } from "./task-reply.js";
+import { renderMarkdown } from "./markdown.js";
 
 const props = defineProps({
   text: String, mode: Object, ordinary: Boolean, report: Boolean, streaming: Boolean,
-  verificationMedia: Array, archiveBase: String, annotateImage: Function,
+  verificationMedia: Array, archiveBase: String, annotateImage: Function, decisionTables: Boolean,
 });
 const expanded = ref(false);
 watch(() => props.text, () => { expanded.value = false; });
-const parts = computed(() => taskReplyParts(props.text || "", props.mode));
+// Keep the original comparison visible before a choice; ordinary long replies
+// and other decisions continue using the normal compact presentation.
+const comparison = computed(() => props.decisionTables && renderMarkdown(props.text || "", { decisionTables: true }).html.includes('class="markdown-table"'));
+const parts = computed(() => taskReplyParts(props.text || "", { ...props.mode, decisionTables: props.decisionTables, preserveComparison: comparison.value }));
 const taskAnswer = computed(() => props.mode.terminal || props.mode.resolved || props.mode.hasChoices);
 const lead = computed(() => taskAnswer.value ? formatTaskLead(parts.value.lead) : parts.value.lead);
 const highlight = computed(() => taskAnswer.value && /^[^\n]{1,64}(?:\n\n|$)/.test(lead.value));
 const clipped = computed(() => {
-  if (parts.value.details) return false;
+  if (comparison.value || parts.value.details) return false;
   if (props.ordinary) return parts.value.lead.length > 800;
   return (props.mode.resolved || props.mode.terminal && !props.mode.partial) && parts.value.lead.length > 480;
 });
@@ -23,16 +27,16 @@ const foldable = computed(() => !!parts.value.details || clipped.value);
 
 <template>
   <div class="chat-reply-fold" :class="{ 'task-answer': taskAnswer, partial: mode.partial, highlight, collapsed: foldable && !expanded, clipped: clipped && !expanded }">
-    <MessageText :text="lead" :report="report" :streaming="streaming" :verification-media="verificationMedia" :archive-base="archiveBase" :annotate-image="annotateImage" />
+    <MessageText :text="lead" :report="report" :decision-tables="decisionTables" :streaming="streaming" :verification-media="verificationMedia" :archive-base="archiveBase" :annotate-image="annotateImage" />
     <div v-if="parts.details" v-show="expanded" class="chat-reply-details">
-      <MessageText :text="mode.hasChoices ? formatTaskLead(parts.details) : parts.details" :report="report" :verification-media="verificationMedia" :archive-base="archiveBase" :annotate-image="annotateImage" />
+      <MessageText :text="mode.hasChoices ? formatTaskLead(parts.details) : parts.details" :report="report" :decision-tables="decisionTables" :verification-media="verificationMedia" :archive-base="archiveBase" :annotate-image="annotateImage" />
     </div>
   </div>
   <button v-if="foldable" class="chat-bubble-link chat-report-toggle" type="button" :aria-expanded="expanded" @click="expanded = !expanded">
     {{ mode.waiting ? (expanded ? "收起详情" : "展开详情") : (expanded ? "收起正文" : "展开正文") }}
   </button>
   <div v-if="parts.tail" class="chat-reply-tail">
-    <MessageText :text="parts.tail" :report="report" :verification-media="verificationMedia" :archive-base="archiveBase" :annotate-image="annotateImage" />
+    <MessageText :text="parts.tail" :report="report" :decision-tables="decisionTables" :verification-media="verificationMedia" :archive-base="archiveBase" :annotate-image="annotateImage" />
   </div>
 </template>
 

@@ -462,6 +462,11 @@ const exportMarkdown = computed(() => {
 });
 const linkedTaskId = computed(() => linkedTask.value?.id || props.message.tasks?.[0]?.id);
 const linkedTaskSnapshot = computed(() => props.message.tasks?.[0]);
+// Original notices, never an ordinary progress message with a waiting-linked
+// task or a report awaiting review. Live status only retires the old controls.
+const decisionQuestion=computed(()=>props.message.role==="assistant"&&!!(props.message.delivery||archiveRow.value?.delivery)&&
+ ["waiting","approval"].includes((linkedTaskSnapshot.value||archiveRow.value?.tasks?.[0])?.status)&&
+ !props.message.hasDeliverable&&!props.message.deliveryQuality&&!props.message.inlineReport&&!receipt.value);
 // Waiting/approval notices used the same delivery flag as actual reports. Never
 // offer the task's future report on an earlier help bubble, even after it finishes.
 const reportReceipt = computed(() => props.message.delivery && (
@@ -1040,14 +1045,14 @@ onBeforeUnmount(() => {
           <p v-if="reviewReason && !chatAcceptance" class="chat-review-reason">{{ reviewReason }}</p>
           <div v-if="activeVersionBody" class="chat-vh-body" :class="{ 'answer-first': terminalVersionReceipt }">
             <ChatReplyBody :key="activeVersion.id" :text="activeVersionBody" :mode="replyMode" :verification-media="historyVideoAssets"
-              :archive-base="archiveBase" :report="!requirementCard" :annotate-image="canReviewReport ? openReport : undefined" />
+              :archive-base="archiveBase" :report="!requirementCard" :decision-tables="requirementCard ? activeVersion.decisionQuestion===true : decisionQuestion && currentVersionVisible" :annotate-image="canReviewReport ? openReport : undefined" />
           </div>
           <ChatDeliveryGaps v-if="chatIssues" :issues="chatIssues" :can-see-version="!!versionLink" />
         </div>
         <template v-else-if="bodyText">
           <p v-if="displayDeliveryReviewLabel(reviewState) && !['skipped_by_setting','host_checked','host_partial','host_gaps'].includes(reviewState)" class="chat-review-state" role="note">{{ displayDeliveryReviewLabel(reviewState) }}<small v-if="reviewReason">{{ reviewReason }}</small></p>
           <ChatReplyBody :key="message.seq ?? message.clientMessageId" :text="bodyText" :mode="replyMode" :ordinary="ordinaryReply"
-            :verification-media="bodyVideoAssets" :report="!!(message.delivery || archiveRow?.delivery)" :streaming="message.streaming"
+            :verification-media="bodyVideoAssets" :report="!!(message.delivery || archiveRow?.delivery)" :decision-tables="decisionQuestion" :streaming="message.streaming"
             :archive-base="archiveBase" :annotate-image="canReviewReport ? openReport : undefined" />
           <ChatDeliveryGaps v-if="chatIssues" :issues="chatIssues" :can-see-version="!!versionLink" />
           <p v-if="['host_checked','host_partial','host_gaps'].includes(reviewState) && !footerTasks.length && !promotedTopicTask" class="chat-review-state" role="note">{{ reviewState === 'host_gaps' ? '待补证 · 原稿保留' : reviewState === 'host_partial' ? '部分交付' : '已交付' }}</p>
