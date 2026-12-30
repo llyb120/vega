@@ -1109,7 +1109,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
         link.requirementQuote===undefined&&!ids.has(link.id)&&!aliases.has(link.id)&&!reserved.has(link.id)&&
         !items.some(i=>i.kind==="clause"&&i.object.value.value===link.id)){
         supplementaryDeclared.push(link);
-        if(paired&&!link.basedOn?.length&&(!link.outcome||link.outcome==="observed")&&finalRows.filter(other=>other?.id===link.id).length===1){
+        if(paired&&(!link.outcome||link.outcome==="observed")&&finalRows.filter(other=>other?.id===link.id).length===1){
           supplementaryIds.add(link.id);freeLinks.push(link);
         }
       }
@@ -1139,7 +1139,7 @@ export async function checkTaskRequirements(store:Store,root:Session,task:Task,s
   // Presentation locators are bounded to exactly the displayed requirement facts.
   const excerptIds=new Set(items.slice(0,48).map(i=>i.id));
   const anchorRefs=new Set([...anchors.values()].flatMap(a=>a.map(x=>x.ref))),actualByRef=new Map<string,ActualReceipt>();
-  const freePairs=freeLinks.filter(link=>(supplementaryIds.has(link.id)||!items.length)&&!link.basedOn?.length&&finalRows.filter(other=>other?.claim===link.claim).length===1);
+  const freePairs=freeLinks.filter(link=>(supplementaryIds.has(link.id)||!items.length)&&finalRows.filter(other=>other?.claim===link.claim).length===1);
   for(const link of freePairs)anchorRefs.add(link.ref!); // source lookup, never a coverage anchor
   const eligible:{source:RequirementEvidenceSource;rows:{row:Readonly<Message>;parsed:PreparedReceipt;origin:NonNullable<ReturnType<typeof callOrigin>>;replacementRead:boolean}[]}[]=[];
   for(const selection of selected){

@@ -1,6 +1,8 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
+import {runInNewContext} from "node:vm";
+import {privateMarkerScript,privateMarkerRead,privateDownloadScript} from "./owner-docker-browser-expressions";
 import {managerSettings, ownerContainerSpec,validWorkerSpec,nativeGeneration} from "../docker/owner-manager.mjs";
 import {ownerDockerEnabled,ownerKey,ownerRelayPath,publicDestination} from "../shared/owner-docker.mjs";
 import {CloudRuntime,cloudFor} from "../server/core/cloud";
@@ -77,4 +79,23 @@ test("owner generation is required for signalling; local devices remain unaffect
  assert.equal(JSON.parse(bound.launch("echo",[],"/").env.VEGA_CLOUD_REQUEST).generation,gen);
  await assert.rejects(bound.signal(123,"SIGKILL","c".repeat(64)),/generation/);
  assert.equal(cloudFor({ownerId:"owner_a",localAgent:true}),undefined);
+});
+
+test("native browser fixture uses the actual indirect-eval page runtime contract",async()=>{
+ const body={textContent:"",appendChild(_:unknown){}};
+ let clicked:{href?:string;download?:string}|undefined;
+ const document={readyState:"complete",documentElement:{},title:"",body,
+   createElement(tag:string){assert.equal(tag,"a");const anchor={href:"",download:"",click(){clicked=anchor;}};return anchor;}};
+ const ctx:any={innerWidth:1280,innerHeight:800,devicePixelRatio:1,scrollX:0,scrollY:0,setTimeout,clearTimeout,document};
+ ctx.window=ctx;ctx.globalThis=ctx;
+ runInNewContext(readFileSync("server/assets/browser/page_runtime.js","utf8"),ctx);
+ const evaluate=(code:string)=>ctx.__novaBrowser.evalCode(code,500);
+ const plain=(value:any)=>JSON.parse(JSON.stringify(value));
+ const bad=await evaluate('document.title="incorrect"; return document.title;');
+ assert.equal(bad.ok,false);assert.match(bad.error,/Illegal return statement/);assert.equal(document.title,"");
+ const mark="Alpha-owned-by-A",name=mark+"-download.txt";
+ assert.deepEqual(plain(await evaluate(privateMarkerScript(mark))),{ok:true,value:mark});
+ assert.deepEqual(plain(await evaluate(privateMarkerRead)),{ok:true,value:{title:mark,body:mark}});
+ assert.deepEqual(plain(await evaluate(privateDownloadScript(mark,name))),{ok:true,value:name});
+ assert.equal(clicked?.href,"data:text/plain;charset=utf-8,"+encodeURIComponent(mark));assert.equal(clicked?.download,name);
 });

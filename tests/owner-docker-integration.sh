@@ -10,7 +10,15 @@ worker_image="$prefix-worker:local"; manager_image="$prefix-manager:local"; app_
 cleanup() {
   local rc=$?
   trap - EXIT
-  if [[ $rc != 0 ]]; then docker logs --tail 100 "$manager" || true; docker logs --tail 100 "$app" || true; fi
+  if [[ $rc != 0 ]]; then
+    docker logs --tail 100 "$manager" || true
+    if docker container inspect "$app" >/dev/null 2>&1; then docker logs --tail 100 "$app" || true; fi
+    # Report only disposable worker states owned by this fixture, never dump
+    # environment variables, profile files or the shared control volume.
+    while read -r id; do
+      [[ -z "$id" ]] || docker inspect --format 'fixture worker {{.Name}} state={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$id" || true
+    done < <(docker ps -aq --filter "label=io.vega.owner-deployment=$prefix" --filter "label=io.vega.owner-protocol=1")
+  fi
   docker rm -f "$app" >/dev/null 2>&1 || true
   docker rm -f "$manager" >/dev/null 2>&1 || true
   while read -r id; do

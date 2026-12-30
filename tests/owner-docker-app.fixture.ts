@@ -15,6 +15,7 @@ import { resolveModel } from "../server/core/config";
 import authGate from "../server/middleware/auth";
 import apiRoute from "../server/routes/api/[...path]";
 import { setTimeout as delay } from "node:timers/promises";
+import { privateMarkerScript,privateMarkerRead,privateDownloadScript } from "./owner-docker-browser-expressions";
 
 test("owner Docker: real H3, authorized workspace/tools/background Bash, two native browser profiles", { timeout: 240_000 }, async t => {
   assert.equal(process.env.VEGA_TEST_OWNER_DOCKER, "1", "Must run with real disposable owner Docker environment; never silently skip");
@@ -133,35 +134,75 @@ test("owner Docker: real H3, authorized workspace/tools/background Bash, two nat
   for(let i=0;i<5;i++){final=await call(aTools.tools,"bash_poll",{job_id:jobId,wait:5});if(!final.value.running)break;}
   assert.equal(final.value.exitCode,0);assert.match(final.value.output,/background-complete/);
   // Real browser route launches physical Chromium with same-owner private extension and CDP pipe.
-
+  const short=(value:unknown)=>JSON.stringify(value)?.slice(0,800);
   for(const a of actors){
-    const opened=await json("/chrome/tool",a.headers,{operation:"browser_tabs",action:"open",view:false});
-    const tag=opened.tab||opened.tabTag;assert.equal(typeof tag,"string");
-    const updated=await json("/chrome/tool",a.headers,{operation:"browser_eval",tab:tag,code:
-      "document.title="+JSON.stringify(a.mark)+"; document.body.textContent="+JSON.stringify(a.mark)+"; return document.title;"});
-    assert(JSON.stringify(updated).includes(a.mark), "Native extension eval must return actual private page marker");
-    const tabs=await json("/chrome/tabs",a.headers);
-    assert.equal(tabs.connected,true);assert(JSON.stringify(tabs).includes(a.mark));
-    const other=a.mark.startsWith("Alpha")?actors[1].mark:actors[0].mark;
-    assert(!JSON.stringify(tabs).includes(other),"Other owner's browser tabs must not be visible");
-    const shot=await json("/chrome/screenshot",a.headers,{tabTag:tag});
-    assert(shot.image?.url,"Actual screenshot must exist, not just bridge status");
-    const shotUrl=new URL(shot.image.url,origin);assert.equal(shotUrl.origin,origin);
-    const image=await fetch(shotUrl,{headers:a.headers});
-    assert.equal(image.status,200);assert.match(image.headers.get("content-type")||"",/^image\//);
-    assert((await image.arrayBuffer()).byteLength>100,"Saved actual screenshot must not be empty");
-    const otherHeaders=a.user.id===A.user.id?B.headers:A.headers;
-    assert((await fetch(shotUrl,{headers:otherHeaders})).status>=400,"Other owner cannot read screenshot");
-    // Actual controlled download through extension: DOM creates only an intentionally synthetic data URL.
-    const name=a.mark+"-download.txt";
-    const trigger=await json("/chrome/tool",a.headers,{operation:"browser_eval",tab:tag,code:
-      "const a=document.createElement('a'); a.href='data:text/plain;charset=utf-8,'+encodeURIComponent("+JSON.stringify(a.mark)+");a.download="+JSON.stringify(name)+"; document.body.appendChild(a);a.click();return a.download;"});
-    assert(JSON.stringify(trigger).includes(name));
-    const path=join(a.ident.cwd,"downloads",name);let data:string|undefined;
-    for(let i=0;i<40;i++){try{data=await a.cloud.fs.readFile(path,"utf8");break;}catch{await delay(250);}}
-    assert.equal(data,a.mark,"Chromium saved actual downloaded private bytes");
-    const response=await request("/me/workspace/download?path="+encodeURIComponent("downloads/"+name),a.headers);
-    assert.equal(response.status,200);assert.equal(await response.text(),a.mark);
+    const label=a.mark.startsWith("Alpha")?"A":"B";
+    let phase="open",tag:string|undefined;
+    const diag=(result:any,text:string)=>`${label}/${phase}: ${text} (receipt ${short(result)})`;
+    try {
+      const opened=await json("/chrome/tool",a.headers,{operation:"browser_tabs",action:"open",view:false});
+      tag=opened.tab||opened.tabTag;assert.equal(typeof tag,"string",diag(opened,"Native tab must open"));
+      phase="ready";
+      // Read-only readiness check; do not retry page mutations or clicks.
+      let read:any;
+      for(let i=0;i<12;i++){
+        read=await json("/chrome/tool",a.headers,{operation:"browser_eval",tab:tag,code:privateMarkerRead});
+        assert.equal(read.ok,true,diag(read,"Native page runtime must respond"));
+        if(read.value?.body!==null&&typeof read.value?.body==="string")break;
+        await delay(150);
+      }
+      assert.equal(typeof read.value?.body,"string",diag(read,"Native document body must be ready"));
+      phase="mark";
+      const updated=await json("/chrome/tool",a.headers,{operation:"browser_eval",tab:tag,code:privateMarkerScript(a.mark)});
+      assert.equal(updated.ok,true,diag(updated,"Native eval must succeed"));
+      assert.equal(updated.value,a.mark,diag(updated,"Native eval must return exact private page marker"));
+      phase="read-dom";
+      const observed=await json("/chrome/tool",a.headers,{operation:"browser_eval",tab:tag,code:privateMarkerRead});
+      assert.equal(observed.ok,true,diag(observed,"Native page readback must succeed"));
+      assert.deepEqual(observed.value,{title:a.mark,body:a.mark},diag(observed,"Actual DOM must retain private marker"));
+      phase="tab-inventory";
+      let tabs:any;
+      // Chrome's title propagation into the tab inventory is asynchronous.
+      for(let i=0;i<20;i++){
+        tabs=await json("/chrome/tabs",a.headers);
+        if(tabs.connected===true&&tabs.tabs?.some((t:any)=>t.tag===tag&&t.title===a.mark))break;
+        await delay(150);
+      }
+      assert.equal(tabs.connected,true,diag(tabs,"Native extension must be paired"));
+      assert(tabs.tabs?.some((t:any)=>t.tag===tag&&t.title===a.mark),diag(tabs,"Same tab must expose actual title"));
+      const other=a.mark.startsWith("Alpha")?actors[1].mark:actors[0].mark;
+      assert(!tabs.tabs.some((t:any)=>t.title===other),diag(tabs,"Other owner's browser tabs must not be visible"));
+      console.log(`PASS native browser ${label}: real extension eval, DOM and exact tab inventory`);
+      phase="screenshot";
+      const shot=await json("/chrome/screenshot",a.headers,{tabTag:tag});
+      assert(shot.image?.url,diag({capture:!!shot.image,error:shot.error},"Actual screenshot must exist, not just bridge status"));
+      const shotUrl=new URL(shot.image.url,origin);assert.equal(shotUrl.origin,origin);
+      const image=await fetch(shotUrl,{headers:a.headers});
+      assert.equal(image.status,200);assert.match(image.headers.get("content-type")||"",/^image\//);
+      assert((await image.arrayBuffer()).byteLength>100,"Saved actual screenshot must not be empty");
+      const otherHeaders=a.user.id===A.user.id?B.headers:A.headers;
+      assert((await fetch(shotUrl,{headers:otherHeaders})).status>=400,"Other owner cannot read screenshot");
+      console.log(`PASS native browser ${label}: private screenshot bytes and cross-owner rejection`);
+      phase="download-trigger";
+      // Actual controlled download through extension: DOM creates only an intentionally synthetic data URL.
+      const name=a.mark+"-download.txt";
+      const trigger=await json("/chrome/tool",a.headers,{operation:"browser_eval",tab:tag,code:privateDownloadScript(a.mark,name)});
+      assert.equal(trigger.ok,true,diag(trigger,"Native download eval must succeed"));
+      assert.equal(trigger.value,name,diag(trigger,"Native download must return exact file name"));
+      phase="download-read";
+      const path=join(a.ident.cwd,"downloads",name);let data:string|undefined;
+      for(let i=0;i<40;i++){try{data=await a.cloud.fs.readFile(path,"utf8");break;}catch{await delay(250);}}
+      assert.equal(data,a.mark,"Chromium saved actual downloaded private bytes");
+      const response=await request("/me/workspace/download?path="+encodeURIComponent("downloads/"+name),a.headers);
+      assert.equal(response.status,200);assert.equal(await response.text(),a.mark);
+      console.log(`PASS native browser ${label}: actual private downloaded bytes and H3 readback`);
+    } catch(error) {
+      const entry=engine.browsers.entries.get(engine.browserProfileKey(a.user.id)),status=entry?.chrome.bridge.status();
+      console.error("Native browser fixture failure",JSON.stringify({owner:label,phase,tag,
+        connected:status?.connected,browser:status?.browser,extensionVersion:status?.extensionVersion,
+        nativeChild:!!entry?.browser.child,proxySynced:entry?.proxySynced}));
+      throw error;
+    }
   }
   // Re-read both tabs after both physical profiles exist; B must not expose A download and vice versa.
   assert(!JSON.stringify(await json("/chrome/tabs",A.headers)).includes(actors[1].mark));

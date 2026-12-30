@@ -149,8 +149,12 @@ const wait=async (fn,label,ms=9000)=>{const until=Date.now()+ms;while(Date.now()
  const stats=facts.querySelector('.coverage-stats');
  check(stats&&!stats.open,'coverage statistics crowd the primary evidence explanation');
  stats.querySelector('summary').click();await nextTick();
- check(facts.querySelector('.coverage-rates')?.getBoundingClientRect().width>0 &&
-   versionRow.querySelector('.version-panel .host-causal-index'),'requirement metrics or causal record not accessible in version detail');
+ check(stats.querySelector('.coverage-rates')?.getBoundingClientRect().width>0,'requirement coverage not visible in version detail');
+ const technical=facts.querySelector('.proof-technical');
+ check(technical&&!technical.open,'execution receipts should be collapsed by default');
+ technical.querySelector('summary').click();await nextTick();
+ check(technical.querySelector('.host-execution .fact-row')?.getBoundingClientRect().width>0,'execution receipt not visible in version detail');
+ check(!versionRow.querySelector('.host-causal-index'),'retired causal graph still present in version detail');
  check(versionRow.querySelector('.version-panel .draft-preview').textContent.includes('详细核查输出') &&
    !versionRow.querySelector('.version-panel .draft-preview').textContent.includes('第二版：分页已修'),'exact complete report was lost or another version substituted');
  app.unmount();out.textContent='PASS';

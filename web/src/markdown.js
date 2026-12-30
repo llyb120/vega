@@ -939,9 +939,9 @@ function renderTableRow(cells, attributes, report, notes) {
 function marker(item,staticRefs) {
   if(!item||!Number.isSafeInteger(item.idx)||item.idx<0||!Array.isArray(item.numbers))return "";
   const nums=item.numbers.filter(n=>Number.isSafeInteger(n)&&n>0&&n<=200);
-  const flag=item.kind==="inference"?"据此推断":item.kind==="gap"?"待核对":"";
+  const flag=item.kind==="gap"?"待核对":"";
   const indices=nums.map(n=>"["+n+"]").join("");
-  const visible=item.kind==="inference"?flag+" "+indices:flag||indices;
+  const visible=flag||indices;
   if(!visible)return "";
   if(staticRefs)return nums.length?'<sup>'+(flag||"")+nums.map(n=>'<a href="#vega-ref-'+n+'">['+n+']</a>').join("")+'</sup>':'<small>（待核对）</small>';
   return '<button type="button" class="report-note '+(flag?"report-note-label":"")+'" data-report-note="'+item.idx+'" aria-haspopup="dialog" aria-label="'+(flag||"查看依据 "+nums.join("、"))+'">'+visible+'</button>';

@@ -24,8 +24,6 @@ export type HostCoverageLink = {
   evidence?: string;
   /** Verbatim statement from this completion's published summary or body. */
   claim?: string;
-  /** Other verbatim submitted claims explicitly used as premises. Display only. */
-  basedOn?: string[];
   requirementQuote?: string;
   outcome?: "observed" | "unconfirmed" | "not_disclosed";
 };
@@ -107,8 +105,7 @@ export type HostRequirementSource = {
 };
 /** The author's exact already-published claim, not a program verdict.
  * A citation is shown only if explicitly paired with this same statement. */
-export type HostReportPremise = {factId:string;claimId?:string};
-export type HostRequirementClaim = {factId:string;text:string;surface?:ReportStatementSurface;raw?:string;inlineOmitted?:true;basedOn?:HostReportPremise[];citationState:"unlinked"|HostCitationState};
+export type HostRequirementClaim = {factId:string;text:string;surface?:ReportStatementSurface;raw?:string;inlineOmitted?:true;citationState:"unlinked"|HostCitationState};
 /** Exact complete visible publication unit, never a coverage or evidence grade. */
 export type ReportStatementSurface="line"|"table_cell"|"list_item"|"rich_line"|"rich_list_item"|"table_row";
 export function isRichReportStatementSurface(s:unknown):s is "rich_line"|"rich_list_item"|"table_row" {
@@ -118,10 +115,10 @@ export function isReportStatementSurface(s:unknown):s is ReportStatementSurface 
   return s==="line"||s==="table_cell"||s==="list_item"||isRichReportStatementSurface(s);
 }
 export type HostRequirementAssertion={factId:string;claimId:string;text:string;surface:ReportStatementSurface;raw?:string;citationState:"unlinked"|"native_observation"|"tool_output";
-  basedOn?:HostReportPremise[];proofRef?:string;evidenceText?:string;freshness?:"at_observation"|"current_state_unconfirmed"};
+  proofRef?:string;evidenceText?:string;freshness?:"at_observation"|"current_state_unconfirmed"};
 /** Report-only provenance; the signed supplementary marker permits an extra
  * publication citation independently of fixed requirement coverage. */
-export type HostReportCitation=Omit<HostRequirementAssertion,"factId"|"citationState"|"proofRef"|"basedOn">&{
+export type HostReportCitation=Omit<HostRequirementAssertion,"factId"|"citationState"|"proofRef">&{
   citationState:"native_observation"|"tool_output";proofRef:string;supplementary?:true};
 /** Optional, exact publication statements without a frozen source. No raw
  * reference, coverage fact, semantic verdict, or evidence capability. */
@@ -155,30 +152,3 @@ export function reportCitationSourceAllowed(a:HostAcceptance,proofRef:string,sup
     (!f.requirementId||supplementary&&(a.scope==="closed"||a.scope==="registered")));
 }
 export type HostRequirementAssertions={items:HostRequirementAssertion[];omitted:number};
-export type HostCausalProcessResult = {kind:"running"}|{kind:"exit";code:number};
-export type HostCausalEndpoint = {id:string} | {unavailable:true};
-export type HostCausalEvent = {
-  id:string;
-  label:string;
-  source:"main"|"expert";
-  /** Opaque within this snapshot; order is local to this group, not global. */
-  sourceGroup:string;
-  order:number;
-  kind:"action"|"observation"|"process"|"action_observation"|"unknown";
-  state:"observed_at"|"invalidated"|"failure"|"unknown";
-  /** Actual typed process state, not a test/functional correctness verdict. */
-  processResult?:HostCausalProcessResult;
-  relation?:"read_after_write"|"same_tab_observed_later"|"job_completed"|"check_launched_after_edit";
-  after?:HostCausalEndpoint;
-  invalidatedBy?:HostCausalEndpoint;
-  /** Only when already granted by the corresponding frozen acceptance fact. */
-  proofRef?:string;
-};
-export type HostCausalIndex = {
-  version:1;
-  completeness:"bounded"|"recorded_subset";
-  /** Old snapshots never claimed a full causal denominator. */
-  total:number|null;
-  omitted:number|null;
-  events:HostCausalEvent[];
-};
