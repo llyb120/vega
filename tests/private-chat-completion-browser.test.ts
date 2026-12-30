@@ -76,7 +76,11 @@ async function main(){
  let s=await state();check(s.dispatchRounds===1&&s.taskStatus==='queued'&&s.taskCount===1&&s.ackTopic===s.taskId,'durable single-round dispatch and queued background task');
  await send('刚才的后台工作完成了吗');await complete(follow);await idle();check((await state()).taskCount===1,'chat proceeds independently of pending work');
  await act('prepare-resume');dispatch.querySelector('.chat-topic-header').click();
- await wait(()=>document.querySelector('.topic-tab[aria-pressed="true"]')&&composer(),'explicit current task topic');
+ await wait(()=>location.pathname.includes('/intent/')&&document.querySelector('.matter-workspace .matter-detail')?.getClientRects().length,'actual original task opens its canonical matter');
+ if(!composer()?.getClientRects().length){
+  (await wait(()=>[...document.querySelectorAll('.employee-tabs button')].find(b=>b.querySelector('.tab-name')?.textContent.trim()==='对话'&&b.getClientRects().length),'return to original conversation')).click();
+ }
+ await wait(()=>document.querySelector('.topic-tab[aria-pressed="true"]')&&composer()?.getClientRects().length,'explicit current task topic retained through matter navigation');
  await send('继续原来的任务，补充要求：验收要包含复核耗时。');await complete(resumed);await idle();
  s=await state();check(s.resumeRounds===1&&s.taskCount===1&&s.resumeTopic===s.taskId&&s.ackTopic===s.taskId,'one-turn continuation keeps original task');
  document.querySelector('.topic-close').click();await wait(()=>!document.querySelector('.topic-tab[aria-pressed="true"]')&&composer(),'return to main chat');

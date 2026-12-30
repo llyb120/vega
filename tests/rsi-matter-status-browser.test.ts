@@ -29,35 +29,60 @@ const tab=text=>[...document.querySelectorAll('.employee-tabs button')].find(x=>
 const state=()=>[...document.querySelectorAll('.rsi-state')].find(x=>x.getClientRects().length);
 const button=(where,text)=>[...where.querySelectorAll('button')].find(x=>x.textContent.trim()===text&&x.getClientRects().length);
 async function run(){
+ window.__matterFixtureStage='login';
  const login=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:'owner',password:'rsi-settings-password'})});
  check(login.ok,'login');const {csrfToken}=await login.json();
  const base='/api/employees/'+location.pathname.split('/')[2];
  await fetch(base+'/messages',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrfToken},body:JSON.stringify({text:'持续检查测试日志',clientMessageId:'browser-rsi-status-'+Date.now()})});
 
+ window.__matterFixtureStage='mount';
  createVaporApp(App).mount('#app');
  await wait(()=>tab('意图'),'intent tab');
  const dismiss=document.querySelector('.onboarding-guide .guide-dismiss button');if(dismiss){dismiss.click();await wait(()=>!document.querySelector('.onboarding-guide'),'dismiss teaching');}
+ window.__matterFixtureStage='intent';
  tab('意图').click();await wait(state,'actual RSI intent');
  check(!tab('日程表').querySelector('.count'),'RSI is not an ordinary scheduled task');
  const once=await fetch(base+'/schedules',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrfToken},body:JSON.stringify({title:'本地普通一次日程',text:'核对合成数据',dueAt:Date.now()+3600000})});
  check(once.ok,'real ordinary schedule created');
  await wait(()=>tab('日程表').querySelector('.count')?.textContent.trim()==='1','ordinary schedule alone counts');
  const intent=await wait(state,'RSI intent remains after ordinary schedule');
- check(intent.innerText.includes('自动调整复扫周期')&&!intent.innerText.includes('15 分钟'),'adaptive cadence');
+ const actual=await (await fetch(base+'/active-intents')).json(),grant=actual.cards.find(c=>c.rsiStatus)?.rsiStatus;
+ check(grant?.cadence?.kind==='adaptive'&&grant.controls.pause&&grant.controls.stop,'actual adaptive plan and real controls');
+ const noInternals=el=>check(!el.querySelector('.rsi-direction,.rsi-focus,.rsi-checks,.rsi-cadence')&&!/自动调整复扫周期|目标与验收进展|上次查到什么|上次检查/.test(el.innerText),'no duplicate internal RSI presentation');
+ check(intent.innerText.includes('自动调整复扫周期')&&!intent.innerText.includes('15 分钟'),'standalone intent retains its adaptive cadence');
  check(!document.querySelector('.bot-intentions .artifact-meta')?.innerText.includes('等待外部结果'),'no generic task state');
  const geometry=el=>{const r=el.getBoundingClientRect();check(r.left>=-1&&r.right<=innerWidth+1&&el.scrollWidth<=el.clientWidth+1,'status overflow');};
+ window.__matterFixtureStage='pause from intent';
  geometry(intent);intent.querySelector('[aria-label="持续委托操作"]').click();(await wait(()=>button(intent,'暂停'),'pause menu')).click();
  await wait(()=>state()?.dataset.rsiState==='paused','owner pause');
+ window.__matterFixtureStage='open original matter';
  tab('事项').click();await wait(()=>document.querySelector('.matter-directory-item'),'matter directory');
  const directory=[...document.querySelectorAll('.matter-directory-item')].find(x=>x.innerText.includes('持续检查测试日志'));
  check(directory,'same matter');directory.click();
  const matter=await wait(()=>state()?.dataset.rsiState==='paused'&&state(),'same paused matter');geometry(matter);
+ const heading=document.querySelector('.matter-workspace .matter-heading'),nav=heading.closest('.detail-nav');
+ check(heading.contains(matter)&&!matter.querySelector('button')&&nav.querySelectorAll('[aria-label="事项菜单"]').length===1,'only compact title status and the real matter menu');
+ noInternals(nav.closest('.detail-header'));
  check(!document.querySelector('.matter-workspace').innerText.includes('当前没有已记录的进行中意图'),'do not contradict a genuine paused intent');
- matter.querySelector('[aria-label="持续委托操作"]').click();(await wait(()=>button(matter,'继续'),'resume menu')).click();
+ const readStatus=async()=>{const page=await (await fetch(base+'/tasks/'+grant.plan+'/matter-feed?lane=timeline')).json();return page.rsiStatuses.find(s=>s.plan===grant.plan)};
+ const openMenu=async text=>{const trigger=nav.querySelector('[aria-label="事项菜单"]');if(trigger.getAttribute('aria-expanded')!=='true')trigger.click();return await wait(()=>button(nav,text),text+' in real matter menu');};
+ window.__matterFixtureStage='resume from matter menu';
+ (await openMenu('继续')).click();
  await wait(()=>state()?.dataset.rsiState==='waiting_scan','resumed original');
- const current=state();current.querySelector('[aria-label="持续委托操作"]').click();(await wait(()=>button(current,'停止…'),'stop menu')).click();
- check(state().dataset.rsiState==='waiting_scan','first stop click must not stop');
- (await wait(()=>button(current,'确认停止'),'explicit confirmation')).click();await wait(()=>state()?.dataset.rsiState==='stopped','explicit stop');
+ check((await readStatus()).state==='waiting_scan','same actual grant resumed');
+ window.__matterFixtureStage='pause and resume from matter menu';
+ (await openMenu('暂停')).click();await wait(()=>state()?.dataset.rsiState==='paused','same original paused from title menu');
+ check((await readStatus()).state==='paused','actual original paused from matter');
+ (await openMenu('继续')).click();await wait(()=>state()?.dataset.rsiState==='waiting_scan','same actual grant resumed again');
+ window.__matterFixtureStage='stop confirmation';
+ (await openMenu('停止…')).click();
+ check(state().dataset.rsiState==='waiting_scan'&&(await readStatus()).state==='waiting_scan','first stop click must not stop');
+ (await wait(()=>button(nav,'取消'),'cancel confirmation')).click();
+ check(state().dataset.rsiState==='waiting_scan'&&(await readStatus()).state==='waiting_scan','cancel preserves grant');
+ (await wait(()=>button(nav,'停止…'),'reopen stop')).click();
+ (await wait(()=>button(nav,'确认停止'),'explicit confirmation')).click();await wait(()=>state()?.dataset.rsiState==='stopped','explicit stop');
+ check((await readStatus()).state==='stopped','original actual grant was stopped');
+ check(tab('日程表').querySelector('.count')?.textContent.trim()==='1','normal scheduled task unchanged by RSI stop');
  tab('意图').click();await wait(()=>document.querySelector('.bot-intentions')?.innerText.includes('暂无正在进行的有效意图'),'stopped hidden');
  result.textContent='ok';
 }
@@ -123,7 +148,7 @@ test("RSI owner controls compact status across real App on 390 and 1280", {
       undefined, true, undefined, { source:"ui_control", actorId:owner.id });
     const url = origin + "/employees/" + fresh.id + "?" + mode;
     const report = await browserFixtureResult(process.env.VEGA_CHROME_PATH || "chromium", url,
-      join(dir, mode + width), { width, height:844, timeoutMs:32000 });
+      join(dir, mode + width), { width, height:844, timeoutMs:50000, matterDiagnostics:true });
     assert.equal(report, "ok", mode + " " + width + "px: " + report);
     assert.equal((await employee.profile()).rsiEnabled, true);
   }

@@ -477,9 +477,20 @@ async function choose(id){
    if(readonly){await wait(()=>entries().length,"authorized read-only matter list");check(!visible(chat())&&!navTab("对话"),"read-only gained private chat");await choose(fixture.sideMatter);await wait(()=>contents().includes("桌面真实产物"),"read-only current authorized publication");check(!panel().querySelector('[aria-label="回复此事项"]'),"read-only gained reply");result.textContent="PASS";return;}
    await wait(()=>input()&&scroll()?.scrollHeight>scroll()?.clientHeight+400&&chat().innerText.includes("真实历史对话"),"real chat and scrollable original messages");
    const original=chat(),composer=input(),scroller=scroll(),head=document.querySelector(".employee-header");
+   const virtualReading=scenario==="desktop-side-panel-virtual";
+   if(virtualReading){
+    for(let n=0; n<8 && scroller.querySelector(".chat-older"); n++){
+     scroller.scrollTop=400;await new Promise(r=>setTimeout(r,100));
+     scroller.scrollTop=0;scroller.dispatchEvent(new Event("scroll"));
+     await new Promise(r=>setTimeout(r,600));
+     await wait(()=>!scroller.querySelector('.chat-older[aria-busy="true"]'),"actual earlier DM history page loaded");
+    }
+    check(!scroller.querySelector(".chat-older")&&scroller.querySelector(".virtual-spacer")&&scroller.querySelectorAll(".chat-row").length<120&&requests.filter(r=>r.query?.includes("before=")&&r.status===200).length>=2,"actual 180 persisted messages paged into virtual viewport (not all mounted)");
+   }
+
    const full=original.getBoundingClientRect().width;
    composer.value=text;composer.dispatchEvent(new Event("input",{bubbles:true}));composer.focus();
-   scroller.scrollTop=Math.round((scroller.scrollHeight-scroller.clientHeight)*.45);await new Promise(r=>setTimeout(r,100));
+   scroller.scrollTop=Math.round((scroller.scrollHeight-scroller.clientHeight)*.45);await new Promise(r=>setTimeout(r,virtualReading?500:100));
    const anchor=()=>[...scroller.querySelectorAll("[data-message-seq]")].find(e=>e.getBoundingClientRect().bottom>scroller.getBoundingClientRect().top+4&&e.getBoundingClientRect().top<scroller.getBoundingClientRect().bottom)?.dataset.messageSeq;
    const originalAnchor=anchor(),savedTop=scroller.scrollTop;check(savedTop>100&&originalAnchor,"actual chat history position");
    let customPanelWidth;
@@ -495,6 +506,10 @@ async function choose(id){
     const available=shell-sep, expected=Math.round(Math.min(Math.max(430,available-420),Math.max(430,available*(Math.sqrt(5)-1)/2)));
     check(Math.abs(actual-expected)<=2&&Math.abs(chatBox.width+actual-available)<=2,"default golden workspace partition must respect actual available width and minima: viewport="+innerWidth+" available="+available+" right="+actual+" expected="+expected+" left="+chatBox.width);
     check([...scroller.querySelectorAll("[data-message-seq]")].some(e=>e.dataset.messageSeq===originalAnchor&&e.getBoundingClientRect().bottom>scroller.getBoundingClientRect().top-40&&e.getBoundingClientRect().top<scroller.getBoundingClientRect().bottom+40),"resizing lost original visible chat history anchor");
+    if(virtualReading){
+     await new Promise(r=>setTimeout(r,300));
+     check([...scroller.querySelectorAll("[data-message-seq]")].some(e=>e.dataset.messageSeq===originalAnchor&&e.getBoundingClientRect().bottom>scroller.getBoundingClientRect().top-40&&e.getBoundingClientRect().top<scroller.getBoundingClientRect().bottom+40),"virtual row anchor lost after actual remeasurement; old="+originalAnchor+", now="+anchor()+", top="+scroller.scrollTop);
+    }
     check(document.activeElement===composer,"opening side view took focus away from unchanged composer");
     check(document.querySelector(".employee-header")===head,"common employee header remounted");
    }else check(!visible(chat()),"mobile should use standalone full-width matter view");
@@ -522,6 +537,10 @@ async function choose(id){
    await wait(()=>artifacts.querySelector(".artifact-detail-panel .artifact-opened")?.innerText.includes("实际产物：在同一事项"),"genuine artifact exact detail pane");
    check(visible(artifacts.querySelector(".artifact-column"))===(artifacts.getBoundingClientRect().width>=760),"artifact list/detail actual width arrangement");
    check(button(artifacts.querySelector(".artifact-opened"),"批注")&&button(artifacts.querySelector(".artifact-opened"),"导出"),"original artifact toolbar lost");
+   if(virtualReading){
+    check(scroller.querySelector(".virtual-spacer")&&anchor(),"virtual history remains live after artifact navigation");
+    result.textContent="PASS";return;
+   }
    if(scenario==="desktop-side-panel-artifacts"){
     check(artifacts.getBoundingClientRect().width<760||artifacts.querySelector(".artifact-column").getBoundingClientRect().right<=artifacts.querySelector(".artifact-detail-panel").getBoundingClientRect().left+1,"wide artifacts directory and independent exact detail not side by side");
     const source=artifacts.querySelector(".artifact-detail-panel").dataset.selectedArtifactKey;
@@ -822,7 +841,7 @@ async function choose(id){
     await wait(()=>open()?.innerText.includes(old)&&selectedVersion()===original&&button(open(),"批注"),"exact old report must remain available after latest refresh");
     check(headReads()<=count+3,"unnecessary repeated head refreshes");
     held=false;holdRefreshHead=true;await trigger("running");await wait(()=>held,"another real same-scope refresh held before explicit close");
-    if(artifact)area().querySelector('[aria-label="返回产物列表"]').click();else button(open(),"返回时间线").click();
+    if(artifact)area().querySelector('[aria-label="返回产物列表"]').click();else button(panel().querySelector(".detail-header"),"返回时间线").click();
     await wait(()=>!open(),"explicit close");const late=heldRefreshReceipt;release();await wait(()=>late.status===200,"old same-scope refresh returned after explicit close");await nextTick();await nextTick();
     await trigger("done");check(!open(),"late refresh reopened a report the user explicitly closed");result.textContent="PASS";return;
   }
@@ -1015,7 +1034,7 @@ async function choose(id){
       before=counts();prev().click();await shown(2,before);
     }else check(next().disabled&&!open().innerText.includes(v4),"owner archive leaked through shared version controls");
     check(!requests.some(r=>r.path.endsWith("/artifact-feed")),"matter should not ask user to switch or fetch separate artifact feed");
-    button(open(),"返回时间线").click();await wait(()=>reports().length===1,"single family remains folded after navigation");check(reports()[0].innerText.includes(v3),"saved draft-like version replaced latest publication");
+    button(panel().querySelector(".detail-header"),"返回时间线").click();await wait(()=>reports().length===1,"single family remains folded after navigation");check(reports()[0].innerText.includes(v3),"saved draft-like version replaced latest publication");
     if(!readonly){
       before=counts();reports()[0].querySelector(".milestone-link").click();await shown(2,before);before=counts();prev().click();await shown(1,before);
       navTab("产物").click();
@@ -1040,7 +1059,7 @@ async function choose(id){
     // original exact one-read-per-click/version and annotation assertions.
     // Otherwise these real SSE updates can legitimately coincide with a
     // visibility recheck during that existing fast-path test.
-    if(open()){button(open(),"返回时间线").click();await wait(()=>reports().length===1,"return to published result after exact version checks");}
+    if(open()){button(panel().querySelector(".detail-header"),"返回时间线").click();await wait(()=>reports().length===1,"return to published result after exact version checks");}
     await choose(fixture.unpublishedMatter);
     await wait(()=>activityRow(fixture.unpublishedTask),"completed lifecycle without a publication");
     check(!activityRow(fixture.unpublishedTask).querySelector(".chain-item-note")&&!contents().includes(fixture.unpublishedText),"unpublished-only completion invented result");
@@ -1334,16 +1353,22 @@ async function choose(id){
       check(longCopy.querySelector("h2")?.textContent===fixture.densityLongTitle,"long title never truncated or clipped");
       metrics.push(measure("long",longBox,longHead,longCopy,longBox.querySelector(".artifact-detail-column .markdown-body")||longBox.querySelector(".artifact-reading")||longBox.querySelector(".artifact-opened")));
       const sticky=workspace().querySelector(".artifact-toolbar");check(sticky&&getComputedStyle(sticky).position==="sticky","directory header lost sticky positioning");
-      if(!baseline&&!readonly&&innerWidth===1280){
+      if(!baseline&&!readonly){
         longHead.querySelector(".artifact-matter").click();
         await wait(()=>panel()?.querySelector(".unified-timeline")&&selectedEntry()?.dataset.matterId===fixture.dotMatter,"original artifact links to exact matter timeline");
         const node=await wait(()=>[...panel().querySelectorAll('.feed li[data-kind="step"] .milestone-link')].find(e=>e.querySelector(".milestone-title")?.textContent.trim()===fixture.densityLongTitle),"actual long publication in original matter");
+        node.scrollIntoView({block:"center"});await nextTick();const before=panel().querySelector(".detail-scroll").scrollTop;
         node.click();const article=await wait(()=>{const a=panel()?.querySelector("article.opened");return a?.querySelector(".opened-publication-heading")&&a.innerText.includes("实际长标题产物的原始内容。")?a:null;},"same original publication in matter detail");
         metrics.push(measure("matter-long",article,article.querySelector(".opened-publication-heading"),article.querySelector(".opened-publication-copy"),article.querySelector(".markdown-body")||article.lastElementChild));
         check(button(article,"HTML 预览")&&button(article,"导出")&&button(article,"批注"),"original matter detail lost authorized publication actions");
         button(article,"批注").click();await wait(notesModal,"original matter's exact annotation opens");await closeNotes();
-        panel().querySelector(".return-record").click();await wait(()=>panel().querySelector(".unified-timeline"),"return to original reading anchor");
-        navTab("产物").click();await wait(()=>workspace()&&artRows().length,"return to artifact directory");
+        const back=panel().querySelector(".detail-header .return-record"),title=panel().querySelector(".matter-heading h2");
+        check(back&&panel().querySelectorAll(".return-record").length===1&&!article.querySelector(".opened-bar,.return-record"),"one actual title-level back action, no dedicated return row");
+        const b=back.getBoundingClientRect(),h=title.getBoundingClientRect();check(b.right<=h.left+1&&b.top<h.bottom&&b.bottom>h.top&&b.width>=40&&b.height>=40,"return at the heading's left with usable touch target");
+        back.focus({preventScroll:true});result.textContent="press-key:Enter:matter-header-back";
+        await wait(()=>panel().querySelector(".unified-timeline"),"keyboard return to exact original timeline");
+        check(Math.abs(panel().querySelector(".detail-scroll").scrollTop-before)<=2,"return restores original reading position");check(document.activeElement?.closest("[data-timeline-key]")?.dataset.timelineKey===node.closest("[data-timeline-key]").dataset.timelineKey,"keyboard return restores focus to original publication node");
+        result.textContent="pending";navTab("产物").click();await wait(()=>workspace()&&artRows().length,"return to artifact directory");
       }
       // Reopen the exact short report for evidence screenshots and to prove
       // header actions continue to be tied to the selected publication.
@@ -1726,7 +1751,7 @@ async function choose(id){
     await change("intent-revised");await wait(()=>contents().includes("调整后的生效目标")&&contents().includes("最初生效目标"),"effective intent history");
     const items=[...panel().querySelectorAll(".feed li")];check(items.find(i=>i.innerText.includes("当前意图")&&i.innerText.includes("调整后的生效目标")),"new intent label");
     const old=items.find(i=>i.innerText.includes("意图变更")&&i.innerText.includes("最初生效目标"));check(old,"old intent label");
-    old.querySelector(".milestone-link").click();await wait(()=>contents().includes("最初生效目标")&&contents().includes("返回时间线"),"open exact prior effective intent");
+    old.querySelector(".milestone-link").click();await wait(()=>contents().includes("最初生效目标")&&!!panel().querySelector(".detail-header .return-record"),"open exact prior effective intent");
     button(panel(),"返回时间线").click();await change("intent-ended");
     await wait(()=>!panel().querySelector('[data-current-intent="true"]'),"terminal task intent still visible");
     check(!contents().includes("最初生效目标")&&!contents().includes("调整后的生效目标"),"ended history leaked");geometry();result.textContent="PASS";return;
@@ -1823,7 +1848,7 @@ async function choose(id){
    check(row&&row.textContent.includes("你补充了要求"),"genuine intervening user clarification lost at completion");
    check([...panel().querySelectorAll(".feed li")].indexOf(li)<[...panel().querySelectorAll(".feed li")].indexOf(row),"newest-first chronology reversed");
   }else if(scenario==="readonly"||scenario==="revoke")check(!contents().includes(clarification),"another actor's private input leaked");
-  li.querySelector(".milestone-link").click();await wait(()=>contents().includes("修订版：套餐年付四十二元。")&&contents().includes("返回时间线"),"exact current source");
+  li.querySelector(".milestone-link").click();await wait(()=>contents().includes("修订版：套餐年付四十二元。")&&!!panel().querySelector(".detail-header .return-record"),"exact current source");
   button(panel(),"上一版").click();await wait(()=>contents().includes("初版：套餐年付四十八元。")&&!contents().includes("修订版：套餐年付四十二元。"),"exact previous revision");
   button(panel(),"返回时间线").click();await nextTick();
   const folded=[...panel().querySelectorAll(".feed li")].find(i=>i.textContent.includes("官网套餐清单"));
@@ -1851,7 +1876,7 @@ async function choose(id){
   check(![...panel().querySelectorAll('[data-current-intent="true"]')].some(r=>r.innerText.includes(fixture.rootGoal)||r.innerText.includes(fixture.oldGoal)),"terminal or superseded intent exposed as current");geometry();
   check(contents().includes(fixture.mixedGoal),"active historical continuation missing from the same matter");
   const mixedCards=[...panel().querySelectorAll(".feed li")].filter(e=>e.textContent.includes(fixture.mixedGoal));check(mixedCards.length===1,"duplicated projected current intent");
-  mixedCards[0].querySelector(".milestone-link").click();await wait(()=>contents().includes(fixture.mixedGoal)&&contents().includes("返回时间线"),"exact original intent");
+  mixedCards[0].querySelector(".milestone-link").click();await wait(()=>contents().includes(fixture.mixedGoal)&&!!panel().querySelector(".detail-header .return-record"),"exact original intent");
   button(panel(),"返回时间线").click();await nextTick();
   if(scenario==="owner"&&innerWidth===320){
     const revise=async step=>check((await nativeFetch("/__matter_transition/"+step,{method:"POST"})).ok,"fixture projected intent transition failed");

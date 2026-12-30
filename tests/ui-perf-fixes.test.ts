@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { reactive, ref } from "vue";
+import { nextTick, reactive, ref } from "vue";
 import { patchVaporRawSlotsLeak } from "../web/vapor-leak-plugin.js";
 import {
   MANGA_ANIM_FRAMES,
@@ -195,6 +195,46 @@ test("useStickBottom preserves stickToBottom across shrink-clamp + same-frame re
   assert.equal(scrollToCalls.at(-1)?.behavior, "instant");
   assert.equal(scrollTopVal, 678);
   stick.dispose();
+});
+
+test("detached chat preserves exact visible message during real geometry changes; user scroll and pinned tail still win", async () => {
+  const previous=globalThis.ResizeObserver, listeners=new Map<string,Function>();
+  let resize:Function|undefined, rowHeight=100, width=800, rowsCount=24, top=750, writes=0;
+  const nodes=Array.from({length:30},(_,i)=>({dataset:{messageSeq:String(i+1)},getBoundingClientRect(){const y=i*rowHeight-top;return {top:y,bottom:y+rowHeight,height:rowHeight};}}));
+  const el:any={isConnected:true,clientHeight:400,get clientWidth(){return width;},get scrollHeight(){return rowsCount*rowHeight;},
+    get scrollTop(){return top;},set scrollTop(v:number){writes++;top=Math.max(0,Math.min(v,this.scrollHeight-this.clientHeight));},getBoundingClientRect(){return {top:0,right:width};},
+    addEventListener(n:string,fn:Function){listeners.set(n,fn);},removeEventListener(n:string){listeners.delete(n);}};
+  const content:any={querySelectorAll(){return nodes.slice(0,rowsCount);},contains(row:any){return nodes.includes(row);}};
+  class FixtureObserver {constructor(callback:Function){resize=callback;}observe(){}disconnect(){}}
+  globalThis.ResizeObserver=FixtureObserver as any;
+  try {
+    const stick=useStickBottom(ref<any>(el),{content:ref<any>(content),initialStick:false});
+    listeners.get("scroll")!(); // seq8 partially visible, offset -50
+    width=400;rowHeight=180;
+    listeners.get("scroll")!(); // a layout clamp notification is not an intentional scroll
+    resize!();
+    assert.equal(top,7*180+50,"same real seq8 and reading offset after width reflow");
+    assert.equal(stick.stickToBottom.value,false);
+    assert.equal(stick.preserveMeasuredAnchor(),true,"virtual measurement delegates to one real reader anchor");
+    const beforeMeasureWrites=writes;
+    resize!(); // width observer may already have restored the same anchor
+    await nextTick();
+    assert.equal(top,7*180+50);
+    assert.equal(writes,beforeMeasureWrites,"a second virtual measurement cannot add an estimated delta");
+    const after=top, beforeWrites=writes;
+    rowsCount++;
+    resize!();
+    assert.equal(top,after,"append at bottom must not move old reading offset");assert.equal(writes,beforeWrites);
+    assert.equal(stick.preserveMeasuredAnchor(),true);
+    listeners.get("wheel")!({deltaY:-100}); // explicit reader motion wins during another resize
+    assert.equal(stick.preserveMeasuredAnchor(),false,"fresh gesture clears anchor; old virtual fallback is available");
+    width=650;rowHeight=140;top=240;listeners.get("scroll")!();resize!();
+    assert.equal(top,240,"a newer actual user scroll must not be snapped back to the prior message");
+    stick.lock();assert.equal(stick.preserveMeasuredAnchor(),false);await stick.scrollToBottom({force:true});
+    rowsCount++;resize!();await new Promise(r=>setTimeout(r,10));
+    assert.equal(top,rowsCount*rowHeight-el.clientHeight,"ordinary pinned follow remains active");
+    stick.dispose();
+  } finally { if(previous)globalThis.ResizeObserver=previous;else delete (globalThis as any).ResizeObserver; }
 });
 
 test("chat-cache put handles reactive Vue proxies cleanly without JSON stringify/parse", async () => {
