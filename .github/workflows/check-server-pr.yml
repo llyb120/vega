@@ -17,6 +17,7 @@ on:
       - 'local/go.sum'
       - 'docker/**'
       - 'Dockerfile*'
+      - '.dockerignore'
       - 'package.json'
       - 'package-lock.json'
       - 'tsconfig.json'
@@ -226,6 +227,8 @@ jobs:
           command -v ffprobe
           fc-list :lang=zh family | grep .
           node --import tsx --test --test-concurrency=1 --test-timeout=90000 tests/browser-video.test.ts tests/verification-media.test.ts
+      - name: Markdown decisions and compact reply projection
+        run: node --import tsx --test --test-timeout=30000 tests/markdown.test.ts tests/task-reply.test.ts
       - name: Browser regressions for task choices, execution toolbar, and receipts
         env:
           VEGA_TEST_CHROME: '1'
@@ -238,6 +241,7 @@ jobs:
             tests/mcp-oauth-settings-browser.test.ts \
             tests/mcp-oauth-callback-browser.test.ts \
             tests/task-assist-choice-browser.test.ts \
+            tests/decision-table-browser.test.ts \
             tests/task-detail-mobile-layout.test.ts \
             tests/employee-session-toolbar-browser.test.ts \
             tests/employee-session-retry-browser.test.ts \

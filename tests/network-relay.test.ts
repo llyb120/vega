@@ -471,12 +471,17 @@ test("parallel direct probes immediately fail over when a sibling probe fails ov
   t.mock.method(console, "warn", () => {});
   const f = await fixture(t);
   await f.relay.configure(grant, [], true);
+  let rejectFirstLookup!: (reason: Error) => void;
   let resolveSlowLookup!: (value: { address: string; family: number }[]) => void;
   let lookupCalls = 0;
   f.relay.resolveHost = async () => {
     lookupCalls++;
-    if (lookupCalls === 1) throw Object.assign(Error("ENOTFOUND"), { code: "ENOTFOUND" });
+    if (lookupCalls === 1) return await new Promise((_, reject) => { rejectFirstLookup = reject; });
     return await new Promise((resolve) => { resolveSlowLookup = resolve; });
+  };
+  const until = async (check: () => boolean) => {
+    for (let i = 0; i < 200 && !check(); i++) await new Promise(r => setTimeout(r, 5));
+    assert(check(), "both real socket probes must enter DNS before either finishes");
   };
   let jobs = 0;
   f.onCommand((job) => {
@@ -486,16 +491,26 @@ test("parallel direct probes immediately fail over when a sibling probe fails ov
     f.relay.incoming(job.id, grant, upstream([2, 1]));
   });
   const proxy = await f.relay.proxy("alice");
-  const s2Promise = socks(proxy, "parallel.internal", 443, t);
-  const s1Promise = socks(proxy, "parallel.internal", 443, t);
-  const [s1, s2] = await Promise.all([s1Promise, s2Promise]);
-  // s1 fails DNS quickly and caches client route; unblock s2's DNS with a blackhole IP and verify s2 does not wait 2s.
-  assert.equal((await read(s1, 10))[1], 0);
-  const started = Date.now();
-  resolveSlowLookup([{ address: "192.0.2.1", family: 4 }]);
-  assert.equal((await read(s2, 10))[1], 0);
-  assert(Date.now() - started < 500, "sibling probe must fail over immediately via cached route");
-  assert.equal(jobs, 2);
+  try {
+    // Hold the first DNS failure until a second real socket is also pending.
+    // Otherwise the first request can cache the client route before the second
+    // even starts DNS, making the test race rather than test two parallel probes.
+    const s1 = await socks(proxy, "parallel.internal", 443, t);
+    await until(() => typeof rejectFirstLookup === "function");
+    const s2 = await socks(proxy, "parallel.internal", 443, t);
+    await until(() => typeof resolveSlowLookup === "function");
+    assert.equal(lookupCalls, 2);
+    rejectFirstLookup(Object.assign(Error("ENOTFOUND"), { code: "ENOTFOUND" }));
+    assert.equal((await read(s1, 10))[1], 0);
+    const started = Date.now();
+    resolveSlowLookup([{ address: "192.0.2.1", family: 4 }]);
+    assert.equal((await read(s2, 10))[1], 0);
+    assert(Date.now() - started < 500, "sibling probe must fail over immediately via cached route");
+    assert.equal(jobs, 2);
+  } finally {
+    rejectFirstLookup?.(Error("fixture cleanup"));
+    resolveSlowLookup?.([]);
+  }
 });
 
 test("upstream relay frames with monotonic seq deduplicate retries and evict failed fallback route cache", async (t) => {

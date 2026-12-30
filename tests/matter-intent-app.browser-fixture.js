@@ -391,6 +391,14 @@ async function choose(id){
    // There is now one timeline, not a separate attention card and an
    // actionless historical copy. The single authorized decision must be
    // directly operable at every viewport, and bound to its exact native event.
+   const checkDecisionTable=node=>{
+    const region=node.querySelector(".markdown-table");
+    check(region&&region.querySelectorAll("thead th").length===13&&region.querySelectorAll("tbody tr").length===2&&region.querySelector("tbody tr:last-child td:last-child")?.textContent==="22","actual complete comparison is rendered");
+    const r=region.getBoundingClientRect(),p=panel().getBoundingClientRect();
+    check(region.tabIndex===0&&region.clientWidth>0&&region.scrollWidth>region.clientWidth&&r.left>=p.left-1&&r.right<=p.right+1,"comparison scrolls internally without leaving the matter panel");
+    region.scrollLeft=region.scrollWidth;check(region.scrollLeft>0,"comparison columns remain reachable");region.scrollLeft=0;
+    check(node.innerText.includes("请选择一项继续。"),"original comparison explanation retained");
+   };
    const actualControls=async(matter,task,prompt,mode)=>{
     await choose(matter);
     await wait(()=>panel().querySelector(".personal-requests .matter-decision-actions"),"actual own original request in timeline");
@@ -398,7 +406,9 @@ async function choose(id){
     const forms=[...panel().querySelectorAll(".matter-decision-actions")];
     const wrappers=[...panel().querySelectorAll(".personal-requests")];
     check(nodes.length===1&&forms.length===1&&wrappers.length===1&&nodes[0].contains(wrappers[0])&&wrappers[0].contains(forms[0])&&forms[0].getClientRects().length>0,"one visible decision node and one original form on the entire matter timeline");
-    check(!panel().querySelector(".opened")&&forms[0].innerText.includes(prompt)&&panel().querySelector(".matter-detail")?.innerText.split(prompt).length===2,"exact original question is displayed once, without a second details page");
+    const marker=prompt.split("\n")[0];
+    check(!panel().querySelector(".opened")&&forms[0].innerText.includes(marker)&&panel().querySelector(".matter-detail")?.innerText.split(marker).length===2,"exact original question is displayed once, without a second details page");
+    if(mode==="answer")checkDecisionTable(forms[0]);
     const event=nodes[0].dataset.timelineKey,sourcePath="/api/employees/"+sample.bot+"/tasks/"+task+"/matter-feed?lane=timeline&unified=1&exact="+encodeURIComponent(event);
     const original=await nativeFetch(sourcePath);check(original.ok,"read the actual exact authorized decision");
     const {matterId,card}=await original.json();
@@ -416,14 +426,23 @@ async function choose(id){
       binding?.matter===matter&&binding.anchor===task&&binding.event===source.event&&binding.binding===source.card.decision.binding&&checkPayload(body),"one POST carries the actual exact original event, authorization binding and choice");
     check(location.href===url,"answer must not open another task/record route");
     await wait(()=>entry(matter).dataset.attention!=="human"&&!panel().querySelector(".personal-requests,.matter-decision-actions"),"resolved blocker becomes read only");
-    const history=await wait(()=>panel().querySelector(".unified-timeline [data-kind=decision_reply]"),"actual reply added, not overwriting original decision");
-    const prior=panel().querySelector(".unified-timeline [data-kind=decision]");
-    check(prior&&prior!==history&&Number(history.dataset.at)>=Number(prior.dataset.at)&&!prior.querySelector(".matter-decision-actions"),"reply uses its own latest event and old question is read only");
+    check(!panel().querySelector(".unified-timeline [data-kind=decision],.unified-timeline [data-kind=decision_reply]"),"settled question and actual reply are not matter overview milestones");
+    const historyPath="/api/employees/"+sample.bot+"/tasks/"+task+"/matter-decisions?task="+encodeURIComponent(task);
+    const originalHistory=await nativeFetch(historyPath);check(originalHistory.ok,"authorized original history still accessible");
+    const originalCards=(await originalHistory.json()).cards;
+    const prior=originalCards.find(c=>c.kind==="decision"&&!c.current),reply=originalCards.find(c=>c.kind==="decision_reply");
+    check(prior&&reply&&!prior.decision&&reply.at>=prior.at&&prior.key!==reply.key,"actual original question and reply retained separately in original records");
+    if(action==="answer")check(prior.text.includes("OWNER_CONCRETE_INPUT_ONLY")&&reply.text.includes("使用本地测试"),"exact original comparison/reply remains in history");
+    const current=await nativeFetch(historyPath+"&current=1");check(current.ok&&!(await current.json()).cards.length,"read current blockers does not return answered history");
+    const overview=await nativeFetch("/api/employees/"+sample.bot+"/tasks/"+task+"/matter-feed?lane=timeline&unified=1");
+    check(overview.ok&&!(await overview.json()).cards.some(c=>c.kind==="clarification"&&c.answerNotice),"answer duplicate not a published matter milestone");
+    await new Promise(r=>setTimeout(r,300));await nextTick();
+    check(!panel().querySelector(".unified-timeline [data-kind=decision],.unified-timeline [data-kind=decision_reply]"),"async refresh must not revive answer group");
     check(controlPosts().length===before+1&&location.href===url,"settled request was not repeated or moved to another execution");
     const stale=await nativeFetch(source.sourcePath);check(stale.status===404,"settled exact decision cannot be revived");
    };
    if(!readonly&&!member){
-    const source=await actualControls(sample.owner,sample.ownerTask,"OWNER_CONCRETE_INPUT_ONLY","answer");
+    const source=await actualControls(sample.owner,sample.ownerTask,fixture.ownerDecisionQuestion,"answer");
     check(panel().innerText.includes("待你补充"),"true owner reason missing");
     const options=source.form.querySelectorAll(".assist-option");
     check(options.length===1&&options[0].innerText.includes("使用本地测试"),"exact original answer");

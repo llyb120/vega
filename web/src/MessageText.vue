@@ -5,7 +5,7 @@ import { useStreamingText } from "./streaming-text.js";
 import { openImageFromEvent } from "./image-lightbox.js";
 import { verificationAssetSignature } from "./verification-media.js";
 
-const props = defineProps({ text: String, streaming: Boolean, report: Boolean, archiveBase: String, debug: Boolean, annotateImage: Function, verificationMedia:Array, readingMarks:Map });
+const props = defineProps({ text: String, streaming: Boolean, report: Boolean, decisionTables:Boolean, archiveBase: String, debug: Boolean, annotateImage: Function, verificationMedia:Array, readingMarks:Map });
 const emit=defineEmits(["reading-note"]);
 const text = useStreamingText(() => props.text || "", () => props.streaming, 120, onBeforeUnmount);
 // @名称 of people the reader knows are highlighted; employees the reader can open become links.
@@ -28,7 +28,7 @@ watch(() => props.streaming, (live) => {
 const rendered = computed(() => {
   if (blockMode.value) return { html: "", codes: [] };
   const { sig, list } = stableMentions.value;
-  return renderMarkdown(text.value, { mentions: list, mentionSig: sig, archiveBase: props.archiveBase, debug: props.debug, report: props.report, verificationMedia:props.verificationMedia, readingMarks:props.readingMarks });
+  return renderMarkdown(text.value, { mentions: list, mentionSig: sig, archiveBase: props.archiveBase, debug: props.debug, report: props.report, decisionTables:props.decisionTables, verificationMedia:props.verificationMedia, readingMarks:props.readingMarks });
 });
 
 let cachedContextKey = "";
@@ -39,15 +39,15 @@ const streamBlocks = computed(() => {
   const { sig, list } = stableMentions.value;
   const base = props.archiveBase || "";
   const debug = Boolean(props.debug);
-  const report = props.report;
+  const report = props.report, decisionTables=props.decisionTables;
   const mediaSig=verificationAssetSignature(props.verificationMedia);
-  const ctxKey = `${report ? "1" : "0"}|${debug ? "1" : "0"}|${sig.length}:${sig}|${base}|${mediaSig}`;
+  const ctxKey = `${report ? "1" : "0"}|${debug ? "1" : "0"}|${decisionTables ? (props.streaming?"live-decision":"decision") : "ordinary"}|${sig.length}:${sig}|${base}|${mediaSig}`;
   if (ctxKey !== cachedContextKey) {
     cachedContextKey = ctxKey;
     cachedSettled = [];
   }
 
-  const { settled, tail } = splitStreamingMarkdown(text.value);
+  const { settled, tail } = splitStreamingMarkdown(text.value,decisionTables);
   const nextSettled = new Array(settled.length);
   let reusePrefix = true;
   for (let i = 0; i < settled.length; i++) {
@@ -56,14 +56,14 @@ const streamBlocks = computed(() => {
       nextSettled[i] = cachedSettled[i];
     } else {
       reusePrefix = false;
-      const out = renderMarkdown(raw, { mentions: list, mentionSig: sig, archiveBase: base, report, debug, verificationMedia:props.verificationMedia });
+      const out = renderMarkdown(raw, { mentions: list, mentionSig: sig, archiveBase: base, report, debug, decisionTables, streaming:decisionTables&&props.streaming, verificationMedia:props.verificationMedia });
       nextSettled[i] = { id: i, raw, html: out.html, codes: out.codes };
     }
   }
   cachedSettled = nextSettled;
 
   const tailOut = tail
-    ? renderMarkdown(tail, { mentions: list, mentionSig: sig, archiveBase: base, report, debug, streaming: props.streaming, verificationMedia:props.verificationMedia })
+    ? renderMarkdown(tail, { mentions: list, mentionSig: sig, archiveBase: base, report, debug, decisionTables, streaming: props.streaming, verificationMedia:props.verificationMedia })
     : { html: "", codes: [] };
   return { settled: nextSettled, tailHtml: tailOut.html, tailCodes: tailOut.codes };
 });
@@ -107,7 +107,7 @@ async function copy(event) {
 }
 </script>
 <template>
-  <div class="markdown" @click="copy">
+  <div class="markdown" :class="{'decision-markdown':decisionTables}" @click="copy">
     <div v-if="!blockMode" class="markdown-body" v-html="rendered.html"></div>
     <div v-else class="markdown-body markdown-streaming">
       <div
@@ -128,6 +128,8 @@ async function copy(event) {
   </div>
 </template>
 <style scoped>
+.decision-markdown,.decision-markdown .markdown-body{min-width:0;max-width:100%}
+.decision-markdown :deep(.markdown-table){min-width:0;max-width:100%;overscroll-behavior-x:contain}
 .markdown-body :deep(.mention) {
   color: var(--accent, #4f46e5);
   font-weight: 500;

@@ -13,7 +13,7 @@ export type RequirementNoticeVersion = { family: string; number: number; id: str
 type VisibleMedia = {files?:Row[];images?:Row[];preview?:Row};
 export type ChatVersionEntry = {
   id: string; number: number; status?: string; text: string; seq?: number; at?: number;
-  kind: "requirement" | "delivery"; revisionFamily?: string; deliverableId?: string;
+  kind: "requirement" | "delivery"; decisionQuestion?:boolean; revisionFamily?: string; deliverableId?: string;
   interimVersion?: string; settled?: boolean; manifestOnly?: boolean; media?:VisibleMedia; deliveryReviewReason?:string[]; verificationVideos?:VersionVerificationMedia[]; hostAcceptance?:HostAcceptance;
 };
 type Row = Record<string, any>;
@@ -90,7 +90,13 @@ function chatEntry(row: Row): ChatVersionEntry[] {
   const kind = chatVersionKind(row), seq = row.seq ?? row.archiveRow?.seq;
   if (kind === "requirement") {
     const v = row.requirementNoticeVersion;
-    return [{id:v.id, number:v.number, kind, text:String(v.text || row.text || ""), seq, at:row.updatedAt || row.at,media:mediaOf(row)}];
+    // A genuine waiting requirement has no host-supplied understanding
+    // text; its exact original question is the authorized notice body.
+    // Preserve this per version rather than infer from the latest task.
+    const snapshot=(row.tasks||row.archiveRow?.tasks||row.archiveRow?.versionPeer?.tasks)?.[0];
+    const decisionQuestion=!!row.taskNoticeId&&!!(row.delivery||row.archiveRow?.delivery||row.archiveRow?.versionPeer?.delivery)&&
+      ["waiting","approval"].includes(snapshot?.status)&&!v.text&&!row.deliveryQuality;
+    return [{id:v.id, number:v.number, kind, text:String(v.text || row.text || ""), seq, at:row.updatedAt || row.at,media:mediaOf(row),decisionQuestion}];
   }
   if (kind === "delivery") {
     if(privateDraft(row))return [];

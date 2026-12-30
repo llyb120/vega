@@ -15,6 +15,8 @@ import apiHandler from "../server/routes/api/[...path]";
 import {taskNoticeId} from "../server/core/task-notice-id";
 import {assistPromptKey} from "../shared/task-assist";
 import {botDialog} from "../server/core/bot-sharing";
+import {createHash} from "node:crypto";
+import {indexMatterClarification} from "../server/core/matter-outcomes";
 
 test("private original decision timeline: legacy unindexed prompt, actual reply, stale and shared authorization",async t=>{
  const dir=await mkdtemp(join(tmpdir(),"vega-attention-")),app=createApp().use(authMiddleware).use("/api",apiHandler),server=createServer(toNodeListener(app));
@@ -60,13 +62,14 @@ test("private original decision timeline: legacy unindexed prompt, actual reply,
  const sent=await hostNotice(launch,launch.waiting,Math.max(Date.now(),launch.createdAt+10));
  assert(sent?.row.seq);
  const route=base+"/tasks/"+launch.id+"/matter-decisions?task="+encodeURIComponent(launch.id);
- const fetchCurrent=()=>request(route),page=await fetchCurrent(),first=page.cards.find((c:any)=>c.current);
+ const fetchCurrent=()=>request(route),compact=()=>request(route+"&current=1"),page=await fetchCurrent(),first=page.cards.find((c:any)=>c.current);
  assert(first?.decision&&first.key.startsWith("q."),JSON.stringify(page));
  assert.equal(first.at,sent.row.at);assert.equal(first.text,launch.waiting);assert.equal(page.matterId,ordinary.matterId);assert(first.at>ordinary.createdAt);
  // A real quoted conversation message is historical speech, not consent.
  const casual=await store.append(oDialog.id,{role:"user",actorId:owner.id,topicTaskId:launch.id,text:"稍后再判断",quote:await store.quote(oDialog.id,sent.row.seq)});
  const conversation=await fetchCurrent();assert(conversation.cards.some((c:any)=>c.kind==="decision_reply"&&c.at===casual.at&&c.title==="你回复了提问"&&!c.answerNotice),"casual quoted speech is not the authoritative answer receipt");
  assert.equal((await employee.findTask(launch.id))?.status,"waiting");
+ const currentOnly=await compact();assert.deepEqual(currentOnly.cards,[first],"actual quoted speech is never a second overview node");
  const body=(card:any,answer="继续原任务")=>({id:launch.id,action:"answer",text:answer,expectedPrompt:assistPromptKey(card.decision.task),
   matterDecision:{matter:ordinary.matterId,anchor:launch.id,event:card.key,binding:card.decision.binding}});
  // Other members and viewers cannot pull private prompts or use its binding.
@@ -96,7 +99,46 @@ test("private original decision timeline: legacy unindexed prompt, actual reply,
  assert(reply&&reply.at>=active.at&&reply.key!==active.key&&history.cards.every((c:any)=>!c.current&&!c.decision),JSON.stringify(history));
  assert(history.cards.every((c:any,i:number)=>i===0||history.cards[i-1].at>=c.at),"actual newest event first");
  const feed=await request(base+"/tasks/"+launch.id+"/matter-feed?lane=timeline");
- assert(feed.cards.some((c:any)=>c.kind==="clarification"&&c.answerNotice),"native clarification retains exact answer linkage for UI deduplication");
+ const originalAnswer=feed.cards.find((c:any)=>c.kind==="clarification"&&c.answerNotice);
+ assert(originalAnswer,"native clarification retains exact answer linkage for original history");
+ assert.deepEqual((await compact()).cards,[],"compact current projection drops settled original and reply");
+ const unified=base+"/tasks/"+launch.id+"/matter-feed?lane=timeline&unified=1";
+ const overview=await request(unified);
+ assert(!overview.cards.some((c:any)=>c.kind==="decision"||c.kind==="clarification"&&c.answerNotice),"answered original and its indexed reply must not be progress nodes");
+ const originalExact=await request(unified+"&exact="+encodeURIComponent(originalAnswer.key));assert.equal(originalExact.card.text,"继续原任务");
+ // Genuine product before a crowded history of indexed answers: SQL-side
+ // filtering must not consume page budget or hide the older publication.
+ const session=await store.newSession({employeeId:bot.id,taskId:launch.id,ownerId:owner.id,cwd:dir});
+ await employee.updateTask(launch.id,t=>{t.status="running";t.workSession=session.id;t.plan=[{content:"已确认产物",status:"in_progress"}];});
+ employee.busy.set(launch.id,{session:session.id,computer:false});
+ try{const msg=await store.append(session.id,{role:"assistant",model:"fixture/model",text:"旧但重要的公开产物"});const published=await employee.execute(launch.id,{action:"progress",text:"已发布",stepOutput:{step:1,label:"重要产物",ref:msg.seq}});assert(published.value?.stepOutput,JSON.stringify(published.value));}
+ finally{employee.busy.delete(launch.id);}
+ const present=(await employee.findTask(launch.id))!;
+ const hash=(value:string)=>createHash("sha256").update(JSON.stringify(value)).digest("hex");
+ // Synthetic replay of the authenticated index entry point (same original
+ // task and stored answer coordinates, distinct revisions); do not mutate
+ // history to simulate a hidden row. A genuine ordinary clarification must survive.
+ await store.transaction(async()=>{
+  for(let i=0;i<130;i++){
+   const answer="历史已回复 "+i,source=await store.append(oDialog.id,{role:"user",text:answer,actorId:owner.id,topicTaskId:launch.id,taskControlEcho:i>=125||undefined,quote:await store.quote(oDialog.id,freshNotice!.row.seq!)});
+   await indexMatterClarification(store,bot.id,owner.id,present,{actor:owner.id,revision:i+100,text:answer,sourceDigest:hash(answer),source:{session:oDialog.id,seq:source.seq!},...(i<125&&{answerNotice:freshNotice!.row.taskNoticeId})});
+  }
+  const text="保留这一条独立重要补充",source=await store.append(oDialog.id,{role:"user",text,actorId:owner.id,topicTaskId:launch.id});
+  await indexMatterClarification(store,bot.id,owner.id,present,{actor:owner.id,revision:999,text,sourceDigest:hash(text),source:{session:oDialog.id,seq:source.seq!}});
+  const quoted="再次引用已答旧问题：新增无障碍范围，不是旧回答",followup=await store.append(oDialog.id,{role:"user",text:quoted,actorId:owner.id,topicTaskId:launch.id,quote:await store.quote(oDialog.id,freshNotice!.row.seq!)});
+  await indexMatterClarification(store,bot.id,owner.id,present,{actor:owner.id,revision:1000,text:quoted,sourceDigest:hash(quoted),source:{session:oDialog.id,seq:followup.seq!}});
+ });
+ const pageRows:any[]=[];let cursor:string|undefined;
+ for(let n=0;n<20;n++){
+  const p=await request(unified+"&limit=1"+(cursor?"&before="+encodeURIComponent(cursor):""));
+  pageRows.push(...p.cards);if(!p.before)break;assert(p.before!==cursor);cursor=p.before;
+ }
+ assert(pageRows.some(c=>c.kind==="step"&&c.title==="重要产物"),"old genuine product is not lost behind hidden answer pages");
+ assert(pageRows.some(c=>c.kind==="clarification"&&c.text==="保留这一条独立重要补充"),"standalone authenticated supplement retained");
+ assert(pageRows.some(c=>c.kind==="clarification"&&c.text==="再次引用已答旧问题：新增无障碍范围，不是旧回答"),"quoting an old answered question must not conceal a new independent supplement");
+ assert(!pageRows.some(c=>c.kind==="clarification"&&(c.answerNotice||c.text?.startsWith("历史已回复 "))),"explicitly marked and older quoted reply duplicates suppressed");
+ assert.equal(new Set(pageRows.map(c=>c.key)).size,pageRows.length);
+ await employee.updateTask(launch.id,t=>{t.status="queued";});
  const actions=await store.matterDecisionMessages(oDialog.id,[launch.id]);assert.equal(actions.filter(m=>m.taskControlEcho&&m.text==="继续原任务").length,1);
  await request(base+"/tasks/"+launch.id+"/matter-decisions?task="+other.id,undefined,200,ownerHeaders).then(v=>assert(!JSON.stringify(v).includes("别人的审批问题")));
  const nextQuestion="再次等待的独立问题\n"+("这次必须完整理解新范围。".repeat(100));
@@ -105,6 +147,7 @@ test("private original decision timeline: legacy unindexed prompt, actual reply,
  assert(newestNotice?.row.seq);
  const newerPage=await fetchCurrent(),newerDecision=newerPage.cards.find((c:any)=>c.current);
  assert(newerDecision?.decision&&newerDecision.text===nextQuestion&&newerDecision.key!==active.key,"direct controls keep the complete original normal question");
+ assert.deepEqual((await compact()).cards.map((c:{key:string})=>c.key),[newerDecision.key],"a fresh pending question is not hidden with its predecessor");
  assert(!(await chatControl(active)).ok,"old chat prompt must not answer a newer waiting question on the same task");
  await request(base+"/control",body(active),409);
  assert.equal((await employee.findTask(launch.id))?.status,"waiting");
@@ -114,6 +157,9 @@ test("private original decision timeline: legacy unindexed prompt, actual reply,
  await store.transaction(async()=>{for(let i=0;i<257;i++)await store.append(oDialog.id,{role:"user",actorId:owner.id,topicTaskId:launch.id,text:"历史讨论 "+i,at:newestNotice!.row.at!+1,quote});});
  const crowded=await fetchCurrent();
  assert(crowded.cards.some((c:any)=>c.current&&c.key===newerDecision.key&&c.decision),"exact current notice retained beyond bounded history");
+ assert.deepEqual((await compact()).cards.map((c:{key:string})=>c.key),[newerDecision.key],"current-only point read remains correct after hundreds of original replies");
+ assert.deepEqual((await request(route+"&current=1",undefined,200,aliceHeaders)).cards,[]);
+ await request(route+"&current=1",undefined,403,viewerHeaders);
  assert(crowded.cards.some((c:any)=>c.kind==="decision"&&!c.current&&c.text.includes("最初的真实问题"))&&crowded.cards.some((c:any)=>c.kind==="decision_reply"&&c.text==="历史讨论 256"),"explicitly quoted older source retained");
  const tied=crowded.cards.filter((c:any)=>c.kind==="decision_reply"&&c.text.startsWith("历史讨论 "));
  assert.equal(tied[0].text,"历史讨论 256");assert(tied.every((c:any,i:number)=>i===0||tied[i-1].conversationOrder>c.conversationOrder),"same-ms actual messages preserve their real durable order, not the hashed key");

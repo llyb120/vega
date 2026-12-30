@@ -908,3 +908,65 @@ test("queued work checks what finished on its resource while waiting, even acros
   await f.tick();
   assert.equal(f.runs.length,3);
 });
+
+test("owner skips a blocked RSI recheck once without replanning or claiming full acceptance",async t=>{
+  const f=await fixture(t);
+  await f.toggle(true);
+  let id="",attempts=0;
+  const limits=["未完成全量测试","旧日志已移除"];
+  f.onTurn(async(task,prompt)=>{
+    if(task.rsi?.kind==="scan"){
+      id=(await f.bot.execute(task.id,item("skip"))).value.id;
+      return;
+    }
+    attempts++;
+    if(attempts===3){
+      assert.match(prompt,/归属者已停止补验/);
+      assert.doesNotMatch(prompt,/上次交付仍有缺口/);
+      // Even if the model omits caveats, the host must keep them.
+      await f.complete(task);
+      return;
+    }
+    const gate=new HostDeliveryGate(f.store,await f.store.session(task.workSession!),new AbortController().signal,new Redactor());
+    const result=await f.bot.execute(id,{action:"complete",text:"整理结果",summary:"整理结果",deliverableRef:[],caveats:limits},
+      undefined,undefined,[],undefined,{hostDeliveryGate:gate});
+    assert.equal(result.value.code,attempts===1?"rsi_repair":"rsi_blocked");
+  });
+  await f.tick(); await f.tick(); await f.tick();
+  const before=(await f.bot.findTask(id))!;
+  assert.equal(before.status,"waiting");
+  await f.bot.control({action:"answer",id,text:"跳过"},undefined,true,undefined,actor);
+  f.restart();
+  await f.tick();
+  const task=(await f.bot.findTask(id))!;
+  assert.equal(task.revision,before.revision);
+  assert.equal(task.workSession,before.workSession);
+  assert.equal(attempts,3);
+  assert.equal(task.status,"done");
+  assert.equal(task.deliveryQuality,"partial");
+  assert.deepEqual(task.caveats,limits);
+  assert.equal(task.rsi?.repair,undefined);
+  assert.equal(task.hadApprovedPartial,undefined);
+});
+
+test("a changed request at a blocked repair remains a revision, not a skip",async t=>{
+  const f=await fixture(t);
+  await f.toggle(true);
+  let id="";
+  f.onTurn(async task=>{
+    if(task.rsi?.kind==="scan"){
+      id=(await f.bot.execute(task.id,item("amend"))).value.id;
+      return;
+    }
+    const gate=new HostDeliveryGate(f.store,await f.store.session(task.workSession!),new AbortController().signal,new Redactor());
+    await f.bot.execute(id,{action:"complete",text:"整理结果",summary:"整理结果",deliverableRef:[],caveats:["还未核对索引"]},
+      undefined,undefined,[],undefined,{hostDeliveryGate:gate});
+  });
+  await f.tick(); await f.tick(); await f.tick();
+  const before=(await f.bot.findTask(id))!;
+  assert.equal(before.status,"waiting");
+  await f.bot.control({action:"answer",id,text:"不要跳过，改用新的索引重新验证"},undefined,true,undefined,actor);
+  const after=(await f.bot.findTask(id))!;
+  assert.equal(after.revision,(before.revision||0)+1);
+  assert.equal(after.rsi?.repair?.closeout,undefined);
+});

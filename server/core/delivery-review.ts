@@ -834,7 +834,7 @@ export function fileReview(rows: readonly Readonly<Message>[], session: Session,
 export function missingFileNote(missing: {seq:number; path:string}[], redact: Redactor) {
   const targets = missing.map(f => "#" + f.seq + " " + redact.text(f.path).slice(-240));
   return "以下文件各自最后一次修改后缺少有效验证：" + targets.join("、") +
-    "。请单独运行对应检查，或用 read 并行读取列出的实际文件。管道或复合命令的最终退出码不能证明各子命令成功。保留现有正文，无需重写报告或更新计划。";
+    "。请单独运行对应检查，或用 read 并行读取列出的实际文件。读回可核对修改，但不能把读回编号作为独立原始证据引用。管道或复合命令的最终退出码不能证明各子命令成功。保留现有正文，无需重写报告或更新计划。";
 }
 
 export function checkInventory(

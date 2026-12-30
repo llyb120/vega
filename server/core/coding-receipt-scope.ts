@@ -57,6 +57,38 @@ export function checkLabel(command:string) {
   const labels=cmds.map(checked);
   return labels.every(Boolean)?labels.join(" && "):undefined;
 }
+// A narrow grammar for project checks in a chain workspace. Keep this out of
+// checkLabel (also used to validate Nova commands). A nested check must be
+// tied to actual edits, not just to some directory below the session cwd.
+export function projectCheck(loc: ReturnType<typeof shellLocation>, binding: Binding, edits: ReadonlySet<string>) {
+  if (binding.windows || !loc.probe || !edits.size || edits.size > 10 || loc.inner.length > 4096) return;
+  const command = loc.inner.trim().replace(/^(?:TMPDIR=\/tmp +)?(?:timeout +[1-9]\d{0,3}s? +)?/, "");
+  const literal = (path: string) => /^[\w./-]+$/.test(path) && !path.startsWith("-") && !path.split("/").includes("..");
+  const relative = (path: string) => posix.relative(binding.cwd, posix.resolve(loc.dir, path));
+  const cwd = relative(".");
+  const inCwd = (path: string) => !cwd || path.startsWith(cwd + "/");
+  const check = /^npm(?: +--prefix +([\w./-]+))? +run +check$/.exec(command);
+  if (check) {
+    const project = check[1] || ".";
+    if (!literal(project)) return;
+    const dir = relative(project);
+    if (!dir.startsWith("..") && [...edits].every(path => inCwd(path) && (!dir || path.startsWith(dir + "/"))))
+      return {label:"npm run check", paths:[...edits]};
+    return;
+  }
+  const tsx = /^(npx +tsx|(?:[\w./-]+\/)?node_modules\/\.bin\/tsx) +--test +([\w./-]+\.[cm]?[jt]sx?)$/.exec(command);
+  if (!tsx || !literal(tsx[2])) return;
+  const path = relative(tsx[2]);
+  if (!inCwd(path) || !edits.has(path)) return;
+  const bin = tsx[1];
+  if (!bin.startsWith("npx ")) {
+    if (!literal(bin)) return;
+    const project = relative(bin.slice(0, -"node_modules/.bin/tsx".length) || ".");
+    if (project && !path.startsWith(project + "/")) return;
+  }
+  return {label:"tsx --test [selection "+id(path).slice(0,8)+"]", paths:[path]};
+}
+
 // This is deliberately a small *positive* grammar, not the workspace lock's
 // permissive mutation blacklist. Unknown programs, option sinks and shell
 // expansion cannot be declared non-mutating merely because they have a read-like name.
@@ -112,7 +144,8 @@ export async function observeGit(b:Binding,command:string,run:GitRunner):Promise
 // Only a clean, tracked checkout can bridge opaque executions. The caller
 // resolves the directory on the bound endpoint first. Never parse worker logs
 // for a commit or assume that HEAD alone describes the working files.
-export async function cleanCheckoutKey(b: Binding, dir: string, paths: string[], run: GitRunner) {
+export async function cleanCheckoutKey(b: Binding, dir: string, paths: string[], run: GitRunner,
+    absent: ReadonlySet<string> = new Set()) {
   const p = b.windows ? win32 : posix;
   const root = cleanPath(b.cwd, b.windows);
   const within = (base: string, child: string) => child === base || child.startsWith(base.replace(/\/$/, "") + "/");
@@ -129,21 +162,26 @@ export async function cleanCheckoutKey(b: Binding, dir: string, paths: string[],
   const base = top && cleanPath(top, b.windows);
   if (!base || !within(root, base) || !within(base, start) || rest.length ||
       !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit) || !/^[a-f0-9]+$/.test(tree) || tree.length !== commit.length) return;
-  const files: string[] = [];
+  const files: string[] = [], present: string[] = [];
   for (const path of paths) {
     if (p.isAbsolute(path) || path.split(/[/\\]/).some(part => !part || part.startsWith("."))) return;
     const file = cleanPath(p.resolve(b.cwd, path), b.windows);
     if (!file || !within(base, file)) return;
-    files.push(p.relative(base, file).replaceAll("\\","/"));
+    const relative = p.relative(base, file).replaceAll("\\","/");
+    files.push(relative);
+    if (!absent.has(path)) present.push(relative);
   }
+  if (!present.length) return;
   const [tracked, status] = await Promise.all([
     read(["-c", "core.quotePath=false", "ls-files", "--full-name", "-v", "--stage", "--", ...files.map(f => p.join(base, f))]),
     read(["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--untracked-files=all", "--ignore-submodules=none"]),
   ]);
+  // Query ALL historical paths. A confirmed absent scratch file must also
+  // be absent from the index, including sparse/assume-unchanged entries.
   // H excludes assume-unchanged and skip-worktree entries. Reject missing,
   // untracked, symlinked, conflicted and partially returned path sets.
   const names = tracked?.split("\n").map(row => /^H 100(?:644|755) [a-f0-9]{40,64} 0\t(.+)$/.exec(row)?.[1]);
-  if (!names || names.length !== files.length || files.some(f => !names.includes(f))) return;
+  if (!names || names.length !== present.length || present.some(f => !names.includes(f))) return;
   const lines = status?.split("\n");
   if (!lines || lines[0] !== "# branch.oid " + commit || !lines[1]?.startsWith("# branch.head ") ||
       lines.some(line => !/^# branch\.(?:oid|head|upstream|ab) /.test(line))) return;

@@ -28,6 +28,28 @@ trap cleanup EXIT
 docker volume create "$data" >/dev/null
 docker volume create "$workspace" >/dev/null
 docker volume create "$control" >/dev/null
+# Exercise the real Docker context matcher with harmless stand-ins only.
+# Fail before the expensive image builds if validation code is excluded or any
+# of the original credential-file exclusions are widened.
+(
+  probe=$(mktemp -d "${RUNNER_TEMP}/vega-docker-context.XXXXXX")
+  trap 'rm -rf -- "$probe"' EXIT
+  ctx="$probe/inputs"
+  mkdir -p "$ctx/server/core" "$ctx/docker"
+  cp .dockerignore "$ctx/.dockerignore"
+  printf 'FROM scratch\nCOPY server/ /server/\nCOPY docker/ /docker/\n' > "$ctx/Dockerfile"
+  printf 'tracked validation module stand-in' > "$ctx/server/core/credentials.ts"
+  printf 'ordinary build input' > "$ctx/docker/proof.txt"
+  denied=(server/core/credentials.json server/credentials.ts docker/credentials.json docker/credentials.ts
+    server/core/.env server/core/.env.local server/core/test.db server/core/test.db-wal server/core/test.db-shm
+    docker/test.key docker/test.pem)
+  for path in "${denied[@]}"; do printf 'synthetic placeholder only' > "$ctx/$path"; done
+  docker build --output "type=local,dest=$probe/export" "$ctx"
+  cmp "$ctx/server/core/credentials.ts" "$probe/export/server/core/credentials.ts"
+  cmp "$ctx/docker/proof.txt" "$probe/export/docker/proof.txt"
+  for path in "${denied[@]}"; do [[ ! -e "$probe/export/$path" ]]; done
+  echo "PASS: actual Docker build context preserves validation code and excludes all synthetic credential files"
+)
 docker build -f Dockerfile.owner-worker -t "$worker_image" .
 docker build -f Dockerfile.owner-manager -t "$manager_image" .
 docker build -t "$app_image" .

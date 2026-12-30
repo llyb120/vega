@@ -96,7 +96,7 @@ import { FRAME_REFERENCE_RULE, isFollowFrame } from "./frame-evidence";
 import { formatChainGitSnapshotContext, type GitRepoSnapshot } from "./git-sync-guard";
 import type { GitGuardKind } from "./shell-policy";
 import type { MemoryAuditor } from "./memory-audit";
-import { cadenceAmends, contextualRsiCadence, contextRsiInterval, rsiWorkPending, rsiWakeReady, currentRsiPlan, rsiCadenceChange, cleanRsiCadenceSource, refillRsi, rsiDirection, rsiFull, rsiPrompt, settleRsi, rsiPaused, rsiDeadline, type RsiCheckpoint, type Rsi, type RsiCadenceRevision } from "./rsi";
+import { cadenceAmends, contextualRsiCadence, contextRsiInterval, rsiWorkPending, rsiWakeReady, currentRsiPlan, rsiCadenceChange, cleanRsiCadenceSource, refillRsi, rsiDirection, rsiFull, rsiPrompt, rsiCloseoutLimits, settleRsi, rsiPaused, rsiDeadline, type RsiCheckpoint, type Rsi, type RsiCadenceRevision } from "./rsi";
 import {observedHead,watchRequest,pollWatch,watchDelay,type WatchRequest} from "./rsi-watch";
 import {projectFor,projectWorkspace,projectScope} from "./rsi-project";
 import {objectiveFor,rsiFlow,workPriority} from "./rsi-flow";
@@ -1566,6 +1566,19 @@ function deliveryConclusion(task: Task) {
   if (skipped && !partial) parts.push("**已交付"+deliveryReviewSuffix(task.deliveryReviewStatus)+"**");
   if (partial) parts.push([skipped ? "**部分交付"+deliveryReviewSuffix(task.deliveryReviewStatus)+"**" : "**部分交付**", ...caveats.filter(item => !parts.some(part => part?.includes(item))).map(item => "- " + item)].join("\n"));
   return parts.filter(Boolean).join("\n\n") || "已完成，详情见任务。";
+}
+
+const rsiBlockedQuestion = (gaps: string[]) =>
+  "复查后仍未完成验收。"+gaps.join("；")+"。请补充新的条件或调整目标后继续。";
+const rsiSkipHint = "如需保留这些限制并部分交付，请回复“跳过补验”。";
+const skipRecheck = /^(?:跳过(?:补验)?|(?:跑不通|无法完成)就(?:直接)?跳过)[。！!]?$/u;
+
+function deliveryCaveats(task: Task, raw: unknown) {
+  const limits = rsiCloseoutLimits(task);
+  const supplied = validateCaveatsArg(raw);
+  if (!limits || !supplied.ok) return supplied;
+  // Bind the same disclosures to the host audit, frozen version and final reply.
+  return validateCaveatsArg([...new Set([...limits, ...(supplied.caveats || [])])]);
 }
 
 function validateCaveatsArg(raw: unknown): { ok: boolean; caveats?: string[]; error?: string } {
@@ -6348,7 +6361,7 @@ export class Employee {
             let collectedPreview = draft ? draft.preview : preview;
             const revision=(draft?.revision ?? a.revision) as Obj|undefined;
             const citationRef=recoveredRevisionBody!==undefined&&Array.isArray(deliverableRef)&&!deliverableRef.length?undefined:deliverableRef;
-            let caveatsCheck = validateCaveatsArg(draft ? draft.caveats : a.caveats);
+            let caveatsCheck = deliveryCaveats(current, draft ? draft.caveats : a.caveats);
             const sessionRows = preSessionRows;
             const stepOutputs = (current.stepOutputs || []).filter((output: Obj) => output.session === current.workSession);
             const excludeAuto = stepOutputs.map((output: Obj) => output.ref);
@@ -6377,7 +6390,7 @@ export class Employee {
                 // discard attachments or upgrade an unverified conclusion.
                 if(a.caveats===undefined&&base.row.reportCaveats!==undefined){
                   if(Array.isArray(raw.caveats))throw Error("原稿仍有限制，请保留或明确提交更新后的 caveats；不要用空数组清除。");
-                  caveatsCheck=validateCaveatsArg(base.row.reportCaveats);
+                  caveatsCheck=deliveryCaveats(current,base.row.reportCaveats);
                   assert(caveatsCheck.ok,"原稿限制已变化，请重新明确提交");
                   execOpts!.hostDeliveryGate!.assertRepairMaterial([],caveatsCheck.caveats);
                 }
@@ -7660,7 +7673,7 @@ export class Employee {
               let files = boundCompleteFiles ?? revisionMaterial?.files ?? (draft ? draft.files : (stepFiles.length ? stepFiles : undefined));
               const collectedPreview = revisionMaterial?.preview ?? (draft ? draft.preview : preview);
               const revision=(draft?.revision ?? a.revision) as Obj|undefined;
-              const caveatsCheck = validateCaveatsArg(frozenRepair?.inheritedCaveats ?? (draft ? draft.caveats : a.caveats));
+              const caveatsCheck = deliveryCaveats(t, frozenRepair?.inheritedCaveats ?? (draft ? draft.caveats : a.caveats));
               const caveats = caveatsCheck.caveats;
               const caveatsError = caveatsCheck.ok ? "" : (caveatsCheck.error || "caveats 参数无效。");
               const pending = planUnresolved(t.plan);
@@ -7949,8 +7962,11 @@ export class Employee {
                 const previous=repair?.revision===revision ? repair : undefined;
                 const toolSeq=latestSubstantiveToolSeq(sessionRows,true);
                 const stale=previous && (previous.session===t.workSession ? toolSeq<=previous.toolSeq : !toolSeq);
-                if(deliveryQuality==="partial" || stale){
-                  const gaps=caveats?.length ? caveats.slice(0,6).map(x=>clip(formatUserFacingPhaseAuditStep(x),240)) :
+                const closed = rsiCloseoutLimits(t);
+                const disclosed = closed && !hasUnmetReview && !unresolvedPhaseAnomalies.length &&
+                  caveats?.length && closed.every(g=>caveats.includes(g)) && caveats.every(g=>closed.includes(g));
+                if(!disclosed && (deliveryQuality==="partial" || stale)){
+                  const gaps=caveats?.length ? caveats.map(x=>clip(formatUserFacingPhaseAuditStep(x),240)) :
                     previous?.gaps || ["仍有未核实的验收要求"];
                   this.clearRecovery(t);
                   stop=true;
@@ -7966,7 +7982,8 @@ export class Employee {
                   // A change in wording alone is neither progress nor a reason
                   // to loop. Preserve the blocker on this exact task.
                   t.status="waiting";t.nextCheckAt=0;
-                  t.waiting="复查后仍未完成验收。"+gaps.join("；")+"。请补充新的条件或调整目标后继续。";
+                  t.rsi.repair={revision,session:t.workSession,toolSeq,gaps};
+                  t.waiting=rsiBlockedQuestion(gaps) + rsiSkipHint;
                   delete t.waitingAssist;
                   this.note(s,t,"help","系统",t.waiting);
                   return {ok:false,code:"rsi_blocked",status:t.status,next:"保留当前工作，等待补充，不再重复尝试。"};
@@ -10037,6 +10054,26 @@ export class Employee {
                 t.status="queued";t.nextCheckAt=0;
                 this.note(s,t,"answer",owner.name||"用户",CONTINUE_DRAFT);
                 chatReply={text:CONTINUE_DRAFT,taskId:t.id,noticeId,question};
+                break;
+              }
+              // Only the direct owner's reply to this exact blocked repair can
+              // end its retries. It changes neither the plan nor the work grant.
+              const repair = t.rsi?.kind === "work" && t.rsi.repair;
+              if (repair && !paused && !decisionPrompt && !chosen && !t.waitingAssist && !t.group && !owner.token &&
+                  !!s.ownerId && audit?.actorId === s.ownerId && !audit.groupId &&
+                  (audit.source === "ui_control" || (audit.source === "model_chat" && audit.canStopReview)) &&
+                  t.workSession && repair.session === t.workSession && repair.revision === (t.revision || 0) &&
+                  (t.waiting === rsiBlockedQuestion(repair.gaps) || t.waiting === rsiBlockedQuestion(repair.gaps) + rsiSkipHint) &&
+                  skipRecheck.test(answerText)) {
+                repair.closeout = true;
+                this.clearRecovery(t);
+                clearTurnNudges(t);
+                t.answer = [reviewAnswer(t), "归属者已选择跳过本次补验，保留未验证项并按当前证据部分交付。"].filter(Boolean).join("\n");
+                t.waiting = "";
+                t.status = "queued";
+                t.nextCheckAt = 0;
+                this.note(s, t, "answer", owner.name || "用户", answerText);
+                chatReply = { text: answerText, taskId: t.id, noticeId, question };
                 break;
               }
               // An exact host closeout action is a retry, not a new requirement.

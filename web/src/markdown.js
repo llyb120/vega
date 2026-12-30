@@ -493,18 +493,68 @@ function tableRow(line) {
   if (cells.length) return cells.map((cell) => cell.trim());
 }
 
+// Some decision prompts contain a visually explicit comparison table but
+// omit the GFM header separator. Repair only the rendering grammar, never
+// the question text: require a full block of outer-pipe rows, a nonempty
+// header, >=2 columns, >=2 equally wide body rows. No pipe commands,
+// inconsistent rows or escaped closing delimiter qualify. Start only at
+// the block boundary, so a malformed row cannot turn the suffix into a table.
+const pipeDecisionLine = line => /^[ \t]*\|/.test(line || "");
+const dividerCell = cell => /^:?-+:?$/.test(cell);
+function explicitDecisionRow(line) {
+  if (!/^ {0,3}\|/.test(line)) return;
+  const value = line.trimEnd();
+  if (!value.endsWith("|")) return;
+  let slash = 0;
+  for (let i = value.length - 2; value[i] === "\\"; i--) slash++;
+  if (slash % 2) return;
+  // Raw pipes inside a code span are not valid table separators. GFM
+  // escaped pipes remain handled by the existing tableRow parser.
+  let codeTicks = 0;
+  for(let i=0;i<value.length;i++){
+    if(value[i]==="\\"&&["\\","|","`"].includes(value[i+1])){i++;continue;}
+    if(value[i]==="`"){
+      let n=1;while(value[i+n]==="`")n++;
+      if(!codeTicks)codeTicks=n;else if(codeTicks===n)codeTicks=0;
+      i+=n-1;
+    }else if(codeTicks&&value[i]==="|")return;
+  }
+  if(codeTicks)return;
+  return tableRow(line);
+}
+// Both decision rendering and its streaming block splitter use the same
+// fence character/length. A triple-backtick sample cannot close an outer
+// four-backtick code fence and accidentally expose its literal pipe rows.
+function decisionFence(line) {
+  const m=line.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
+  if(!m)return;
+  return {language:m[2].trim(),close:new RegExp("^[ \t]*"+m[1][0]+"{"+m[1].length+",}[ \t]*$")};
+}
+function decisionTableEnd(lines,index) {
+  if(index>0&&pipeDecisionLine(lines[index-1]))return;
+  const header=explicitDecisionRow(lines[index]);
+  if(!header||header.length<2||header.some(cell=>!cell)||header.every(dividerCell))return;
+  let end=index+1;
+  while(end<lines.length&&pipeDecisionLine(lines[end])){
+    const cells=explicitDecisionRow(lines[end]);
+    if(!cells||cells.length!==header.length||cells.every(dividerCell))return;
+    end++;
+  }
+  return end-index>=3?end:undefined;
+}
+
 /**
  * Split streaming Markdown into immutable closed prefix blocks and an active tail block.
  * Every boundary matches renderBlocks() flush points (closed fenced code blocks or blank lines outside fences)
  * so settled prefix DOM nodes stay mounted while only the active tail updates.
  */
-export function splitStreamingMarkdown(text) {
+export function splitStreamingMarkdown(text, decisionTables=false) {
   const normalized = String(text || "").replace(/\r\n?/g, "\n");
   if (!normalized) return { settled: [], tail: "" };
   const lines = normalized.split("\n");
   const settled = [];
   let blockStart = 0;
-  let inFence = false;
+  let inFence = false, closingFence;
 
   const pushChunk = (start, end) => {
     if (end <= start) return;
@@ -518,7 +568,9 @@ export function splitStreamingMarkdown(text) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (!inFence) {
-      if (/^\s*```/.test(line)) {
+      const fence=decisionTables?decisionFence(line):undefined;
+      if (decisionTables?Boolean(fence):/^\s*```/.test(line)) {
+        closingFence=fence?.close??/^\s*```/;
         if (i < lines.length - 1) {
           pushChunk(blockStart, i);
           blockStart = i;
@@ -530,7 +582,7 @@ export function splitStreamingMarkdown(text) {
         pushChunk(blockStart, i);
         blockStart = i + 1;
       }
-    } else if (/^\s*```/.test(line) && i < lines.length - 1) {
+    } else if (closingFence.test(line) && i < lines.length - 1) {
       inFence = false;
       pushChunk(blockStart, i + 1);
       blockStart = i + 1;
@@ -549,11 +601,12 @@ export function renderMarkdown(text, options = {}) {
   const base = options.archiveBase || "";
   const debug = Boolean(options.debug);
   const report = Boolean(options.report);
+  const decisionTables = Boolean(options.decisionTables);
   const sig = typeof options.mentionSig === "string" ? options.mentionSig : mentionSignature(options.mentions);
   const useCache = !options.readingMarks && !options.streaming && str.length <= MAX_MARKDOWN_CACHE_CHARS;
   const media=safeVerificationAssets(options.verificationMedia);
   const mediaSig=verificationAssetSignature(media);
-  const cacheKey = useCache ? `${report ? "1" : "0"}|${debug ? "1" : "0"}|${sig.length}:${sig}|${base.length}:${base}|${mediaSig.length}:${mediaSig}|${str}` : "";
+  const cacheKey = useCache ? `${report ? "1" : "0"}|${debug ? "1" : "0"}|${decisionTables ? "1" : "0"}|${sig.length}:${sig}|${base.length}:${base}|${mediaSig.length}:${mediaSig}|${str}` : "";
 
   if (useCache) {
     const hit = markdownCache.get(cacheKey);
@@ -570,7 +623,7 @@ export function renderMarkdown(text, options = {}) {
   verificationAssets=new Map(media.map(a=>[a.sourceUrl,a]));
   let result;
   try {
-    result = renderBlocks(str, report, report ? options.readingMarks : undefined, options.staticReferences === true);
+    result = renderBlocks(str, report, report ? options.readingMarks : undefined, options.staticReferences === true, undefined, undefined, decisionTables, decisionTables && !options.streaming);
   } finally {
     mentionPattern = undefined;
     mentionIds = undefined;
@@ -893,7 +946,7 @@ function marker(item,staticRefs) {
   if(staticRefs)return nums.length?'<sup>'+(flag||"")+nums.map(n=>'<a href="#vega-ref-'+n+'">['+n+']</a>').join("")+'</sup>':'<small>（待核对）</small>';
   return '<button type="button" class="report-note '+(flag?"report-note-label":"")+'" data-report-note="'+item.idx+'" aria-haspopup="dialog" aria-label="'+(flag||"查看依据 "+nums.join("、"))+'">'+visible+'</button>';
 }
-function renderBlocks(text, report, marks, staticRefs=false, plainListRow, publicationUnit) {
+function renderBlocks(text, report, marks, staticRefs=false, plainListRow, publicationUnit, decisionTables=false, inferDecisionTables=false) {
   const inline = value => renderInline(value, { report });
   const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n"),
     html = [],
@@ -931,11 +984,13 @@ function renderBlocks(text, report, marks, staticRefs=false, plainListRow, publi
   };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (/^\s*```/.test(line)) {
+    const fence=decisionTables?decisionFence(line):undefined;
+    if (decisionTables?Boolean(fence):/^\s*```/.test(line)) {
       flush();
-      const language = line.trim().slice(3).trim(),
+      const language = fence?fence.language:line.trim().slice(3).trim(),
         body = [];
-      while (i + 1 < lines.length && !/^\s*```/.test(lines[++i]))
+      const closes=fence?.close??/^\s*```/;
+      while (i + 1 < lines.length && !closes.test(lines[++i]))
         body.push(lines[i]);
       const code = body.join("\n");
       codes.push(code);
@@ -1010,26 +1065,26 @@ function renderBlocks(text, report, marks, staticRefs=false, plainListRow, publi
     }
     const header = tableRow(line),
       divider = header && tableRow(lines[i + 1] || "");
-    if (
-      header && divider?.length === header.length &&
-      divider.every((cell) => /^:?-+:?$/.test(cell))
-    ) {
+    const standard=header&&divider?.length===header.length&&divider.every(dividerCell);
+    const inferredEnd=!standard&&inferDecisionTables&&!listStack.length&&!quote.length?decisionTableEnd(lines,i):undefined;
+    if (standard||inferredEnd!==undefined) {
       flush();
-      const align = divider.map((cell) => {
+      const tableReport=report&&!decisionTables;
+      const align = (standard?divider:header.map(()=>"")).map((cell) => {
         if (cell.endsWith(":")) return cell.startsWith(":") ? "center" : "right";
         return cell.startsWith(":") ? "left" : "";
       });
       // Only plain, short headings can act as labels in the narrow layout.
-      const stack = report && header.length >= 3 && header.length <= 6 &&
+      const stack = tableReport && header.length >= 3 && header.length <= 6 &&
         header.every(value => value.length && value.length <= 24 && !/[`*~\[\]<>]/.test(value));
       const styles = align.map(value => value ? ` style="text-align:${value}"` : "");
       const headings = header.map((value, column) =>
-        `<th scope="col"${styles[column]}>${renderInline(value, { report, cell: true })}</th>`);
+        `<th scope="col"${styles[column]}>${renderInline(value, { report:tableReport, cell: true })}</th>`);
       const attributes = header.map((value, column) =>
         styles[column] + (stack ? ` data-label="${escape(value)}"` : ""));
       const body = [], publicationRows=publicationUnit?[]:undefined;
-      i++;
-      while (i + 1 < lines.length) {
+      if(standard)i++;
+      while (i + 1 < (inferredEnd??lines.length)) {
         if (/^\s{0,3}(?:```|#{1,6}\s|>|[-*+]\s|\d+[.)]\s)/.test(lines[i + 1])) break;
         const cells = tableRow(lines[i + 1]);
         if (!cells) break;
@@ -1045,11 +1100,11 @@ function renderBlocks(text, report, marks, staticRefs=false, plainListRow, publi
           if(pieces.length&&!pieces.at(-1)?.value.trim())pieces.pop();
           if(pieces.length===cells.length)cellNote=col=>pieces[col]?noteAt(pieces[col].at):"";
         }
-        body.push(renderTableRow(cells, attributes, report,cellNote));
+        body.push(renderTableRow(cells, attributes, tableReport,cellNote));
         i++;
       }
       if(publicationUnit)publicationUnit({kind:"table",header,rows:publicationRows});
-      const classes = "markdown-table" + (report ? " report-table" : "") + (stack ? " can-stack" : "");
+      const classes = "markdown-table" + (tableReport ? " report-table" : "") + (stack ? " can-stack" : "");
       html.push(`<div class="${classes}" role="region" aria-label="表格" tabindex="0"><table><thead><tr>${headings.join("")}</tr></thead><tbody>${body.join("")}</tbody></table></div>`);
       continue;
     }

@@ -38,3 +38,16 @@ test("keep complete compact answers and choice context ahead of diagnostics", ()
   assert.equal(details.details, longList);
   assert.equal(details.lead, lead);
 });
+
+test("an actual decision comparison retains the complete source, while ordinary compact replies still fold", () => {
+  const body = ["请选择适合的方案。", "", "| 指标 | A | B |", "| "+ "记录甲".repeat(30)+" | 一 | 二 |", "| "+"记录乙".repeat(30)+" | 三 | 四 |", "", "请选择一项继续。"].join("\n");
+  const notice = "**需要你处理**\n\n"+body;
+  const mode = { waiting:true, hasChoices:true };
+  assert(taskReplyParts(notice, mode).details.includes("| 指标"));
+  assert.deepEqual(taskReplyParts(notice,{...mode,decisionTables:true,preserveComparison:true}),{lead:body,details:"",tail:""});
+  assert.deepEqual(taskReplyParts(notice,{...mode,decisionTables:true}),taskReplyParts(notice,mode),"no actual comparison bypasses normal compact rendering");
+  const fenced = "````md\n```\n\n| A | B |\n| 1 | 2 |\n| 3 | 4 |\n```\n````";
+  const question = "**需要你处理**\n\n请选择适合的方案。\n\n"+fenced+"\n\n"+"更多说明。".repeat(30)+"\n\n请选择。";
+  const split = taskReplyParts(question,{...mode,decisionTables:true});
+  assert(split.details.includes(fenced),"the compact path retains the outer fence and its entire sample");
+});

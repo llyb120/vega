@@ -492,6 +492,11 @@ test("real App matter workspace shows published revisions and active intentions 
   unreadCases[key]={bot:b,worker:w,task:id};
  }
  const unreadBots=Object.fromEntries(Object.entries(unreadCases).map(([k,v])=>[k,v.bot.id]));
+ const ownerDecisionQuestion=["OWNER_CONCRETE_INPUT_ONLY","",
+  "| 指标 | "+Array.from({length:12},(_,i)=>"样例 "+(i+1)).join(" | ")+" |",
+  "| 记录甲 | "+Array.from({length:12},(_,i)=>String(i+1)).join(" | ")+" |",
+  "| 记录乙 | "+Array.from({length:12},(_,i)=>String(i+11)).join(" | ")+" |",
+  "", "请选择一项继续。"].join("\n");
  const attentionCases:Record<string,{bot:string;owner:string;ownerSecond:string;member:string;running:string;quiet:string;worker:typeof employee;ownerTask:string;ownerSecondTask:string;memberTask:string}>={};
  if(!process.env.VEGA_MATTER_SCENARIOS||process.env.VEGA_MATTER_SCENARIOS.includes("matter-attention")){
   const {botDialog}=await import("../server/core/bot-sharing");
@@ -502,7 +507,7 @@ test("real App matter workspace shows published revisions and active intentions 
    const create=async(actor:any,dialog:any,title:string,status:string)=>{
     const row=await store.append(dialog.id,{role:"user",actorId:actor.id,text:title});
     const id=String((await w.execute("",{action:"add",kind:"todo",title,text:title},undefined,undefined,[],undefined,{origin:"model_chat",actorId:actor.id,sessionId:dialog.id,dmSource:{session:dialog.id,seq:row.seq!},matterContext:{session:dialog.id,seq:row.seq!}})).value.id);
-    await w.updateTask(id,t=>{t.status=status;if(status==="waiting"){t.waiting="OWNER_CONCRETE_INPUT_ONLY";t.waitingAssist={options:[{label:"使用本地测试",value:"local"}],allowCustom:false};}if(status==="approval")t.approval="MEMBER_CONCRETE_APPROVAL_ONLY";});
+    await w.updateTask(id,t=>{t.status=status;if(status==="waiting"){t.waiting=ownerDecisionQuestion;t.waitingAssist={options:[{label:"使用本地测试",value:"local"}],allowCustom:false};}if(status==="approval")t.approval="MEMBER_CONCRETE_APPROVAL_ONLY";});
     const saved=(await w.findTask(id))!;
     if(status==="waiting"||status==="approval"){
      const {taskNoticeId}=await import("../server/core/task-notice-id");
@@ -557,7 +562,7 @@ test("real App matter workspace shows published revisions and active intentions 
   const lookup=async(id:string)=>(await agent.findTask(id))!.matterId;
   overview={bot:b.id,works,worksMatter:await lookup(works),waiting,waitingMatter:await lookup(waiting),waitingTwo,waitingTwoMatter:await lookup(waitingTwo),failed,failedMatter:await lookup(failed)};
  }
- const fixture={noteTasks,noteMatters,overview,naturalControlBots,correctionBot:correctionBot.id,correctionTasks,compactBot:compactBot.id,compactRoot:compactRoot.id,compactSession:compactSession.id,directSession:legacySession.id,densityLongTitle,attentionBots,unreadBots,sideBot:sideBot.id,sideTask,sideMatter,activeOrderBot:activeOrderBot.id,orderRoot,orderChild,orderMatter,orderWaitingMatter,longActualTag,removedMatter,removedArtifact,removedOpened,removedRecheck,revisionBot:revisionBot.id,revisionTask,revisionMatter,revisionBodies,revisionIds,revisionSession:revisionSession.id,revisionLiveNote,revisionLiveLog,unpublishedTask,unpublishedMatter,unpublishedText,intentBot:intentBot.id,intentA,intentB,intentMatter,responsiveBot:responsiveBot.id,responsiveMatterA,responsiveMatterB,responsiveA,responsiveB,responsiveNote:"谢谢，只讨论乙事项，不执行。",dotMatter,dotRoot,dotChild,dotNote:"谢谢，先讨论，不执行。",clarification,longTitle,rsiBot:rsiBot.id,rsiScan:rsiScan.id,rsiMatter:rsiPlan.matterId,nativeRenewBot:nativeRenewBot.id,nativeRenewMatter,nativeCadenceBots,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,legacyV1:oldV1.version.id,legacyV2:oldV2.version.id,legacyReport:legacyReport.id,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
+ const fixture={ownerDecisionQuestion,noteTasks,noteMatters,overview,naturalControlBots,correctionBot:correctionBot.id,correctionTasks,compactBot:compactBot.id,compactRoot:compactRoot.id,compactSession:compactSession.id,directSession:legacySession.id,densityLongTitle,attentionBots,unreadBots,sideBot:sideBot.id,sideTask,sideMatter,activeOrderBot:activeOrderBot.id,orderRoot,orderChild,orderMatter,orderWaitingMatter,longActualTag,removedMatter,removedArtifact,removedOpened,removedRecheck,revisionBot:revisionBot.id,revisionTask,revisionMatter,revisionBodies,revisionIds,revisionSession:revisionSession.id,revisionLiveNote,revisionLiveLog,unpublishedTask,unpublishedMatter,unpublishedText,intentBot:intentBot.id,intentA,intentB,intentMatter,responsiveBot:responsiveBot.id,responsiveMatterA,responsiveMatterB,responsiveA,responsiveB,responsiveNote:"谢谢，只讨论乙事项，不执行。",dotMatter,dotRoot,dotChild,dotNote:"谢谢，先讨论，不执行。",clarification,longTitle,rsiBot:rsiBot.id,rsiScan:rsiScan.id,rsiMatter:rsiPlan.matterId,nativeRenewBot:nativeRenewBot.id,nativeRenewMatter,nativeCadenceBots,emptyBot:emptyBot.id,pagedBot:pagedBot.id,botId:bot.id,currentTask,waiting,matterId,otherActiveMatter:(await employee.findTask(activeOther))!.matterId,otherMatter,legacyId,legacyGoal,legacyV1:oldV1.version.id,legacyV2:oldV2.version.id,legacyReport:legacyReport.id,mixedGoal,mixedUpdated,currentGoal,rootGoal,otherGoal,oldGoal,pendingQuestion,privateMarker,password};
  let reopened="",firstTask="",afterLegacyMaterialization:typeof before|undefined;
  let attachedPrevious="";
  transition=async step=>{

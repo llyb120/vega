@@ -203,6 +203,17 @@ test("Docker image builds Linux-native artifacts, uses a restricted identity lau
   assert.equal(policy.DownloadDirectory, undefined, "a machine-wide directory would override per-profile private paths");
 });
 
+test("Docker context makes an exact exception for tracked credential policy code only", () => {
+  const patterns = readFileSync(".dockerignore", "utf8").split(/\r?\n/).filter(line => line && !line.startsWith("#"));
+  const deny = patterns.lastIndexOf("**/credentials.*");
+  assert(deny >= 0);
+  assert.deepEqual(patterns.slice(deny + 1), ["!server/core/credentials.ts"]);
+  // Keep every other sensitive extension/filename rule ahead of that single exact exception.
+  for (const pattern of ["**/.env", "**/.env.*", "**/*.db", "**/*.db-wal", "**/*.db-shm", "**/*.key", "**/*.pem"]) {
+    assert(patterns.includes(pattern), `Missing credential exclusion: ${pattern}`);
+  }
+});
+
 test("Docker runtime provides target-platform Go and Python 3 on the isolated task PATH", () => {
   const paths = tenantEnvironment({ home: "/private/home", name: "vega_u10001", tmp: "/private/tmp" }).PATH.split(":");
   assert(paths.includes("/private/home/.local/bin"));
