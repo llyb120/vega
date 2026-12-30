@@ -472,18 +472,20 @@ func runCommand(parent context.Context, req execReq) map[string]any {
 }
 
 type fileReq struct {
-	Op           string     `json:"op"`
-	Cwd          string     `json:"cwd"`
-	Path         string     `json:"path"`
-	Content      string     `json:"content"`
-	ExpectedHash string     `json:"expectedHash"`
-	Edits        []fileEdit `json:"edits"`
-	Pattern      string     `json:"pattern"`
-	Glob         string     `json:"glob"`
-	Regex        bool       `json:"regex"`
-	IgnoreCase   bool       `json:"ignoreCase"`
-	Context      int        `json:"context"`
-	MaxResults   int        `json:"maxResults"`
+	Op            string     `json:"op"`
+	Cwd           string     `json:"cwd"`
+	Path          string     `json:"path"`
+	Content       string     `json:"content"`
+	ExpectedHash  string     `json:"expectedHash"`
+	Edits         []fileEdit `json:"edits"`
+	Pattern       string     `json:"pattern"`
+	Glob          string     `json:"glob"`
+	Regex         bool       `json:"regex"`
+	IgnoreCase    bool       `json:"ignoreCase"`
+	Context       int        `json:"context"`
+	MaxResults    int        `json:"maxResults"`
+	RecordCatalog bool       `json:"recordCatalog"`
+	MaxBytes      int        `json:"maxBytes"`
 }
 type fileEdit struct {
 	OldText string `json:"oldText"`
@@ -513,6 +515,44 @@ func fileOperation(req fileReq) map[string]any {
 	case "list":
 		return listWorkspace(path)
 	case "upload", "read_workspace":
+		if req.Op == "read_workspace" && req.MaxBytes < 0 {
+			return failure("Invalid workspace byte budget")
+		}
+		// Optional Polaris read: use the already selected root as the actual
+		// filesystem capability, and reject escape lexically before target I/O.
+		if req.Op == "read_workspace" && req.MaxBytes > 0 {
+			root, err := filepath.Abs(req.Cwd)
+			if err != nil {
+				return failure(err.Error())
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				return failure("File outside selected workspace")
+			}
+			workspace, err := os.OpenRoot(root)
+			if err != nil {
+				return failure(err.Error())
+			}
+			defer workspace.Close()
+			st, err := workspace.Lstat(rel)
+			if err != nil || !st.Mode().IsRegular() || req.MaxBytes > 2<<20 || st.Size() > int64(req.MaxBytes) {
+				return failure("Regular bounded workspace file required")
+			}
+			f, err := workspace.Open(rel)
+			if err != nil {
+				return failure(err.Error())
+			}
+			defer f.Close()
+			live, err := f.Stat()
+			if err != nil || !live.Mode().IsRegular() || !os.SameFile(st, live) {
+				return failure("Workspace file changed")
+			}
+			data, err := io.ReadAll(io.LimitReader(f, int64(req.MaxBytes)+1))
+			if err != nil || len(data) > req.MaxBytes {
+				return failure("Workspace file exceeds byte budget")
+			}
+			return map[string]any{"path": path, "content": base64.StdEncoding.EncodeToString(data)}
+		}
 		var workspace *os.Root
 		if req.Op == "read_workspace" {
 			workspace, err = os.OpenRoot(req.Cwd)
@@ -601,7 +641,7 @@ func fileOperation(req fileReq) map[string]any {
 	case "edit":
 		return editFile(path, req.Edits)
 	case "glob":
-		return globFiles(path, req.Pattern, req.MaxResults)
+		return globFiles(path, req.Pattern, req.MaxResults, req.RecordCatalog)
 	case "grep":
 		return grepFiles(path, req.Pattern, req.Glob, req.Regex, req.IgnoreCase, req.Context, req.MaxResults)
 	}

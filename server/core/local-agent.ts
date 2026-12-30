@@ -609,11 +609,14 @@ export async function localShellYieldNow(hub: LocalAgents, agent: Agent, jobId: 
   const clamped = Math.max(50, Math.min(600_000, Math.round(graceMs)));
   return await hub.request(agent, "exec_yield_now", { jobId, graceMs: clamped }, signal);
 }
-export async function localRead(hub: LocalAgents, agent: Agent, cwd: string, path: string, signal: AbortSignal, workspaceOnly = false) {
-  const r = await hub.request(agent, "file", { op: workspaceOnly ? "read_workspace" : "read", cwd, path }, signal);
+export async function localRead(hub: LocalAgents, agent: Agent, cwd: string, path: string, signal: AbortSignal, workspaceOnly = false, maxBytes?:number) {
+  const r = await hub.request(agent, "file", { op: workspaceOnly ? "read_workspace" : "read", cwd, path,...(workspaceOnly&&maxBytes!==undefined?{maxBytes}:{}) }, signal);
   assert(!r.error, workspaceOnly && r.error === "Unknown file operation" ? "客户端尚不支持安全读取工作区产物，请先升级客户端" : r.error);
   assert(typeof r.path === "string" && typeof r.content === "string" && r.content.length <= Math.ceil((32 << 20) / 3) * 4, "Invalid local file result");
-  return { path: r.path as string, data: Buffer.from(r.content, "base64") };
+  if(workspaceOnly&&maxBytes!==undefined)assert(r.content.length<=Math.ceil(maxBytes/3)*4,"Local dependency response exceeds budget");
+  const data=Buffer.from(r.content,"base64");
+  if(workspaceOnly&&maxBytes!==undefined)assert(data.length<=maxBytes,"Local dependency response exceeds budget");
+  return {path:r.path as string,data};
 }
 export async function localWrite(hub: LocalAgents, agent: Agent, cwd: string, a: Obj, signal: AbortSignal) {
   assert(typeof a.path === "string" && a.path && typeof a.content === "string", "path/content required");

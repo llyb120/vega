@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 var defaultIgnoreDirs = map[string]bool{
@@ -108,7 +109,18 @@ func rgExcludeFlags() []string {
 	return args
 }
 
-func globFiles(root, pattern string, maxResults int) map[string]any {
+// A catalog proof needs to know whether native rg emitted any diagnostic,
+// without buffering unbounded stderr or changing normal glob behavior.
+type observedOutput struct{ seen bool }
+
+func (o *observedOutput) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		o.seen = true
+	}
+	return len(p), nil
+}
+
+func globFiles(root, pattern string, maxResults int, recordCatalog ...bool) map[string]any {
 	if maxResults <= 0 {
 		maxResults = 200
 	}
@@ -126,13 +138,21 @@ func globFiles(root, pattern string, maxResults int) map[string]any {
 	if rgPath, err := exec.LookPath("rg"); err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
+		wantCatalog := len(recordCatalog) > 0 && recordCatalog[0]
 		args := append([]string{"--files", "--color=never"}, rgExcludeFlags()...)
+		if wantCatalog {
+			args = append(args, "--null")
+		}
 		if strings.TrimSpace(pattern) != "" {
 			args = append(args, "--glob", strings.TrimSpace(pattern))
 		}
 		args = append(args, root)
 		cmd := exec.CommandContext(ctx, rgPath, args...)
 		configureCommand(cmd)
+		var stderr observedOutput
+		if wantCatalog {
+			cmd.Stderr = &stderr
+		}
 		out, runErr := cmd.Output()
 		exitOK := runErr == nil
 		if exitErr, ok := runErr.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
@@ -140,24 +160,69 @@ func globFiles(root, pattern string, maxResults int) map[string]any {
 		}
 		if exitOK {
 			var files []string
-			sc := bufio.NewScanner(bytes.NewReader(out))
-			sc.Buffer(make([]byte, 64*1024), 1024*1024)
-			for sc.Scan() {
-				line := strings.TrimSpace(sc.Text())
-				if line == "" {
-					continue
+			malformed := false
+			if wantCatalog {
+				if len(out) > 0 && out[len(out)-1] != 0 {
+					malformed = true
 				}
-				if !filepath.IsAbs(line) {
-					line = filepath.Join(root, line)
+				entries := bytes.Split(out, []byte{0})
+				// The final empty entry is the NUL terminator. An unfinished
+				// last entry is discarded; no newline may synthesize a path.
+				entries = entries[:len(entries)-1]
+				for _, entry := range entries {
+					line := string(entry)
+					if line == "" || !utf8.Valid(entry) || strings.TrimSpace(line) != line || strings.ContainsAny(line, "\r\n") {
+						malformed = true
+						continue
+					}
+					if !filepath.IsAbs(line) {
+						line = filepath.Join(root, line)
+					}
+					rel, err := filepath.Rel(root, filepath.Clean(line))
+					if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+						malformed = true
+						continue
+					}
+					files = append(files, line)
 				}
-				files = append(files, line)
+			} else {
+				sc := bufio.NewScanner(bytes.NewReader(out))
+				sc.Buffer(make([]byte, 64*1024), 1024*1024)
+				for sc.Scan() {
+					line := strings.TrimSpace(sc.Text())
+					if line == "" {
+						continue
+					}
+					if !filepath.IsAbs(line) {
+						line = filepath.Join(root, line)
+					}
+					files = append(files, line)
+				}
 			}
 			sort.Strings(files)
-			truncated := len(files) > maxResults
-			if truncated {
+			var nativeCatalog []string
+			if wantCatalog && !malformed && !stderr.seen && len(files) <= 4000 && len(out) < 4<<20 {
+				unique := true
+				for i := 1; i < len(files); i++ {
+					if files[i] == files[i-1] {
+						unique = false
+						break
+					}
+				}
+				if unique {
+					nativeCatalog = files
+				}
+			}
+			truncated := malformed || len(files) > maxResults
+			if len(files) > maxResults {
 				files = files[:maxResults]
 			}
-			return map[string]any{"root": root, "files": files, "total": len(files), "truncated": truncated}
+			result := map[string]any{"root": root, "files": files, "total": len(files), "truncated": truncated}
+			if nativeCatalog != nil {
+				result["nativeCatalog"] = nativeCatalog
+				result["nativeCatalogProtocol"] = "rg-nul-v1"
+			}
+			return result
 		}
 	}
 
@@ -212,9 +277,13 @@ func globFiles(root, pattern string, maxResults int) map[string]any {
 type rgJSONEvent struct {
 	Type string `json:"type"`
 	Data struct {
-		Path       struct{ Text string `json:"text"` } `json:"path"`
-		Lines      struct{ Text string `json:"text"` } `json:"lines"`
-		LineNumber int                                 `json:"line_number"`
+		Path struct {
+			Text string `json:"text"`
+		} `json:"path"`
+		Lines struct {
+			Text string `json:"text"`
+		} `json:"lines"`
+		LineNumber int `json:"line_number"`
 	} `json:"data"`
 }
 
