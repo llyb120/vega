@@ -346,10 +346,10 @@ export class RequestMeter {
     if (this.active) this.active.outputLengthDiagnostic = diagnostic;
     return diagnostic;
   }
-  observeError(bytes: Buffer) {
+  observeError(bytes: Buffer, safeSummary?: string) {
     if (!this.active) return;
     const rawText = bytes.toString("utf8");
-    const summary = sanitizeUsageErrorSummary(formatErrorBodySummary(rawText), this.model.apiKey);
+    const summary = sanitizeUsageErrorSummary(safeSummary ?? formatErrorBodySummary(rawText), this.model.apiKey);
     if (summary) this.active.errorSummary = summary;
     let data;
     try { data = JSON.parse(rawText); } catch { return; }
