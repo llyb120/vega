@@ -124,6 +124,9 @@ test("task chat asks for a decision first and keeps evidence in the report", () 
   assert.match(question, /第一句直接问.*options.*fields.*任务记录/);
   assert.match(summary, /第一句直接回答.*限制.*正文或 evidence/);
   assert.ok(EMPLOYEE_TASK_RULES.includes(question));
+  const complete = employeeTools(task).find(tool => tool.name === "task_complete")!;
+  assert.match(complete.description, /尚未收到答复.*task_ask_user.*不能.*nextAction/);
+  assert.match(EMPLOYEE_TASK_RULES, /等其选择后继续.*task_ask_user 挂起/);
   assert.match(EMPLOYEE_TASK_RULES, /首段写能独立读懂的结论/);
   assert.match(schemaOf("task_request_approval", task).properties.request.description, /对象.*范围.*风险/);
 });

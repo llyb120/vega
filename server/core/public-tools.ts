@@ -22,8 +22,8 @@ const revisionSpec = () => obj({
   reason: str("有意删图、删章、缩短正文、移除附件或整体重写的原因",{minLength:1,maxLength:1200}),
 },["base"],"修订单份产物：优先精确编辑 old/new，其余正文及归档附件仍保留。整体替换允许说明删减理由后提交。");
 const revisionReadSpec = () => obj({base:str("分页时沿用首次返回的精确基线",{minLength:1,maxLength:128}),offset:int("Unicode 字符偏移",{minimum:0})},[]);
-export const TASK_QUESTION_RULE = "第一句直接问用户需要决定或补充什么，再用一句话说明原因、推荐方案和影响。选项放 options，多个问题放 fields，不在问题里重复。保留必要风险和前提，排查过程、接口回包、构建号和代码路径留在任务记录里。";
-export const TASK_SUMMARY_RULE = "第一句直接回答用户最关心的问题，说清结果或阻碍和影响判断的限制。简单查询一句话就够，复杂任务通常再补一两句。只加粗最关键的结果或数字。过程、技术明细和验证记录留在正文或 evidence。用户要求的内容和格式优先。";
+export const TASK_QUESTION_RULE = "第一句直接问需要用户决定或补充什么。用户还问了原因、进展等时，同段每个问题用一句话答全，保留上线范围、关键风险与未知项。选项放 options，多个问题放 fields。不要在 question 里重复选项或写排查报告，技术证据留在任务记录里。示例：“要恢复哪个版本？导出失败是因为模板过期。新模板已在测试站验证，尚未上线。”";
+export const TASK_SUMMARY_RULE = "第一句直接回答用户最关心的问题。简单查询一句话就够，多问则每问一句，保留影响判断的限制。默认用日常用语，不复述任务，不写自证过程。排障示例：“导出失败是因为模板过期。测试站已修好，正式站还没发布。” 用户问是否版本问题时直接给判断，构建号、提交哈希、字段名、代码路径只放正文或 evidence。用户明确要求的内容、格式和必交的分支名优先。";
 export const STEP_OUTPUT_RULE = "只有已有可独立使用的成果，或用户明确要求单独导出、或工作原则/任务明确要求产出步骤产物时，才填写 stepOutput；一旦某步骤明确要求产出阶段性成果（如调研报告、方案、测试用例等），须在该步骤完成时立即通过 stepOutput 输出（Markdown 图文报告填 stepOutput.text，勿仅落盘成 .md 等到 task_complete 才交；代码改动方案/改动计划作为阶段产物时，若当前会话启用了规划器 consult，须先取得规划器参与的有效方案后再输出，纯调研报告与纯测试用例不因此要求规划）。同一步骤需交付多份独立产物时，每份分别调用一次 task_progress 并填写各自的 stepOutput.label；更新已有产物时，沿用该产物的 stepOutput.label，先用 readStepOutput 取精确旧稿基线并优先传 revision.edits，只改动有变化内容（系统按独立时间轴保留历史版本），勿将多份独立产物或新旧版本拼接到同一份正文中。验证类产物须有具体结论和可核对的证据（交互验收优先提供关键操作视频，静态核对可用截图、实测数据或测试输出），不只说‘已验证’。续做记录、处理范围、分支状态和排查进度等过程信息默认只写 message，省略 stepOutput；无产物要求的步骤不逐步凑数。";
 
 /**
@@ -333,7 +333,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
         actionId: str("可选：运行时安全拦截（如 git_approval_required）返回的 actionId，用于精确绑定本次待审批的高危操作，1–64 字", { minLength: 1, maxLength: 64 }),
       }, ["request"]));
     out.push(tool("task_ask_user",
-      "遇到必须由用户提供的信息或处理的阻碍时提问并挂起，例如缺凭据、OTP、扫码或决策。若密码本无适用凭据且需要用户提供账号密码、API 密钥/多字段应用凭据或 SSH 私钥，优先使用 kind=\"credential\" 并填写 credential（按实际所需声明单字段或多字段，系统会弹出专用加密录入框自动存入用户密码本并让你通过 vault_get 取用，切勿让用户在普通回复框粘贴明文密码）。审批用 task_request_approval；等已提交作业或澄清用 task_wait 自动休眠并定时复查，不要仅因接口回执不含下游通知送达或已读证明，或复查数次尚无回复/作业仍在进行中，就中断等待。可附选项、表单、专用凭据录入、截图或设置入口。必须单独调用。",
+      "用户明确要求先问、等其选择后再继续时，即使排查已结束也用本工具提问并挂起，单个决策用 kind=choice 和 options。也用于缺凭据、OTP、扫码等必须由用户处理的阻碍。若密码本无适用凭据且需要用户提供账号密码、API 密钥/多字段应用凭据或 SSH 私钥，优先使用 kind=\"credential\" 并填写 credential（按实际所需声明单字段或多字段，系统会弹出专用加密录入框自动存入用户密码本并让你通过 vault_get 取用，切勿让用户在普通回复框粘贴明文密码）。审批用 task_request_approval；等已提交作业或澄清用 task_wait 自动休眠并定时复查，不要仅因接口回执不含下游通知送达或已读证明，或复查数次尚无回复/作业仍在进行中，就中断等待。可附选项、表单、专用凭据录入、截图或设置入口。必须单独调用。",
       {
         ...alignment,
         question: str(TASK_QUESTION_RULE, { minLength: 1, maxLength: 8000 }),
@@ -344,7 +344,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
           type: "array",
           minItems: 1,
           maxItems: 12,
-          description: "可选：给用户的候选选项（适用于决策、多选或常见处理方式）",
+          description: "可选：每项用短标签，description 只写关键差异和影响。推荐项设置 recommended=true，界面自动标注，勿在 label 重复写推荐。",
           items: obj({
             label: str("选项标题，1–120 字", { minLength: 1, maxLength: 120 }),
             value: str("可选：回传值，省略时使用 label，1–200 字", { minLength: 1, maxLength: 200 }),
@@ -439,7 +439,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
     if (!ctx.computer) {
       // Browser work uses browser_agent; isolated task_relay_computer is retired.
       out.push(tool("task_complete",
-        "交付并结束当前任务。核对实做回执和最新要求，有计划时须先核验计划。" +
+        "交付并结束当前任务。若用户要求先选方案再继续，尚未收到答复时必须用 task_ask_user 挂起，不能把提问写成 summary 或 nextAction 结束任务。核对实做回执和最新要求，有计划时须先核验计划。" +
         "仅可单独调用或跟在 task_progress / memory_propose 后同拍收尾。计划重写或有 cancelled 时必填 outlineReview；outline_review_incomplete 带 outlineReviewRetry 时只补缺项。evidence 写实际结果与验证证据；summary 是发到聊天的简短结论，详细报告另写正文。" +
         (ctx.novaVerification ? "" : "正文若有实际下一步，在 nextAction 单列最关键的后续行动；没有则省略。需要用户选择才能继续当前任务时调用 task_ask_user，需授权时走 task_request_approval，不能靠交付代替。") +
         "若有交付的代码分支，最终报告正文与 summary 均须明确写明交付分支名（多仓按仓库分别列出）。步骤产物不会自动算作最终正文；deliverableRefs 可省略（自动选用尚未作为步骤产物交出的最新较长正文，含本条正文），或填正文 assistant seq（工具回执取 textRef 值）；确实无单独正文时传 []（若已有未交出正文会退回确认一次）。已有报告改稿先 task_progress.readReport 分页读取，优先 revision.edits 修改局部；如需整体重新写正文则用 deliverableRefs 指向完整新版，检查删减是否符合用户要求。成功后立即结束本轮。",
@@ -459,7 +459,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
               evidence:str("可选：该回执的连续真实原文；与 ref 配对（短引）",{minLength:1,maxLength:FINAL_COVERAGE_EXCERPT_LIMIT}),
               requirementQuote:str("可选：新登记项对应实际派单/用户任务的原文短引；只登记已知范围，不是用户原话证明",{minLength:1,maxLength:1000}),
               outcome:str("可选：如已查仍不能确认或来源明确未披露，给出对应原文；不是判定",{enum:["observed","unconfirmed","not_disclosed"]})},["id"])}}),
-          ...(!ctx.novaVerification && { nextAction: str("可选：最值得让用户立即看到的下一步，通常不超过120字、单段（无需核算字数）。正文已有实际行动建议时须填入：谁做什么、推荐哪种做法及关键前提；无需后续则省略，不填“无”或泛泛的继续关注。除非用户明确要求查看内部过程，否则程序检查、覆盖率和证据过程不是用户的下一步；没有真实业务行动就省略。与本轮结论和正文一致，不虚构已安排执行的动作、承诺、选择、授权或凭据。需决定才能继续当前工作时先 task_ask_user，需授权时先 task_request_approval。不含固定标题；宿主会单列加粗下一步，不因普通篇幅截断或拒绝。", { minLength: 1, maxLength: DELIVERY_NEXT_ACTION_MAX }) }),
+          ...(!ctx.novaVerification && { nextAction: str("可选：只写一条交付后可执行的建议，不重复 summary，不在这里等用户做选择。正文已有实际行动建议时须填入：谁做什么、推荐哪种做法及关键前提；无需后续则省略，不填“无”或泛泛的继续关注。除非用户明确要求查看内部过程，否则程序检查、覆盖率和证据过程不是用户的下一步；没有真实业务行动就省略。与本轮结论和正文一致，不虚构已安排执行的动作、承诺、选择、授权或凭据。需决定才能继续当前工作时先 task_ask_user，需授权时先 task_request_approval。不含固定标题；宿主会单列加粗下一步，不因普通篇幅截断或拒绝。", { minLength: 1, maxLength: DELIVERY_NEXT_ACTION_MAX }) }),
           chainTitle: str("可选：整条任务链统一的需求名称（1–80 字），交付时可整体设定或微调并同步到该链全部节点", { minLength: 1, maxLength: 80 }),
           revision: revisionSpec(),
           ...(ctx.explicitReportBodyV1 && ctx.asyncCoordinator && !ctx.novaVerification && {reportBody:str("可选：需要独立报告时直接在本次提交完整的 Markdown 正文，无需另发消息或凑长度。与 deliverableRefs、revision.edits、outlineReviewRetry 互斥；不将核查说明当正文。",{minLength:1})}),

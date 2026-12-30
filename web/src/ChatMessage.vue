@@ -1016,7 +1016,7 @@ onBeforeUnmount(() => {
         </div>
         <UserMessage v-if="message.role === 'user' && message.text" :text="message.displayText || message.text" />
         <div v-else-if="isHistoryVersionCard && activeVersion" class="chat-version-card" :data-version-id="activeVersion.id" :data-version-number="activeVersion.number">
-          <div class="chat-vh-bar">
+          <div v-if="!requirementCard || !replyMode.waiting || versionEntries.length > 1" class="chat-vh-bar">
             <div class="chat-vh-meta">
               <strong class="chat-vh-title">第 {{ activeVersion.number }} 版 · {{ activeVersionKind }}</strong>
               <span

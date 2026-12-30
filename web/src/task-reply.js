@@ -9,11 +9,21 @@ const nextStep = /^\*\*(?:下一步\*\*：|有 \d+ 项待你确认)/;
 // different revision for a "better" answer. Only the chat presentation folds.
 export function taskReplyParts(text, { terminal, partial, waiting, resolved, hasChoices }) {
   const heading = waiting && text.match(attentionHeading)?.[0];
-  const body = heading && resolved ? text.slice(heading.length) : text;
+  // A bound assist card already signals the pending decision.
+  const hideHeading = heading && (resolved || hasChoices);
+  const body = hideHeading ? text.slice(heading.length) : text;
   const open = { lead: body, details: "", tail: "" };
   if ((!terminal && !waiting) || body.length <= minReplyLength) return open;
 
-  const prefix = heading && !resolved ? heading : "";
+  // A bound choice can arrive as a single paragraph with the explanation
+  // immediately after the question. Split only a plain, complete question.
+  if (hasChoices && !resolved) {
+    const question = /^([\p{L}\p{N} ，、。：“”‘’（）()\-]{1,100}？)([\s\S]+)$/u.exec(body);
+    if (question && question[2].trim() && !/[？?]/.test(question[2]))
+      return { lead: question[1], details: question[2].trim(), tail: "" };
+  }
+
+  const prefix = heading && !hideHeading ? heading : "";
   const { settled, tail } = splitStreamingMarkdown(body.slice(prefix.length));
   const blocks = [...settled, tail].filter(block => block.trim());
   const first = blocks[0];
