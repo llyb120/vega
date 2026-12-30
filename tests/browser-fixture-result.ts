@@ -119,10 +119,16 @@ export async function browserFixtureResult(
             pressedTabs.add(result);
             for(const type of ["rawKeyDown","keyUp"])await call("Input.dispatchKeyEvent",{type,key:"Tab",code:"Tab",windowsVirtualKeyCode:9},sessionId);
           }
-        } else if(opts.allowFixtureKey&&typeof result==="string"&&/^press-key:(ArrowLeft|ArrowRight|Home|End):[a-z0-9-]+$/.test(result)){
+        } else if(opts.allowFixtureKey&&typeof result==="string"&&/^press-key:(ArrowLeft|ArrowRight|Home|End|Enter):[a-z0-9-]+$/.test(result)){
           if(!pressedTabs.has(result)){pressedTabs.add(result);const key=result.split(":")[1],code=key;
-            const keys:Record<string,number>={ArrowLeft:37,ArrowRight:39,Home:36,End:35};
-            for(const type of ["rawKeyDown","keyUp"])await call("Input.dispatchKeyEvent",{type,key,code,windowsVirtualKeyCode:keys[key]},sessionId);
+            const keys:Record<string,number>={ArrowLeft:37,ArrowRight:39,Home:36,End:35,Enter:13};
+            // Enter's native button activation requires a keyDown character,
+            // unlike directional keys which are raw navigation. Keep the
+            // opt-in fixture protocol limited to these exact named keys.
+            if(key==="Enter"){
+              await call("Input.dispatchKeyEvent",{type:"keyDown",key,code,windowsVirtualKeyCode:13,nativeVirtualKeyCode:13,text:"\r",unmodifiedText:"\r"},sessionId);
+              await call("Input.dispatchKeyEvent",{type:"keyUp",key,code,windowsVirtualKeyCode:13,nativeVirtualKeyCode:13},sessionId);
+            }else for(const type of ["rawKeyDown","keyUp"])await call("Input.dispatchKeyEvent",{type,key,code,windowsVirtualKeyCode:keys[key]},sessionId);
           }
         } else if(opts.allowPopups&&opts.matterDiagnostics&&typeof result==="string"&&/^foreground-after-preview:[1-9]\d*$/.test(result)){
           // Restore focus to the actual opener, not an artificial timer or

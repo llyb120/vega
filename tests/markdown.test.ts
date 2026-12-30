@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { archiveURL, renderMarkdown, renderInline, filesArchiveBase } from "../web/src/markdown.js";
+import { archiveURL, renderMarkdown, renderInline, filesArchiveBase, splitStreamingMarkdown } from "../web/src/markdown.js";
 import {
   formatEvidenceMarkdown,
   formatSessionConclusionMarkdown,
@@ -348,6 +348,68 @@ test("chat markdown renders pipe tables with aligned headers, inline formatting 
   assert.equal((html.match(/<tr>/g) || []).length, 3);
   assert.match(html, /<\/tbody><\/table><\/div><p>表格后说明<\/p>$/);
   assert.deepEqual(codes, []);
+});
+
+
+test("only decision question Markdown recovers a clear complete outer-pipe comparison without a divider", () => {
+  const original=[
+    "请比较后选择。",
+    "| 指标 | 方案一 | 方案二 |",
+    "| **速度** | 8 | 9 |",
+    "| 样例\\|说明 | `x\\|y` | <img src=x onerror=alert(1)> |",
+    "请选择。",
+  ].join("\n");
+  const before=renderMarkdown(original);
+  assert(!before.html.includes("<table>"));
+  const result=renderMarkdown(original,{decisionTables:true,report:true});
+  assert.match(result.html,/<div class="markdown-table" role="region" aria-label="表格" tabindex="0"><table>/);
+  assert.match(result.html,/<th scope="col">指标<\/th><th scope="col">方案一<\/th><th scope="col">方案二<\/th>/);
+  assert.match(result.html,/<td><strong>速度<\/strong><\/td><td>8<\/td><td>9<\/td>/);
+  assert.match(result.html,/样例\|说明/);
+  assert.match(result.html,/<code>x\|y<\/code>/);
+  assert.match(result.html,/&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert(!result.html.includes("<img"));
+  assert.match(result.html,/<\/tbody><\/table><\/div><p>请选择。<\/p>$/);
+  assert(!result.html.includes("report-table")&&!result.html.includes("can-stack"));
+  assert.equal(renderMarkdown(original),before,"mode is part of cached presentation; ordinary text is unchanged");
+  assert(!renderMarkdown(original,{decisionTables:true,streaming:true}).html.includes("<table>"),"incomplete streaming content remains literal");
+  assert.match(renderMarkdown("项目 | 数量\n--- | ---:\na | 1",{decisionTables:true,report:true}).html,/<th scope="col" style="text-align:right">数量<\/th>/);
+});
+
+test("decision table recovery never guesses from pipes in commands, malformed blocks, escapes or code",()=>{
+  const bad=[
+    "cat example.txt | sort | uniq\nprintf '%s' x | sed 's/x/y/'\nls | head | tail",
+    "| A | B | C |\n| 1 | 2 |\n| x | y | z |\n| p | q | r |\n| s | t | u |",
+    "| H | J |\n| A | B |\n| X | Y",
+    "| header | value |\n| only | one |",
+    "| A | B |\n| --- |\n| x | y |\n| z | w |",
+    "| A | B |\n| x | `p|q` |\n| z | `r|s` |",
+    "| A | B |\n| x | y\\|\n| z | w |",
+    "> | A | B |\n> | x | y |\n> | z | w |",
+    "    | A | B |\n    | x | y |\n    | z | w |",
+    "| A | B |\n\t| x | y |\n| z | w |",
+    "```md\n| A | B |\n| x | y |\n| z | w |\n```",
+    "~~~md\n| A | B |\n| --- | --- |\n\n| x | y |\n| z | w |\n~~~",
+  ];
+  for(const text of bad)assert(!renderMarkdown(text,{decisionTables:true}).html.includes("<table>"),text);
+  const fenced=bad.at(-1)!+"\n\n后文";
+  const stream=splitStreamingMarkdown(fenced,true);
+  assert.equal(stream.settled.length,1);
+  assert(stream.settled[0].startsWith("~~~md")&&stream.settled[0].endsWith("~~~"));
+  assert(!renderMarkdown(stream.settled[0],{decisionTables:true}).html.includes("<table>"));
+});
+
+test("decision tables never escape a longer outer code fence, and streaming preserves the exact code",()=>{
+  for(const divider of [false,true]){
+    const literals=["```md","| A | B |",...(divider?["| --- | --- |"]:[]),"","| x | y |","| z | w |","```"];
+    const text=["````md",...literals,"````","","后文"].join("\n");
+    const result=renderMarkdown(text,{decisionTables:true});
+    assert(!result.html.includes("<table>"));assert.deepEqual(result.codes,[literals.join("\n")]);
+    const split=splitStreamingMarkdown(text,true);
+    assert.equal(split.settled.length,1);
+    assert.deepEqual(renderMarkdown(split.settled[0],{decisionTables:true}).codes,result.codes);
+    assert.equal(split.tail,"后文");
+  }
 });
 
 test("report tables align parallel values, share context cells and leave ordinary Markdown intact", () => {

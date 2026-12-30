@@ -789,7 +789,7 @@ async function runScheduleAction(action) {
           @open-settings="emit('open-settings', $event)"
           @credential-submitted="emit('credential-submitted', $event)"
         >
-          <template #default><MessageText :text="draft?.reviewMessage || task.waiting" :archive-base="archiveBase" /></template>
+          <template #default><MessageText :text="draft?.reviewMessage || task.waiting" :archive-base="archiveBase" decision-tables /></template>
         </TaskAssistCard>
       </section>
     </template>
@@ -1100,7 +1100,7 @@ async function runScheduleAction(action) {
     </section>
     <section v-if="task.status === 'approval'" class="attention-block">
       <h3><Icon name="alert" :size="16" />需要你确认</h3>
-      <MessageText :text="task.partialReviewRequired ? '这张旧卡尚未满足交付条件。可继续原任务，保留已有报告并重新校验材料与证据。' : task.approval" :archive-base="archiveBase" />
+      <MessageText :text="task.partialReviewRequired ? '这张旧卡尚未满足交付条件。可继续原任务，保留已有报告并重新校验材料与证据。' : task.approval" :archive-base="archiveBase" decision-tables />
       <div v-if="task.partialOfferVersion && !readonly && act && canDecideFinalOffer" class="actions">
         <button type="button" class="primary" :disabled="busy || draft?.version !== task.partialOfferVersion" @click="run('accept_partial',task.partialOfferVersion)"><Icon name="check" :size="16" />接受这版部分交付</button>
         <button type="button" :disabled="busy" @click="run('reject',task.partialOfferVersion)">继续原任务</button>
@@ -1137,7 +1137,7 @@ async function runScheduleAction(action) {
       @open-settings="emit('open-settings', $event)"
       @credential-submitted="emit('credential-submitted', $event)"
     >
-      <template #default><MessageText :text="draft?.reviewMessage || task.waiting" :archive-base="archiveBase" /></template>
+      <template #default><MessageText :text="draft?.reviewMessage || task.waiting" :archive-base="archiveBase" decision-tables /></template>
     </TaskAssistCard>
 
     <section v-if="task.result || artifacts.count || (task.status === 'done' && (canExport || delivery.lead))" class="detail-section delivery-panel" :class="{ partial: delivery.partial }">

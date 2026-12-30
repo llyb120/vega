@@ -717,10 +717,10 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
            </div>
           </template>
           <template v-else-if="item.kind==='decision'">
-           <p v-if="item.current===false" class="historical-question">{{item.text}}</p>
+           <MessageText v-if="item.current===false" :text="item.text" class="historical-question" decision-tables />
            <div v-else-if="!readOnly" class="personal-requests attention-request" :aria-label="'需要关注：'+attentionText(choice)">
             <MatterDecisionActions v-if="item.decision" :key="item.decision.binding" :card="item" show-question :busy="!!decisionPosting" @decide="decide"/>
-            <template v-else><p v-if="item.text" class="historical-question">{{item.text}}</p><button type="button" class="special-decision" @click="emit('open-task',item.task)">{{pendingRequest(item.task)?.kind==='approval'?'查看原审批':'打开原问题'}} <Icon name="right" :size="13"/></button></template>
+            <template v-else><MessageText v-if="item.text" :text="item.text" class="historical-question" decision-tables /><button type="button" class="special-decision" @click="emit('open-task',item.task)">{{pendingRequest(item.task)?.kind==='approval'?'查看原审批':'打开原问题'}} <Icon name="right" :size="13"/></button></template>
            </div>
           </template>
           <p v-else-if="item.kind==='decision_reply'" class="historical-question decision-answer">{{item.text}}</p>
@@ -885,4 +885,5 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 .unified-timeline .personal-requests{margin:4px 0 0;padding:5px 0 5px 9px;border-inline-start:2px solid var(--warn-border)}
 
 .historical-question,.historical-task-title{white-space:pre-wrap;overflow-wrap:anywhere;margin:.25rem 0;color:var(--text-2);line-height:1.55;font-size:13px}.decision-answer{color:var(--text)}
+.historical-question.decision-markdown{white-space:normal;min-width:0;max-width:100%;width:100%}
 </style>

@@ -44,14 +44,14 @@ export function formatTaskLead(text) {
 // Keep the author's complete paragraphs. Never mine a log, code sample or a
 // different revision for a "better" answer. Only the chat presentation folds.
 export function taskReplyParts(text, {
-  terminal = false, partial = false, waiting = false, resolved = false, hasChoices = false,
+  terminal = false, partial = false, waiting = false, resolved = false, hasChoices = false, decisionTables = false, preserveComparison = false,
 }) {
   const heading = waiting && text.match(attentionHeading)?.[0];
   // A bound assist card already signals the pending decision.
   const hideHeading = heading && (resolved || hasChoices);
   const body = hideHeading ? text.slice(heading.length) : text;
   const open = { lead: body, details: "", tail: "" };
-  if ((!terminal && !waiting) || (body.length <= minReplyLength && !body.includes("**下一步**："))) return open;
+  if (preserveComparison || (!terminal && !waiting) || (body.length <= minReplyLength && !body.includes("**下一步**："))) return open;
 
   // A bound choice can arrive as a single paragraph with the explanation
   // immediately after the question. Split only a plain, complete question.
@@ -62,7 +62,7 @@ export function taskReplyParts(text, {
   }
 
   const prefix = heading && !hideHeading ? heading : "";
-  const { settled, tail } = splitStreamingMarkdown(body.slice(prefix.length));
+  const { settled, tail } = splitStreamingMarkdown(body.slice(prefix.length), decisionTables);
   const blocks = [...settled, tail].filter(block => block.trim());
   const first = blocks[0];
   if (!first) return open;
