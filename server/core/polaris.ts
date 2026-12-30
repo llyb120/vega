@@ -6,12 +6,17 @@
  * - Uses a lightweight model (1–2 turns) with cached thinking-off -> low/budget -> default probing to select exact files/symbols/line ranges.
  * - Reads and merges all selected source code directly from disk (server, cloud, or localAgent) with line numbers and 1-hop helpers — zero hallucinated code.
  */
+import { readPolarisSource } from "../../shared/polaris-source.mjs";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as filesystem from "node:fs/promises";
 import { extname, posix, win32 } from "node:path";
 import { botWorkspaceFromChain, type CloudRuntime } from "./cloud";
 import { extractOutline, runGlob, runGrep, type OutlineItem } from "./code-search";
+import { architectureQuery,locationOnlyQuery,completeBodyEnd,explicitCodeNames,mergeOverlappingHelpers,subtractRanges,type SourceRange } from "./polaris-focus";
+import { proveTsDependencies } from "./polaris-ts-dependencies";
+import { proveGoDependencies } from "./polaris-go";
+import type { PolarisDependencyRange } from "./polaris-dependency-contract";
 import { parseExplicitDefinitionNames, proveExplicitDefinitions, type ExactDefinition } from "./polaris-exact-multi";
 import { sceneModels, type Config, type Model } from "./config";
 import type { Engine } from "./engine";
@@ -1191,40 +1196,106 @@ export async function runPolaris(opts: {
   assert(candidateModels.length > 0, "Polaris requires a configured lightweight or active model");
 
   const fileCache = new Map<string, string | null>();
-  const readTextFile = async (absPath: string): Promise<string | null> => {
-    if (fileCache.has(absPath)) return fileCache.get(absPath)!;
-    try {
-      let buf: Buffer;
-      if (opts.local) {
-        const res = await localRead(opts.local.hub, opts.local.agent, opts.cwd, absPath, opts.signal);
-        buf = res.data;
-      } else {
-        const fs = opts.cloud?.fs || filesystem;
-        const st = await fs.stat(absPath);
-        if (!st.isFile() || st.size > 2 << 20) {
-          fileCache.set(absPath, null);
-          return null;
-        }
-        buf = await fs.readFile(absPath);
-      }
-      if (buf.length > 2 << 20 || buf.includes(0)) {
-        fileCache.set(absPath, null);
-        return null;
-      }
-      const text = new TextDecoder("utf-8", { fatal: false }).decode(buf);
-      fileCache.set(absPath, text);
-      return text;
-    } catch {
-      fileCache.set(absPath, null);
-      return null;
-    }
+  const pendingReads = new Map<string, Promise<string | null>>();
+  type SourceMeta={size:number;mtimeMs:number;ino:number;dev:number};
+  const fileMeta = new Map<string,SourceMeta>();
+  const scopedSource=opts.cloud?(typeof opts.cloud.readPolarisSource==="function"?opts.cloud.readPolarisSource.bind(opts.cloud):undefined):readPolarisSource;
+  const verifiedLocal = new Set<string>();
+  let catalogComplete = false;
+  const admittedCatalog = new Set<string>();
+  const outlineCache = new Map<string,{lines:string[];outline:OutlineItem[]}>();
+  const sourceOutline = (abs:string,text:string) => {
+    let entry=outlineCache.get(abs);
+    if(!entry){entry={lines:text.split(/\r?\n/),outline:extractOutline(text,abs,300)};outlineCache.set(abs,entry);}
+    return entry;
   };
+  function readTextFile(absPath:string):Promise<string|null> {
+    if(fileCache.has(absPath))return Promise.resolve(fileCache.get(absPath)!);
+    const cached=pendingReads.get(absPath);if(cached)return cached;
+    const work=(async()=>{
+      try{
+        let buf:Buffer;
+        if(opts.local){
+          if(catalogComplete&&admittedCatalog.has(relDisplay(absPath))){
+            try{
+              const res=await localRead(opts.local.hub,opts.local.agent,root,absPath,opts.signal,true,2<<20);
+              if(normKey(res.path)!==normKey(absPath))throw Error("Unexpected scoped path");
+              buf=res.data;verifiedLocal.add(absPath);
+            }catch{
+              opts.signal.throwIfAborted();
+              buf=(await localRead(opts.local.hub,opts.local.agent,opts.cwd,absPath,opts.signal)).data;
+            }
+          }else buf=(await localRead(opts.local.hub,opts.local.agent,opts.cwd,absPath,opts.signal)).data;
+        }else{
+          let scoped:Buffer|undefined;
+          if(scopedSource&&catalogComplete&&admittedCatalog.has(relDisplay(absPath))){
+            try{const result=await scopedSource(root,absPath,2<<20,null as any);if(Buffer.isBuffer(result.data)){scoped=result.data;fileMeta.set(absPath,result.meta);}}catch{opts.signal.throwIfAborted();}
+          }
+          if(scoped)buf=scoped;
+          else{const fs=opts.cloud?.fs||filesystem;const st=await fs.stat(absPath);if(!st.isFile()||st.size>2<<20)return null;buf=await fs.readFile(absPath);}
+        }
+        if(buf.length>2<<20||buf.includes(0))return null;
+        return new TextDecoder("utf-8",{fatal:false}).decode(buf);
+      }catch{return null;}
+    })().then(text=>{fileCache.set(absPath,text);return text;}).finally(()=>pendingReads.delete(absPath));
+    pendingReads.set(absPath,work);return work;
+  }
 
   const relDisplay = (absPath: string) => {
     const pathLib = windows ? win32 : posix;
     const rel = pathLib.relative(root, absPath).replace(/\\/g, "/");
     return rel && !rel.startsWith("..") ? rel : absPath;
   };
+
+  // Automatic dependency reads are confined to the admitted native catalog
+  // and exactly the current endpoint. No parent-directory discovery.
+  const proofReadCache=new Map<string,Promise<string|null>>();
+  let depReadBudget=256*1024,depFilesLeft=12;
+  let localReadTail=Promise.resolve();
+  function readDependency(rel:string):Promise<string|null>{
+    const memo=proofReadCache.get(rel);if(memo)return memo;
+    const abs=resolveUnderRoot(root,rel,windows);
+    if(!catalogComplete||!admittedCatalog.has(rel)||!abs||relDisplay(abs)!==rel||
+       (!wantTests&&isTestOrFixturePath(rel))||depFilesLeft<=0||depReadBudget<=0)return Promise.resolve(null);
+    depFilesLeft--;
+    const work=(async()=>{
+      try{
+        opts.signal.throwIfAborted();
+        if(opts.local){
+          const prior=localReadTail;let release!:()=>void;localReadTail=new Promise<void>(r=>release=r);
+          await prior;
+          try{
+            if(depReadBudget<=0)return null;
+            const existing=verifiedLocal.has(abs)?fileCache.get(abs):undefined;
+            if(typeof existing==="string"){const n=Buffer.byteLength(existing);if(n>depReadBudget)return null;depReadBudget-=n;return existing;}
+            const r=await localRead(opts.local.hub,opts.local.agent,root,abs,opts.signal,true,Math.min(65*1024,depReadBudget));
+            if(normKey(r.path)!==normKey(abs)||r.data.includes(0)||r.data.length>depReadBudget)return null;
+            depReadBudget-=r.data.length;const text=new TextDecoder("utf-8",{fatal:true}).decode(r.data);if(!fileCache.has(abs)){fileCache.set(abs,text);verifiedLocal.add(abs);}return text;
+          }finally{release();}
+        }
+        if(!scopedSource)return null;
+        const snapshot=fileCache.get(abs),snapshotMeta=fileMeta.get(abs);
+        if(typeof snapshot==="string"&&snapshotMeta&&Buffer.byteLength(snapshot)===snapshotMeta.size&&snapshotMeta.size<=65*1024&&snapshotMeta.size<=depReadBudget){
+          depReadBudget-=snapshotMeta.size;return snapshot;
+        }
+        // Reserve bytes before parallel reads, refund unused bytes afterwards.
+        const budget=Math.min(65*1024,depReadBudget);if(budget<=0)return null;
+        depReadBudget-=budget;let used=0;
+        try{
+          const existing=fileCache.get(abs),meta=fileMeta.get(abs);
+          const result=await scopedSource(root,abs,budget,typeof existing==="string"&&meta?meta:null as any);
+          if(result.meta.size>budget||result.meta.size<0)return null;
+          used=result.meta.size;
+          if(result.unchanged&&typeof existing==="string"&&Buffer.byteLength(existing)===result.meta.size)return existing;
+          const data=result.data;if(!Buffer.isBuffer(data)||data.includes(0)||data.length!==result.meta.size)return null;
+          const text=new TextDecoder("utf-8",{fatal:true}).decode(data);
+          if(!fileCache.has(abs)){fileCache.set(abs,text);fileMeta.set(abs,result.meta);}
+          return text;
+        }catch{return null;}finally{depReadBudget+=budget-used;}
+      }catch{return null;}
+    })();
+    proofReadCache.set(rel,work);return work;
+  }
 
   const safeGitProbe = async (item: GitProbeItem) => {
     if (opts.local) return { rev: item.rev, note: "git probe unavailable on local-agent" };
@@ -1434,17 +1505,47 @@ export async function runPolaris(opts: {
 
   let preflightSelections: SelectionItem[] = [];
   let relatedSelections: SelectionItem[] = [];
+  let protectedSelections: SelectionItem[] = [];
+  const rawHitLines = new Map<string,number[]>();
 
   if (directSelection) {
     addSelections([directSelection]);
   } else if (!directAssembly) {
     // Seed turn 0 in parallel: root file catalog + mentioned Git commits + exact-anchor preflight grep.
     const preflightAnchors = extractPreflightAnchors(task);
+    const probeAnchor=async(anchor:string,fallbackOnly=false)=>{
+      try{
+        const common={cwd:opts.cwd,path:root,pattern:anchor,signal:opts.signal,cloud:opts.cloud,local:opts.local};
+        let matches=fallbackOnly?[]:(await runGrep({...common,glob:!wantTests?"!**/*.{test,spec}.*":undefined,maxResults:30})).matches;
+        if(!matches.length&&!wantTests)matches=(await runGrep({...common,maxResults:20})).matches;
+        return {anchor,matches};
+      }catch{return {anchor,matches:[]};}
+    };
+    const probeAnchors=async()=>{
+      if(!opts.local&&preflightAnchors.length>1&&(!architectureQuery(task)||(explicitCodeNames(task)||[]).length>1)){
+        try{
+          const pattern=preflightAnchors.map(a=>a.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")).join("|");
+          const full=await runGrep({cwd:opts.cwd,path:root,pattern,regex:true,
+            glob:!wantTests?"!**/*.{test,spec}.*":undefined,maxResults:Math.min(200,30*preflightAnchors.length),
+            nativePrefixOnly:true,signal:AbortSignal.any([opts.signal,AbortSignal.timeout(600)]),cloud:opts.cloud});
+          const complete=full.nativeComplete===true&&full.matches.every(m=>m.text.length<500);
+          return await Promise.all(preflightAnchors.map(anchor=>{
+            const matches=full.matches.filter(m=>m.text.length<500&&m.text.includes(anchor)).slice(0,30);
+            // A filled per-anchor prefix is useful even when another anchor
+            // hit the union cap. Re-run only the insufficient anchors.
+            if(!complete&&matches.length<30)return probeAnchor(anchor);
+            return !matches.length&&!wantTests?probeAnchor(anchor,true):{anchor,matches};
+          }));
+        }catch{opts.signal.throwIfAborted();}
+      }
+      return Promise.all(preflightAnchors.map(a=>probeAnchor(a)));
+    };
     const [initialGlob, commitBriefs, preflightHits] = await Promise.all([
       runGlob({
         cwd: opts.cwd,
         path: root,
         maxResults: 220,
+        recordCatalog: true,
         signal: opts.signal,
         cloud: opts.cloud,
         local: opts.local,
@@ -1463,39 +1564,20 @@ export async function runPolaris(opts: {
         throw err;
       }),
       Promise.all(commitRevs.map((rev) => safeGitProbe({ rev, diff: false }))),
-      Promise.all(
-        preflightAnchors.map(async (anchor) => {
-          try {
-            let g = await runGrep({
-              cwd: opts.cwd,
-              path: root,
-              pattern: anchor,
-              glob: !wantTests ? "!**/*.{test,spec}.*" : undefined,
-              maxResults: 30,
-              signal: opts.signal,
-              cloud: opts.cloud,
-              local: opts.local,
-            });
-            if (!g.matches.length && !wantTests) {
-              g = await runGrep({
-                cwd: opts.cwd,
-                path: root,
-                pattern: anchor,
-                maxResults: 20,
-                signal: opts.signal,
-                cloud: opts.cloud,
-                local: opts.local,
-              });
-            }
-            return { anchor, matches: g.matches };
-          } catch {
-            return { anchor, matches: [] };
-          }
-        }),
-      ),
+      probeAnchors(),
     ]);
 
     initialGlobFiles = initialGlob.files;
+    if(initialGlob.nativeCatalog){
+      catalogComplete=true;const normalizedFiles=new Set<string>();
+      for(const file of initialGlob.nativeCatalog){
+        const rel=relDisplay(file);const abs=resolveUnderRoot(root,rel,windows);
+        if(!abs||rel===file||normKey(abs)!==normKey(file)||normalizedFiles.has(normKey(abs))){catalogComplete=false;break;}
+        normalizedFiles.add(normKey(abs));admittedCatalog.add(rel);
+      }
+      if(initialGlob.files.some(file=>!admittedCatalog.has(relDisplay(file))))catalogComplete=false;
+      if(!catalogComplete)admittedCatalog.clear();
+    }
     const catalogLines = initialGlob.files.map(relDisplay);
 
     // Collect preflight rows with declaration-first ordering (Nova explore.rs parity).
@@ -1520,6 +1602,7 @@ export async function runPolaris(opts: {
       });
       for (const m of ordered) {
         const rel = relDisplay(m.path);
+        const hitLines=rawHitLines.get(rel)||[];if(hitLines.length<24&&!hitLines.includes(m.line)){hitLines.push(m.line);rawHitLines.set(rel,hitLines);}
         if (compact && !wantTests && isTestOrFixturePath(rel)) continue;
         if (!wantTests && isTestOrFixturePath(rel) && ordered.some((x) => !isTestOrFixturePath(relDisplay(x.path)))) continue;
         if (preflightRows.length < 24) {
@@ -1559,13 +1642,17 @@ export async function runPolaris(opts: {
     const candidateFiles: string[] = [];
     for (const f of [...explicitFiles, ...preflightRows.map((r) => r.file), ...pathMatches]) {
       if (candidateFiles.length >= 12) break;
+      if(architectureQuery(task)&&!explicitFiles.includes(f)&&!/(?:\.(?:ts|tsx|js|jsx|mts|cts|mjs|cjs|vue|rs|go|py|java|kt|cs|cpp|cc|h|hpp))$/i.test(f))continue;
       if (!candidateFiles.includes(f) && (wantTests || !isTestOrFixturePath(f))) {
         candidateFiles.push(f);
       }
     }
     const termSet = new Set(taskWords);
     const nameSet = extractIdentifiers(task);
-    const ranked: Array<{ score: number; sel: SelectionItem; clue: string }> = [];
+    type Ranked={score:number;sel:SelectionItem;clue:string;name:string;rel:string;start:number;end:number;proof?:number};
+    const ranked:Ranked[]=[],allRanked:Ranked[]=[];
+    const named=explicitCodeNames(task)||[];
+    const locationOnly=locationOnlyQuery(task);
     let scannedBytes = 0;
     for (const rel of candidateFiles) {
       const abs = resolveUnderRoot(root, rel, windows);
@@ -1574,8 +1661,7 @@ export async function runPolaris(opts: {
       if (text == null) continue;
       scannedBytes += Buffer.byteLength(text, "utf8");
       if (scannedBytes > 1024 * 1024) break;
-      const lines = text.split(/\r?\n/);
-      const outline = extractOutline(text, abs, 200);
+      const source=sourceOutline(abs,text);const lines=source.lines;const outline=source.outline.slice(0,200);
       const anchorLines = preflightRows.filter((r) => r.file === rel).map((r) => r.line);
       const localRanked: Array<{ score: number; sym: OutlineItem; endLine: number; anchor?: number }> = [];
       for (let i = 0; i < outline.length; i++) {
@@ -1597,7 +1683,8 @@ export async function runPolaris(opts: {
         localRanked.push({ score, sym, endLine, anchor });
       }
       localRanked.sort((a, b) => b.score - a.score || a.sym.line - b.sym.line);
-      for (const item of localRanked.slice(0, 6)) {
+      for (const [idx,item] of localRanked.entries()) {
+        if(idx>=6&&!(named.length>=7&&explicitFiles.includes(rel)&&named.includes(item.sym.name)))continue;
         const uniqueName = outline.filter((s) => s.name === item.sym.name).length === 1;
         const sel: SelectionItem = uniqueName
           ? { file: rel, symbols: [item.sym.name] }
@@ -1606,14 +1693,28 @@ export async function runPolaris(opts: {
         if (item.anchor && item.anchor !== item.sym.line) {
           clue += ` | ${item.anchor}: ${(lines[item.anchor - 1] || "").trim().slice(0, 88)}`;
         }
-        ranked.push({
-          score: item.score,
-          sel,
-          clue: `${rel}:${item.sym.line}-${item.endLine} ${clue}`,
-        });
+        const row:Ranked={score:item.score,sel,clue:`${rel}:${item.sym.line}-${item.endLine} ${clue}`,
+          name:item.sym.name,rel,start:item.sym.line,end:item.endLine,
+          ...(named.length>=7&&explicitFiles.includes(rel)&&uniqueName&&lines.length<=350&&Buffer.byteLength(text)<=8192&&source.outline.length<200
+            ?{proof:completeBodyEnd(lines,item.sym.line,item.sym.kind,abs)}:{})};
+        allRanked.push(row);if(idx<6)ranked.push(row);
       }
     }
     ranked.sort((a, b) => b.score - a.score);
+    const legacyRanked=[...ranked];
+    const required=named.length>=7?named.map(n=>allRanked.filter(r=>r.name===n&&explicitFiles.includes(r.rel)&&r.proof!==undefined)):[];
+    if(required.length>=7&&required.every(r=>r.length===1)){
+      const rows=required.map(r=>r[0]);
+      const total=rows.reduce((n,r)=>n+Buffer.byteLength(r.clue)+16,0);
+      const sourceBytes=rows.reduce((n,r)=>{
+        const abs=resolveUnderRoot(root,r.rel,windows),source=abs?outlineCache.get(abs):undefined;
+        return n+(source?formattedRangeBytes(source.lines,r.start,r.proof!):8193);
+      },0);
+      if(total<=4800&&sourceBytes<=8192&&rows.some(r=>!ranked.includes(r))){
+        protectedSelections=rows.map(r=>({file:r.rel,start:r.start,end:locationOnly?r.start:r.proof!}));
+        const chosen=new Set(rows);ranked.splice(0,ranked.length,...rows,...ranked.filter(r=>!chosen.has(r)));
+      }
+    }
     const candidates: SelectionItem[] = [];
     const candidateLines: string[] = [];
     let candidateBytes = 0;
@@ -1626,7 +1727,11 @@ export async function runPolaris(opts: {
       candidateLines.push(line);
     }
 
-    relatedSelections = buildRelatedSelections(task, candidates, preflightRows);
+    // Keep the former related-symbol expansion for ordinary requests; newly
+    // protected location rows only add their exact missing declaration.
+    let legacyBytes=0;
+    const legacyCandidates=legacyRanked.slice(0,36).filter((row,i)=>{legacyBytes+=Buffer.byteLength(`[#${i+1}] ${row.clue}`)+1;return legacyBytes<=4800;}).map(r=>r.sel);
+    relatedSelections = buildRelatedSelections(task, protectedSelections.length?legacyCandidates:candidates, preflightRows);
 
     const validCommits = commitBriefs.filter((c): c is { rev: string; output: string } => "output" in c && !!c.output);
     const seedParts = [
@@ -1931,6 +2036,11 @@ export async function runPolaris(opts: {
     }
   }
 
+  if(selections.size&&protectedSelections.length){
+    for(const item of protectedSelections){const abs=resolveUnderRoot(root,item.file,windows),existing=abs?selections.get(abs):undefined;
+      if(!existing?.full&&!existing?.ranges.some(([a,b])=>a<=item.start!&&b>=item.end!))addSelections([item]);}
+  }
+
   // Safety-net fallback: if model ended without selecting anything, fall back to preflight hits.
   if (selections.size === 0 && preflightSelections.length > 0) {
     addSelections(preflightSelections);
@@ -1976,23 +2086,38 @@ export async function runPolaris(opts: {
       primaryRanges: Array<[number, number]>;
       explicitRanges: Array<[number, number]>;
       helperRanges: Array<[number, number]>;
+      focusRanges:SourceRange[];
+      provedHelpers:SourceRange[];
+      coarseOmitted:boolean;
     };
     const prepared: PreparedFile[] = [];
+    const crossTargets:PolarisDependencyRange[]=[];
+    const catalog=[...admittedCatalog];
+    let targetsLeft=compact?MAX_COMPACT_HELPERS:MAX_ONE_HOP_HELPERS,outputLeft=compact?6*1024:32*1024;
+    let focusLeft=compact?6*1024:Math.floor(MAX_ASSEMBLED_BYTES*2/3);
+    const focusCandidates:Array<{absPath:string;range:SourceRange;score:number;partial:boolean;linked?:boolean}>=[];
+    const coarseFiles=new Set<string>();
+    const broad=architectureQuery(task);
+    const batchCoarse=broad&&orderedSelections.filter(([,sel])=>!sel.full&&sel.symbols.size===0&&sel.ranges.length===1&&sel.ranges[0][0]===1&&sel.ranges[0][1]>=150&&sel.ranges[0][1]<=OVERSIZED_FULL_PREVIEW_LINES).length>=2;
 
+    if(!exact&&orderedSelections.length>1){
+      const chosen=orderedSelections.map(([abs])=>abs).filter(abs=>!compact||wantTests||!isTestOrFixturePath(relDisplay(abs)));
+      for(let i=0;i<chosen.length;i+=4)await Promise.all(chosen.slice(i,i+4).map(readTextFile));
+    }
     for (const [absPath, sel] of orderedSelections) {
       const rel = relDisplay(absPath);
       if (compact && !wantTests && isTestOrFixturePath(rel)) continue;
       const text = await readTextFile(absPath);
       if (text == null) continue;
-      const lines = text.split(/\r?\n/);
+      const source=sourceOutline(absPath,text);const lines=source.lines;
       const totalLines = lines.length;
       const rawRanges: Array<[number, number]> = [];
       const explicitRanges: Array<[number, number]> = [];
       const primaryIndices = new Set<number>();
       const seedSnippets: string[] = [];
-      let outline: OutlineItem[] | undefined;
-
-      const getOutline = () => (outline ??= extractOutline(text, absPath, 300));
+      const focusRanges:SourceRange[]=[];
+      let coarseOmitted=false;
+      const getOutline = () => source.outline;
       if (exact) {
         const items=getOutline();
         for (const d of exact.filter(d=>d.abs===absPath)) {
@@ -2005,7 +2130,10 @@ export async function runPolaris(opts: {
         const items = getOutline();
         const startLine = expandLeadingComments(lines, items[idx].line);
         const endEstimate = estimateSymbolEndLine(lines, items[idx].line, items[idx + 1]?.line);
-        const endLine = Math.min(totalLines, Math.min(endEstimate, startLine + cap));
+        const wantsBody=!locationOnlyQuery(task)&&(architectureQuery(task)||/实现|正文|完整|\bbody\b|\bimplementation\b|\bfull\b/i.test(task));
+        const proved=!exact&&wantsBody&&cap===160&&endEstimate-startLine>cap
+          ?completeBodyEnd(lines,items[idx].line,items[idx].kind,absPath):undefined;
+        const endLine = Math.min(totalLines, proved??Math.min(endEstimate, startLine + cap));
         return [startLine, Math.max(startLine, endLine)];
       };
 
@@ -2046,26 +2174,124 @@ export async function runPolaris(opts: {
         }
       }
 
-      const primaryMerged = mergeRanges(rawRanges);
+      const coarse=!exact&&totalLines>MAX_SMALL_FILE_FULL_LINES&&((sel.ranges.length===0&&sel.symbols.size===0)||
+        (batchCoarse&&sel.symbols.size===0&&sel.ranges.length===1&&sel.ranges[0][0]===1&&sel.ranges[0][1]>=150&&sel.ranges[0][1]<=OVERSIZED_FULL_PREVIEW_LINES));
+      if(coarse&&(broad||rawHitLines.has(rel))){
+        coarseFiles.add(absPath);
+        const hits=rawHitLines.get(rel)||[],words=new Set(splitCodeWords(task).filter(w=>!STOP_WORDS.has(w)));
+        const names=extractIdentifiers(task),items=getOutline();
+        const declarationCounts=new Map<string,number>();
+        for(const o of items)declarationCounts.set(o.name,(declarationCounts.get(o.name)||0)+1);
+        const declared=new Set([...declarationCounts].filter(([,count])=>count===1).map(([name])=>name));
+        const callCounts=new Map<string,number>();
+        if(broad)for(const match of text.matchAll(/\b([A-Za-z_$][\w$]{2,})\s*\(/g)){
+          callCounts.set(match[1],Math.min(64,(callCounts.get(match[1])||0)+1));
+        }
+        // Graph-like call density ranks real implementation bodies across
+        // files. It is a prioritization clue, not proof of call resolution.
+        const options=items.flatMap((o,i)=>{
+          if(!["fn","func","method","def"].includes(o.kind))return [];
+          const estimated=estimateSymbolEndLine(lines,o.line,items[i+1]?.line);
+          if(!wantTests&&isRustTestSymbol(rel,items,lines,o,estimated))return [];
+          const named=names.has(o.name),sameHit=hits.some(n=>n>=o.line&&n<=estimated);
+          const wordsMatched=splitCodeWords(o.name).filter(w=>words.has(w)).length;
+          const publicFn=/^\s*(?:export|pub)\b/.test(lines[o.line-1]||"");
+          // Keep nested declarations from cutting off the owning
+          // implementation's call sites. For general density use the
+          // original bounded estimate; only named edges use the enclosing
+          // outer declaration's extra source.
+          const end=Math.min(totalLines,Math.max(estimated,o.line+1),o.line+399);
+          const indent=(lines[o.line-1]||"").match(/^\s*/)?.[0].length??0;
+          const nextOuter=items.slice(i+1).find(x=>((lines[x.line-1]||"").match(/^\s*/)?.[0].length??0)<=indent);
+          const edgeEnd=Math.min(totalLines,nextOuter?nextOuter.line-1:totalLines,o.line+1499);
+          const callNames=new Set<string>(),edges=new Set<string>();
+          if(broad)for(const m of lines.slice(o.line-1,end).join("\n").matchAll(/\b([A-Za-z_$][\w$]{2,})\s*\(/g)){
+            if(m[1]!==o.name&&declared.has(m[1]))edges.add(m[1]);
+            if(callNames.size<100&&!["if","for","while","match","function","return","Some","None","Ok","Err"].includes(m[1]))callNames.add(m[1]);
+          }
+          if(!named&&!sameHit&&!wordsMatched&&!publicFn&&callNames.size<3&&!(broad&&(callCounts.get(o.name)||0)>1))return [];
+          const semantic=/^(?:run|execute|handle|dispatch|stream|route|invoke|process|drive|call|schedule)(?:_|[A-Z]|$)/.test(o.name);
+          const inner=/(?:_inner|Inner)$/.test(o.name);
+          const wrapper=/(?:_once|_test|_mock|Once|Test|Mock)$/.test(o.name);
+          const weight=Math.min(54,callNames.size)+12*Math.log2(1+(callCounts.get(o.name)||0));
+          if(broad&&edgeEnd>end)for(const m of lines.slice(end,edgeEnd).join("\n").matchAll(/\b([A-Za-z_$][\w$]{2,})\s*\(/g)){
+            if(m[1]!==o.name&&declared.has(m[1]))edges.add(m[1]);
+          }
+          return [{o,edges,score:100*Number(named)+20*Number(sameHit)+8*wordsMatched+8*Number(publicFn)+weight+
+            (broad?34*Number(semantic)+12*Number(inner)-20*Number(wrapper):0)}];
+        }).sort((a,b)=>b.score-a.score||a.o.line-b.o.line);
+        let linkedName:string|undefined;
+        if(broad){
+          const roots=options.slice(0,2);const referenced=new Set(roots.flatMap(x=>[...x.edges]));
+          // Retain the already chosen representatives; reserve at most
+          // one slot for a directly referenced unique same-file helper.
+          const edge=options.find(o=>referenced.has(o.o.name)&&!roots.includes(o));
+          if(edge){
+            const threshold=roots[1]?.score??roots[0].score;edge.score=Math.max(edge.score,threshold-0.01);
+            // One additional connected implementation may follow a wrapper
+            // and its direct body; never expand arbitrary recursive chains.
+            const next=options.find(o=>o!==edge&&!roots.includes(o)&&edge.edges.has(o.o.name));
+            if(next){next.score=Math.max(next.score,threshold-0.02);linkedName=next.o.name;}
+          }
+          options.sort((a,b)=>b.score-a.score||a.o.line-b.o.line);
+        }
+        for(const {o,score} of options.slice(0,6)){
+          const bodyEnd=completeBodyEnd(lines,o.line,o.kind,absPath);
+          const end=bodyEnd??Math.min(totalLines,o.line+35);
+          const size=formattedRangeBytes(lines,o.line,end);
+          if(size>64*1024)continue;
+          focusCandidates.push({absPath,range:[o.line,end],score,partial:bodyEnd===undefined,linked:o.name===linkedName});
+        }
+        // Preserve real anchor windows even if the parser cannot prove
+        // the entire implementation, using the same bounded source budget.
+        for(const hit of hits.slice(0,4))if(hit>OVERSIZED_FULL_PREVIEW_LINES&&
+          !focusCandidates.some(x=>x.absPath===absPath&&x.range[0]<=hit&&x.range[1]>=hit)){
+          const candidate=items.findLast(o=>o.line<=hit);
+          if(!wantTests&&candidate&&isRustTestSymbol(rel,items,lines,candidate,Math.min(totalLines,hit+10)))continue;
+          focusCandidates.push({absPath,range:[Math.max(1,hit-5),Math.min(totalLines,hit+10)],score:90,partial:true});
+        }
+      }
+      let primaryMerged = mergeRanges(rawRanges);
       if (!primaryMerged.length) continue;
 
       // Range-seeded 1-hop dependencies: only scan the selected body slice so narrow ranges don't pull unrelated helpers.
-      if (sel.ranges.length > 0 && !sel.full) {
+      if (sel.ranges.length > 0 && !sel.full && !coarse) {
         for (const [lo, hi] of primaryMerged) {
           seedSnippets.push(lines.slice(lo - 1, hi).join("\n"));
         }
       }
 
       const helperRaw: Array<[number, number]> = [];
+      const provedHelpers:SourceRange[]=[];
+      let suppressed=new Set<string>();
+      if(!exact&&!directSelection&&(seedSnippets.length||focusRanges.length)&&!locationOnlyQuery(task)){
+        const request={task,seed:{file:rel,text},ranges:focusRanges.length?focusRanges:primaryMerged,
+          catalog,catalogComplete,read:readDependency,maxTargets:Math.max(0,targetsLeft),
+          maxSourceBytes:Math.min(256*1024,Math.max(0,depReadBudget)),maxFiles:Math.max(0,depFilesLeft)};
+        const result=rel.endsWith(".go")?await proveGoDependencies(request):await proveTsDependencies(request);
+        suppressed=new Set(result.suppressLocalNames);
+        for(const target of result.targets){
+          if(targetsLeft<=0)break;
+          const same=target.file===rel,body=same?text:await readDependency(target.file);
+          if(body==null)continue;
+          const targetLines=same?lines:body.split(/\r?\n/);
+          if(target.start<1||target.end>targetLines.length||target.end<target.start)continue;
+          const size=formattedRangeBytes(targetLines,target.start,target.end);
+          if(size>outputLeft)continue;
+          targetsLeft--;outputLeft-=size;
+          if(same){helperRaw.push([target.start,target.end]);provedHelpers.push([target.start,target.end]);}
+          else crossTargets.push(target);
+        }
+      }
       if (seedSnippets.length > 0) {
         const items = getOutline();
         const combined = seedSnippets.join("\n");
         const helperCap = compact ? MAX_COMPACT_HELPERS : MAX_ONE_HOP_HELPERS;
-        let expanded = 0;
+        let expanded = helperRaw.length;
         for (let i = 0; i < items.length && expanded < helperCap; i++) {
           if (primaryIndices.has(i)) continue;
           const candidate = items[i];
-          if (!candidate.name || candidate.name.length < 3) continue;
+          if (!candidate.name || candidate.name.length < 3 || suppressed.has(candidate.name)) continue;
           const [lo, hi] = symbolRange(i, MAX_ONE_HOP_HELPER_LINES);
           if (hi - lo + 1 > MAX_ONE_HOP_HELPER_LINES) continue;
           if (primaryMerged.some(([a, b]) => a <= candidate.line && b >= hi)) continue;
@@ -2076,7 +2302,11 @@ export async function runPolaris(opts: {
         }
       }
 
-      const helperRanges=mergeRanges(helperRaw);
+      let helperRanges=mergeRanges(helperRaw);
+      if(compact&&!exact){
+        const merged=mergeOverlappingHelpers(primaryMerged,helperRanges);
+        primaryMerged=merged.primary;helperRanges=merged.helpers;
+      }
       if(exact)assert(helperRanges.every(([lo,hi])=>primaryMerged.every(([a,b])=>hi<a||lo>b)),
         "Exact helper overlaps a primary selection");
       prepared.push({
@@ -2085,8 +2315,58 @@ export async function runPolaris(opts: {
         lines,
         primaryRanges: primaryMerged,
         explicitRanges,
-        helperRanges,
+        helperRanges,focusRanges,provedHelpers,coarseOmitted,
       });
+    }
+    // Preserve diversity across selected files first, then the strongest
+    // remaining evidence. Full bodies win when they fit; oversized ones
+    // supply a truthful bounded slice, never an invented complete body.
+    const rankedFocus=focusCandidates.sort((a,b)=>b.score-a.score||a.range[0]-b.range[0]);
+    const counts=new Map<string,number>(),maxFocus=compact?4:32;
+    const diverseCap=coarseFiles.size>4?Math.max(1152,Math.floor(focusLeft/Math.min(30,coarseFiles.size*2))):64*1024;
+    let accepted=0;
+    for(const pass of [0,1])for(const c of rankedFocus){
+      if(accepted>=maxFocus||focusLeft<128)break;
+      const count=counts.get(c.absPath)||0;if(pass===0?count>0:count>=3&&(!c.linked||count>=4))continue;
+      const pf=prepared.find(p=>p.absPath===c.absPath);if(!pf)continue;
+      if(pf.focusRanges.some(([a,b])=>a<=c.range[1]&&b>=c.range[0]))continue;
+      let [start,end]=c.range,partial=c.partial;
+      const fullBytes=formattedRangeBytes(pf.lines,start,end);
+      const cap=Math.min(focusLeft,diverseCap);
+      if(fullBytes>cap){
+        // Preserve the declaration and a real initial implementation slice
+        // of large entrypoints. Other files retain their share of the budget.
+        end=start;
+        let size=formattedLineBytes(pf.lines,start);
+        while(end<c.range[1]&&end-start<80){const next=formattedLineBytes(pf.lines,end+1);if(size+next>cap)break;size+=next;end++;}
+        partial=true;
+        if(size>cap)continue;
+      }
+      focusLeft-=formattedRangeBytes(pf.lines,start,end);accepted++;counts.set(c.absPath,count+1);
+      pf.focusRanges.push([start,end]);pf.coarseOmitted=true;
+      if(partial)pf.coarseOmitted=true;
+    }
+    for(const pf of prepared)if(coarseFiles.has(pf.absPath)&&accepted>0){
+      // The coarse header is a preview, not an explicit surgical range.
+      // Follow Nova: retain a short file header plus the useful bodies.
+      const headerEnd=Math.min(40,pf.lines.length,pf.primaryRanges[0]?.[1]??40);
+      pf.primaryRanges=mergeRanges([[1,headerEnd],...pf.focusRanges],1);
+      pf.explicitRanges=[];pf.coarseOmitted=true;
+    }
+    for(const t of crossTargets){
+      const abs=resolveUnderRoot(root,t.file,windows);if(!abs)continue;
+      let pf=prepared.find(p=>p.absPath===abs);
+      if(!pf){
+        const text=await readDependency(t.file);if(text==null)continue;
+        pf={absPath:abs,rel:t.file,lines:text.split(/\r?\n/),primaryRanges:[],explicitRanges:[],helperRanges:[],focusRanges:[],provedHelpers:[],coarseOmitted:false};prepared.push(pf);
+      }
+      const proofText=await readDependency(t.file);
+      if(proofText==null||proofText.split(/\r?\n/).join("\n")!==pf.lines.join("\n"))continue;
+      pf.provedHelpers.push([t.start,t.end]);pf.helperRanges=mergeRanges([...pf.helperRanges,[t.start,t.end]],1);
+      if(compact){
+        const merged=mergeOverlappingHelpers(pf.primaryRanges,pf.helperRanges);
+        pf.primaryRanges=merged.primary;pf.helperRanges=merged.helpers;
+      }
     }
 
     if (exact) assert(exact.every(d=>prepared.some(p=>p.absPath===d.abs&&
@@ -2109,20 +2389,23 @@ export async function runPolaris(opts: {
       const mapLines: string[] = ["## 源码地图"];
       for (const pf of prepared) {
         const allRanges = mergeRanges([...pf.primaryRanges, ...pf.helperRanges]);
-        mapLines.push(`- ${pf.rel}: ${allRanges.map(([a, b]) => `${a}-${b}`).join(", ")}`);
+        mapLines.push(`- ${pf.rel}: ${allRanges.map(([a, b]) => `${a}-${b}`).join(", ")}${pf.coarseOmitted?` （共 ${pf.lines.length} 行，仅列已定位片段）`:""}`);
       }
       let outText = prepared.length ? mapLines.join("\n") + "\n" : "";
 
       // Prioritize first range of each primary file before secondary ranges and compact 1-hop helpers.
       type CompactBlock = { priority: number; pf: PreparedFile; start: number; end: number };
       const blocks: CompactBlock[] = [];
+      const anyFocus=prepared.some(pf=>pf.focusRanges.length>0);
       for (const pf of prepared) {
-        pf.primaryRanges.forEach(([s, e], idx) => blocks.push({ priority: idx, pf, start: s, end: e }));
+        const focused=mergeRanges(pf.focusRanges,1);
+        focused.forEach(([s,e])=>blocks.push({priority:-20,pf,start:s,end:e}));
+        subtractRanges(pf.primaryRanges,focused).forEach(([s,e],idx)=>blocks.push({priority:pf.coarseOmitted?50+idx:anyFocus?-30+idx:idx,pf,start:s,end:e}));
       }
       const helperBlocks: CompactBlock[] = [];
       for (const pf of prepared) {
         for (const [s, e] of pf.helperRanges) {
-          helperBlocks.push({ priority: 100 + (e - s), pf, start: s, end: e });
+          helperBlocks.push({ priority: pf.provedHelpers.some(([a,b])=>a>=s&&b<=e)?90:100+(e-s), pf, start:s,end:e });
         }
       }
       helperBlocks.sort((a, b) => a.priority - b.priority);
@@ -2138,14 +2421,14 @@ export async function runPolaris(opts: {
       if(exact)assert(demand+Buffer.byteLength(outText,"utf8")<=inlineBudget,
         "Exact compact assembly would omit source");
       let remaining = blocks.length;
-      let anyOmitted = false;
+      let anyOmitted = prepared.some(pf=>pf.coarseOmitted)||helperBlocks.length>MAX_COMPACT_HELPERS;
       const includedFiles = new Set<string>();
 
       for (const b of blocks) {
         const usedBytes = Buffer.byteLength(outText, "utf8");
         const available = Math.max(0, inlineBudget - usedBytes);
         const size = blockBytes(b);
-        const budget = demand <= available ? size : Math.floor(available / Math.min(remaining, 3));
+        const budget = demand <= available || (b.priority<0&&size<=available) ? size : Math.floor(available / Math.min(remaining, 3));
         demand -= size;
         remaining--;
         if (budget < 48) {
@@ -2185,31 +2468,24 @@ export async function runPolaris(opts: {
       if(exact)assert(Buffer.byteLength(outText,"utf8")<=inlineBudget,"Exact compact byte limit");
     } else {
       let bytes = 0;
-      for (const pf of prepared) {
-        if (truncated) break;
-        const merged = mergeRanges([...pf.primaryRanges, ...pf.helperRanges]);
-        const fileChunks: string[] = [];
-        for (const [lo, hi] of merged) {
-          const header = `=== ${pf.absPath} (lines ${lo}-${hi} / ${pf.lines.length}) ===`;
-          const body = pf.lines
-            .slice(lo - 1, hi)
-            .map((l, idx) => `${lo + idx}|${l}`)
-            .join("\n");
-          const block = `${header}\n${body}`;
-          const size = Buffer.byteLength(block, "utf8") + 2;
-          if (bytes + size > MAX_ASSEMBLED_BYTES && sections.length > 0) {
-            truncated = true;
-            break;
-          }
-          fileChunks.push(block);
-          blockCount++;
-          bytes += size;
-        }
-        if (fileChunks.length) {
-          assembledFiles.push(pf.absPath);
-          sections.push(fileChunks.join("\n\n"));
-        }
+      const focused=prepared.some(p=>p.focusRanges.length>0);
+      const primaryBlocks=prepared.flatMap(pf=>{
+        const merged=mergeRanges([...pf.primaryRanges,...pf.helperRanges]);
+        if(!focused||!pf.focusRanges.length)return merged.map(range=>({pf,range}));
+        return subtractRanges(merged,mergeRanges(pf.focusRanges,1)).map(range=>({pf,range}));
+      });
+      const allBlocks=focused?[...primaryBlocks.filter(b=>!b.pf.coarseOmitted&&!b.pf.focusRanges.length),
+        ...prepared.flatMap(pf=>mergeRanges(pf.focusRanges,1).map(range=>({pf,range}))),
+        ...primaryBlocks.filter(b=>b.pf.coarseOmitted||b.pf.focusRanges.length)]:primaryBlocks;
+      for(const {pf,range:[lo,hi]} of allBlocks){
+        const header=`=== ${pf.absPath} (lines ${lo}-${hi} / ${pf.lines.length}) ===`;
+        const body=pf.lines.slice(lo-1,hi).map((l,idx)=>`${lo+idx}|${l}`).join("\n");
+        const block=`${header}\n${body}`,size=Buffer.byteLength(block,"utf8")+2;
+        if(bytes+size>MAX_ASSEMBLED_BYTES&&sections.length){truncated=true;break;}
+        sections.push(block);bytes+=size;blockCount++;
+        if(!assembledFiles.includes(pf.absPath))assembledFiles.push(pf.absPath);
       }
+      if(prepared.some(pf=>pf.coarseOmitted))truncated=true;
     }
     if (exact) {
       assert(!truncated&&exact.every(d=>assembledFiles.includes(d.abs)),"Exact assembly lost a requested file");

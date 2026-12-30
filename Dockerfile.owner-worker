@@ -15,7 +15,7 @@ RUN apt-get update \
     && mkdir -p /workspace/.vega-users /run/vega-relay \
     && chmod 0711 /workspace/.vega-users
 COPY docker/cloud-supervisor.mjs docker/cloud-worker.mjs docker/cloud-run.mjs docker/owner-worker.mjs docker/owner-connector.mjs /app/docker/
-COPY shared/cloud-wire.mjs shared/owner-docker.mjs /app/shared/
+COPY shared/cloud-wire.mjs shared/polaris-source.mjs shared/owner-docker.mjs /app/shared/
 COPY local/extension/vega-chrome /app/extension
 COPY docker/chromium-policy.json /etc/chromium/policies/managed/vega.json
 COPY docker/fonts.conf /etc/fonts/local.conf

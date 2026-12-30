@@ -161,6 +161,9 @@ export class CloudRuntime {
       await closeOwnerRelay(key,old);
     });
   }
+  readPolarisSource(root:string,path:string,maxBytes:number,known?:{size:number;mtimeMs:number;ino:number;dev:number}):Promise<{meta:{size:number;mtimeMs:number;ino:number;dev:number};data?:Buffer;unchanged?:boolean}> {
+    return cloudRequest(socketPath(),{kind:"fs",owner:this.owner,method:"readPolarisSource",args:[root,path,maxBytes,known??null],...(this.expectedGeneration?{generation:this.expectedGeneration}:{})}) as Promise<any>;
+  }
   readRange(path: string, offset: number, length: number): Promise<Buffer> {
     return cloudRequest(socketPath(), { kind: "fs", owner: this.owner, method: "readRange", args: [path, offset, length], ...(this.expectedGeneration?{generation:this.expectedGeneration}:{}) }) as Promise<Buffer>;
   }

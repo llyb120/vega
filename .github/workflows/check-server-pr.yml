@@ -57,6 +57,10 @@ jobs:
           rg --version
           node --import tsx --test --test-concurrency=1 --test-timeout=30000 \
             tests/polaris-multi-definition-experiment.test.ts \
+            tests/polaris-nova-parity.test.ts \
+            tests/polaris-ts-dependencies.test.ts \
+            tests/polaris-go.test.ts \
+            tests/polaris-source.test.ts \
             tests/code-tools.test.ts \
             tests/provider-polaris-history.test.ts \
             tests/tool-argument-recovery.test.ts \
@@ -362,10 +366,14 @@ jobs:
           CGO_ENABLED: '0'
         run: |
           set -o pipefail
-          go test -json -mod=readonly -run '^Test(NativeBashOutputCursorWire|OutputCursorAtomicArmAndSnapshot|CursorCancelIsNotCommandCancel|DirectHelloCapabilitiesWireOpsAndRelaySurvivesReconnect)$' -count=1 . | tee "$RUNNER_TEMP/vega-native-shell.jsonl"
+          if ! command -v rg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ripgrep
+          fi
+          go test -json -mod=readonly -run '^Test(NativeBashOutputCursorWire|OutputCursorAtomicArmAndSnapshot|CursorCancelIsNotCommandCancel|DirectHelloCapabilitiesWireOpsAndRelaySurvivesReconnect|PolarisBoundedWorkspaceRead|PolarisNativeAdmittedCatalog)$' -count=1 . | tee "$RUNNER_TEMP/vega-native-shell.jsonl"
           python3 - "$RUNNER_TEMP/vega-native-shell.jsonl" <<'PYTHON'
           import json, sys
-          expected = {"TestNativeBashOutputCursorWire", "TestOutputCursorAtomicArmAndSnapshot", "TestCursorCancelIsNotCommandCancel", "TestDirectHelloCapabilitiesWireOpsAndRelaySurvivesReconnect"}
+          expected = {"TestNativeBashOutputCursorWire", "TestOutputCursorAtomicArmAndSnapshot", "TestCursorCancelIsNotCommandCancel", "TestDirectHelloCapabilitiesWireOpsAndRelaySurvivesReconnect", "TestPolarisBoundedWorkspaceRead", "TestPolarisNativeAdmittedCatalog"}
           with open(sys.argv[1]) as source:
               passed = {row.get("Test") for row in map(json.loads, source) if row.get("Action") == "pass"}
           if not expected <= passed:

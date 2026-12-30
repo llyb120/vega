@@ -1,8 +1,9 @@
 import * as fs from "node:fs/promises";
+import { readPolarisSource } from "../shared/polaris-source.mjs";
 import { encode, decode, MAX_FRAME } from "../shared/cloud-wire.mjs";
 
 // Only this fixed worker is used for filesystem RPC; it is already running with the tenant's UID.
-const methods = new Set(["access", "readFile", "readRange", "writeFile", "stat", "lstat", "mkdir", "rm", "realpath", "rename", "unlink", "chmod", "readdir", "cp", "mkdtemp", "readlink", "signal"]);
+const methods = new Set(["access", "readFile", "readRange", "readPolarisSource", "writeFile", "stat", "lstat", "mkdir", "rm", "realpath", "rename", "unlink", "chmod", "readdir", "cp", "mkdtemp", "readlink", "signal"]);
 const MAX_RANGE_BYTES = 32 * 1024 * 1024;
 try {
   if (process.platform !== "linux" || process.getuid() < 10001 || process.geteuid() !== process.getuid()) throw Error("User filesystem identity missing");
@@ -20,7 +21,9 @@ try {
     if (!st.isFile() || st.size > 64 * 1024 * 1024) throw Error("Regular file up to 64MiB required");
   }
   let value;
-  if (method === "readRange") {
+  if (method === "readPolarisSource") {
+    value = await readPolarisSource(...args);
+  } else if (method === "readRange") {
     const [filePath, offset, length] = args;
     if (typeof filePath !== "string" || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length <= 0 || length > MAX_RANGE_BYTES) {
       throw Error("Invalid readRange arguments");

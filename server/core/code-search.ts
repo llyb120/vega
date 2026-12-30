@@ -47,6 +47,8 @@ const MAX_GREP_BYTES = 32 * 1024;
 const MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024;
 
 export type GlobResult = {
+  /** Bounded native admitted catalog; internal proof only. */
+  nativeCatalog?: string[];
   root: string;
   pattern?: string;
   files: string[];
@@ -65,6 +67,8 @@ export type GrepMatch = {
 export type GrepResult = {
   /** Present only for internal complete-native proof requests. */
   nativeSearches?: number;
+  /** Internal preflight union completed without truncation. */
+  nativeComplete?:true;
   root: string;
   pattern: string;
   matches: GrepMatch[];
@@ -285,6 +289,7 @@ export async function runGlob(opts: {
   path: string;
   pattern?: string;
   requireCompleteNative?: boolean;
+  recordCatalog?: boolean;
   maxResults?: number;
   signal: AbortSignal;
   cloud?: CloudRuntime;
@@ -304,7 +309,7 @@ export async function runGlob(opts: {
     const r = await opts.local.hub.request(
       opts.local.agent,
       "file",
-      { op: "glob", cwd: opts.cwd, path: root, pattern: pattern || "", maxResults },
+      { op: "glob", cwd: opts.cwd, path: root, pattern: pattern || "", maxResults,...(opts.recordCatalog?{recordCatalog:true}:{}) },
       opts.signal,
     );
     if (r.error === "Unknown file operation") {
@@ -318,13 +323,18 @@ export async function runGlob(opts: {
       files,
       total: typeof r.total === "number" ? r.total : files.length,
       truncated: !!r.truncated,
+      ...(opts.recordCatalog&&r.nativeCatalogProtocol==="rg-nul-v1"&&Array.isArray(r.nativeCatalog)&&r.nativeCatalog.length<=4000&&r.nativeCatalog.every((f:any)=>typeof f==="string"&&f===f.trim()&&!/[\r\n\0\ufffd]/.test(f))?{nativeCatalog:r.nativeCatalog as string[]} : {}),
     };
   }
 
   const st = await (opts.cloud?.fs || { stat }).stat(root);
   assert(st.isDirectory(), `Directory required: ${root}`);
 
-  const rgArgs = ["--files", "--color=never", ...rgExcludeArgs()];
+  const nativeProof=opts.requireCompleteNative||opts.recordCatalog;
+  // A line-delimited listing cannot prove file identity: POSIX filenames
+  // may themselves contain newline bytes. Keep the legacy ordinary glob
+  // output route, but require one NUL-framed native query for any proof.
+  const rgArgs = ["--files", "--color=never",...(nativeProof?["--null"]:[]), ...rgExcludeArgs()];
   if (pattern) rgArgs.push("--glob", pattern);
   rgArgs.push(root);
 
@@ -334,19 +344,35 @@ export async function runGlob(opts: {
   if (opts.requireCompleteNative) opts.signal.throwIfAborted();
   const res = await runProcess("rg", rgArgs, root, opts.signal, 20_000, launch, opts.requireCompleteNative===true);
   if (!res.enoent && (res.exitCode === 0 || res.exitCode === 1)) {
-    const rawLines = res.stdout
-      .split(/\r?\n/)
-      .map((l) => toAbsoluteResultPath(root, l, windows))
-      .filter(Boolean)
-      .sort();
-    const truncated = rawLines.length > maxResults;
+    let malformed=false;
+    let rawLines:string[];
+    if(nativeProof){
+      const pathLib=windows?win32:posix;
+      const ended=!res.stdout||res.stdout.endsWith("\0");
+      malformed=!ended||res.stdout.includes("\ufffd");
+      // Do not turn any fragment of an unfinished/invalid path into a
+      // displayed or admitted filename, even when falling back later.
+      const entries=res.stdout.split("\0");entries.pop();
+      rawLines=[];
+      for(const name of entries){
+        if(!name||name!==name.trim()||/[\r\n\ufffd]/.test(name)){malformed=true;continue;}
+        const file=toAbsoluteResultPath(root,name,windows);
+        const rel=pathLib.relative(root,pathLib.resolve(file));
+        if(!rel||rel===".."||rel.startsWith(".."+pathLib.sep)||pathLib.isAbsolute(rel)){malformed=true;continue;}
+        rawLines.push(file);
+      }
+      rawLines.sort();
+    }else rawLines=res.stdout.split(/\r?\n/).map(l=>toAbsoluteResultPath(root,l,windows)).filter(Boolean).sort();
+    const truncated = malformed||rawLines.length > maxResults;
+    const unique=new Set(rawLines).size===rawLines.length;
     if (opts.requireCompleteNative) {
       opts.signal.throwIfAborted();
-      assert(!res.stderr.trim()&&!truncated&&res.stdout.length<(4<<20)&&
-        new Set(rawLines).size===rawLines.length,"Exact native catalog was incomplete");
+      assert(!res.stderr.trim()&&!truncated&&res.stdout.length<(4<<20)&&unique,
+        "Exact native catalog was incomplete");
     }
     const files = rawLines.slice(0, maxResults);
-    return { root, ...(pattern ? { pattern } : {}), files, total: files.length, truncated };
+    const nativeCatalog=opts.recordCatalog&&!malformed&&!res.stderr.trim()&&rawLines.length<=4000&&res.stdout.length<(4<<20)&&unique?rawLines:undefined;
+    return { root, ...(pattern ? { pattern } : {}), files, total: files.length, truncated,...(nativeCatalog?{nativeCatalog}:{}) };
   }
 
   if (opts.requireCompleteNative) throw new Error("Exact native catalog did not complete; use ordinary selection");
@@ -550,6 +576,8 @@ export async function runGrep(opts: {
   regex?: boolean;
   /** Internal exact-selection proof: only a complete native rg JSON search is sufficient. */
   requireCompleteNative?: boolean;
+  /** Only return actual native JSON prefix; never invoke a fallback scan. */
+  nativePrefixOnly?:boolean;
   ignoreCase?: boolean;
   context?: number;
   maxResults?: number;
@@ -566,8 +594,8 @@ export async function runGrep(opts: {
   const context = Math.max(0, Math.min(5, Number.isInteger(opts.context) ? opts.context! : 0));
   const maxResults = Math.max(1, Math.min(MAX_GREP_RESULTS, opts.maxResults ?? 60));
 
-  if (opts.requireCompleteNative) {
-    opts.signal.throwIfAborted();
+  if (opts.requireCompleteNative||opts.nativePrefixOnly) {
+    opts.signal?.throwIfAborted();
     assert(!opts.local && !context, "Exact native search cannot use a remote/fallback or context scan");
   }
 
@@ -608,10 +636,10 @@ export async function runGrep(opts: {
   rgArgs.push("-e", opts.pattern, "--", root);
 
   // IPC stat above may outlive the exact probe's deadline.
-  if (opts.requireCompleteNative) opts.signal.throwIfAborted();
+  if (opts.requireCompleteNative||opts.nativePrefixOnly) opts.signal?.throwIfAborted();
   const launch = opts.cloud?.launch("rg", rgArgs, isAbsolute(execCwd) ? execCwd : opts.cwd);
-  if (opts.requireCompleteNative) opts.signal.throwIfAborted();
-  const res = await runProcess("rg", rgArgs, opts.cwd, opts.signal, 25_000, launch, opts.requireCompleteNative===true);
+  if (opts.requireCompleteNative||opts.nativePrefixOnly) opts.signal?.throwIfAborted();
+  const res = await runProcess("rg", rgArgs, opts.cwd, opts.signal, 25_000, launch, opts.requireCompleteNative===true||opts.nativePrefixOnly===true);
   if (!res.enoent && (res.exitCode === 0 || res.exitCode === 1)) {
     const parsed = parseRgJsonOutput(res.stdout, root, windows, maxResults, context);
     let nativeSearches: number | undefined;
@@ -631,10 +659,22 @@ export async function runGrep(opts: {
         "Exact native search lacks a complete native result summary");
       nativeSearches=summary.data.stats.searches;
     }
+    let nativeComplete=false;
+    if(opts.nativePrefixOnly){
+      opts.signal?.throwIfAborted();
+      if(res.stderr.trim())throw Error("Native prefix emitted diagnostics");
+      if(!parsed.truncated&&parsed.matches.length<maxResults&&res.stdout.length<(4<<20)){
+        try{
+          const events=res.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line)),summary=events.at(-1),hits=events.filter(e=>e.type==="match");
+          nativeComplete=summary?.type==="summary"&&summary.data?.stats?.matched_lines===hits.length&&hits.length===parsed.matches.length&&
+            hits.every(e=>typeof e.data?.path?.text==="string"&&typeof e.data?.lines?.text==="string"&&Number.isSafeInteger(e.data?.line_number));
+        }catch{}
+      }
+    }
     return { root, pattern: opts.pattern, matches: parsed.matches, total: parsed.matches.length, truncated: parsed.truncated,
-      ...(nativeSearches!==undefined&&{nativeSearches}) };
+      ...(nativeSearches!==undefined&&{nativeSearches}),...(nativeComplete?{nativeComplete:true as const}:{}) };
   }
-  if (opts.requireCompleteNative) throw new Error("Exact native search did not complete; use ordinary selection");
+  if (opts.requireCompleteNative||opts.nativePrefixOnly) throw new Error("Exact native search did not complete; use ordinary selection");
   if (!res.enoent && res.exitCode === 2 && res.stderr) {
     throw new Error(`grep error: ${res.stderr.trim().slice(0, 400)}`);
   }
