@@ -19,6 +19,7 @@ import {
 } from "./util";
 import { mergeUsageRaw, RequestMeter, usageCounts, wireOutputLimits, type WireOutputLimits, type LengthFinishReason, type OutputLengthDiagnostic, type UsageScope, type UsageSink } from "./request-usage";
 import { isTokenBudgetTrippedError } from "./token-budget";
+import { RESPONSES_ERROR_PREFIX, invalidResponsesEncryptedContent } from "./responses-errors";
 import { isUserScopedSelection, type ProviderScope } from "../../shared/user-config";
 export type Tool = { name: string; description: string; parameters: Obj };
 export function normalizeUsage(api: string, u: Obj) {
@@ -1466,6 +1467,25 @@ export class Providers {
     let sentOutputLimits: WireOutputLimits | undefined;
     const diagnoseLength = (reason: LengthFinishReason, usage?: unknown) =>
       meter.recordOutputLength(reason, sentOutputLimits, usage);
+    // The same failed HTTP attempt may be inspected by cache compatibility,
+    // Responses recovery and final diagnostics. Consume the bounded prefix once.
+    const errorPrefixes = new WeakMap<Response, Buffer>();
+    const errorPrefix = async (response: Response) => {
+      const prior = errorPrefixes.get(response);
+      if (prior) return prior;
+      const bytes = await readPrefix(response, model.api === "openai-responses" && response.status === 400
+        ? RESPONSES_ERROR_PREFIX : 4096, signal);
+      errorPrefixes.set(response, bytes);
+      return bytes;
+    };
+    const privateCiphertext = (bytes: Buffer) => model.api === "openai-responses" && messages.some(m =>
+      m.opaque?.some(item => item.type === "reasoning" && typeof item.encrypted_content === "string" &&
+        item.encrypted_content.length >= 16 && bytes.includes(item.encrypted_content.slice(0, 16))));
+    const errorSummary = (bytes: Buffer) => model.api === "openai-responses" && invalidResponsesEncryptedContent(bytes)
+      ? "Responses reasoning history could not be decrypted (invalid_encrypted_content)"
+      : privateCiphertext(bytes) ? "Responses HTTP error (encrypted history omitted)" : undefined;
+    const observeFailure = (bytes: Buffer) =>
+      meter.observeError(bytes, errorSummary(bytes));
     const send = async (path: string, body: Obj, redirect: RequestRedirect = model.localAuth || model.api === "codebuddy" ? "manual" : "follow") => {
       const traceCache = this.onRequestUsage && model.api === "openai-completions" && /claude/i.test(model.id) && model.options.cacheRetention !== "none";
       const post = () => {
@@ -1476,10 +1496,13 @@ export class Providers {
       let res = await post();
       const dropped: CacheFeature[] = [];
       while (res.status === 400) {
-        const bytes = await readPrefix(res, 4096, signal);
-        const feature = downgradeCacheBody(model, body, bytes.toString(), dropped);
-        if (!feature) return new Response(bytes, { status: res.status, headers: res.headers });
-        meter.observeError(bytes);
+        const bytes = await errorPrefix(res);
+        // Explicit invalid encrypted history is not a cache-option error,
+        // even when its gateway message also mentions a cache setting.
+        const feature = model.api === "openai-responses" && invalidResponsesEncryptedContent(bytes)
+          ? undefined : downgradeCacheBody(model, body, bytes.subarray(0,4096).toString(), dropped);
+        if (!feature) return res;
+        observeFailure(bytes);
         dropped.push(feature);
         res = await post(); // Each feature can be removed at most once per body.
       }
@@ -1488,29 +1511,48 @@ export class Providers {
       return res;
     };
     let response = await send(path, body);
-    if (
-      !response.ok &&
-      continuation &&
-      [400, 404, 409, 422].includes(response.status)
-    ) {
-      meter.observeError(await readPrefix(response, 4096, signal));
-      negativeContinuationCache.deny(continuationCapabilityKey(model));
-      delete body.previous_response_id;
-      body.input = (await bodyFor(
-              model,
-              system,
-              wireRows(messages),
-              tools,
-              this.resolveImage,
-              promptCacheKey,
-              undefined,
-              bodyImageOpts,
-              calibration,
-            )).body.input;
+    let discardedReasoning = false;
+    // This loop runs before a stream is opened or any model output is emitted.
+    // At most one full-history continuation fallback plus one encrypted-history
+    // fallback; no stored messages, tool side effects or unrelated routes change.
+    while (!response.ok && model.api === "openai-responses") {
+      signal.throwIfAborted();
+      const bytes = await errorPrefix(response);
+      const invalidReasoning = response.status === 400 && invalidResponsesEncryptedContent(bytes);
+      // Keep the existing broad 4xx continuation compatibility fallback.
+      // Only a positive encryption error opts in to the new history filter.
+      const rejectedCheckpoint = continuation && !invalidReasoning &&
+        [400, 404, 409, 422].includes(response.status);
+      if (invalidReasoning && !discardedReasoning) {
+        // Without a hidden continuation or any replayed reasoning there is
+        // nothing we can safely repair. Preserve the original failure.
+        if (!continuation && !body.previous_response_id && !body.input.some((item: Obj) => item.type === "reasoning")) break;
+      } else if (!rejectedCheckpoint) break;
+      observeFailure(bytes);
+      if (continuation) {
+        delete body.previous_response_id;
+        body.input = (await bodyFor(model, system, wireRows(messages), tools,
+          this.resolveImage, promptCacheKey, undefined, bodyImageOpts, calibration)).body.input;
+        continuation = false;
+        if (rejectedCheckpoint) {
+          // Preserve the existing compatibility cache for ordinary continuation
+          // fallback. Invalid encryption alone says nothing about support
+          // for future checkpoints or other credentials/deployments.
+          negativeContinuationCache.deny(continuationCapabilityKey(model));
+          const state = this.checkpoints.get(checkpointKey);
+          if (state?.owner === owner) state.disabled = true;
+        }
+      }
+      if (invalidReasoning) {
+        discardedReasoning = true;
+        delete body.previous_response_id;
+        body.input = body.input.filter((item: Obj) => item.type !== "reasoning");
+      }
+      // Re-use the ordinary wire body: user/assistant text, image blocks,
+      // exact function call IDs/results, instructions, model and new effort
+      // all survive. The next successful response can make a fresh checkpoint.
+      signal.throwIfAborted();
       response = await send(path, body);
-      continuation = false;
-      const state = this.checkpoints.get(checkpointKey);
-      if (state?.owner === owner) state.disabled = true;
     }
     const signedRows = messages.some(
       (m) =>
@@ -1525,9 +1567,9 @@ export class Providers {
       model.api === "anthropic-messages" &&
       signedRows
     ) {
-      const bytes = await readPrefix(response, 4096, signal);
-      meter.observeError(bytes);
+      const bytes = await errorPrefix(response);
       if (/invalid.*signature/i.test(bytes.toString())) {
+        observeFailure(bytes);
         const unsigned = messages.map((m) => ({
           ...m,
           signature: undefined,
@@ -1547,16 +1589,12 @@ export class Providers {
                 calibration,
               );
         response = await send(retry.path, retry.body, "manual");
-      } else
-        response = new Response(bytes, {
-          status: 400,
-          headers: response.headers,
-        });
+      }
     }
     if (!response.ok) {
-      const bytes = await readPrefix(response, 4096, signal);
-      meter.observeError(bytes);
-      const data = bytes.toString()
+      const bytes = await errorPrefix(response);
+      observeFailure(bytes);
+      const data = (errorSummary(bytes) ?? bytes.toString())
         .split(model.apiKey || "\u0000")
         .join("[redacted]");
       throw new ProviderError(
@@ -1830,17 +1868,15 @@ export class Providers {
               "length",
               { outputLengthDiagnostic: diagnoseLength("max_output_tokens", result.usage) },
             );
-          if (
-            ["response.failed", "response.incomplete", "error"].includes(type)
-          )
+          if (["response.failed", "response.incomplete", "error"].includes(type)) {
+            const rawError = JSON.stringify(data.response?.error || data.error || {});
+            // A stream failure after output cannot be replayed. It still
+            // must not surface an encrypted-history echo in diagnostics.
+            const safe = errorSummary(Buffer.from(rawError).subarray(0, RESPONSES_ERROR_PREFIX)) ?? rawError;
             throw new ProviderError(
-              `Provider ${type}: ${clip(
-                JSON.stringify(data.response?.error || data.error || {})
-                  .split(model.apiKey || "\u0000")
-                  .join("[provider key redacted]"),
-                1000,
-              )}`,
+              `Provider ${type}: ${clip(safe.split(model.apiKey || "\u0000").join("[provider key redacted]"), 1000)}`,
             );
+          }
         } else {
           for (const choice of data.choices || []) {
             if (choice.index && choice.index !== 0) continue;
