@@ -31,8 +31,8 @@ app.mount('#fixture');const timeout=Date.now()+12000;
  check(dlg().open && quote()===lines[0]&&!dlg().innerText.includes('RAW_TRANSPORT'),'wrong or missing exact source or not open');
  if(mode==='source'){document.querySelector('#result').textContent='PASS';return;}
  dlg().querySelector('.reading-close').click();await settle();check(document.activeElement===find(0),'keyboard focus not restored');
- find(2).click();await settle();check(dlg().open&&dlg().querySelectorAll('.reading-premises button').length===2,'missing real inference premises');
- dlg().querySelectorAll('.reading-premises button')[1].click();await settle();check(dlg().querySelector('.reading-exact')?.textContent.includes('前提 [2] 逐字一致')&&dlg().querySelectorAll('.reading-premises button')[1].textContent.includes(lines[1]),'wrong premise quote');
+ find(2).click();await settle();
+ check(dlg().open&&!quote()&&dlg().innerText.includes('没有这句话可核对的')&&!dlg().querySelector('.reading-premises'),'legacy premises must not grant a direct source');
  check(document.body.scrollWidth<=innerWidth+1&&dlg().scrollWidth<=dlg().clientWidth+1,'horizontal overflow');
  if(mode==='path'){document.querySelector('#result').textContent='PASS';return;}
  dlg().querySelector('.reading-close').click();await settle();revoked=true;find(0).click();await settle();check(!quote()&&dlg().innerText.includes('无权查看'),'revoked raw reused');dlg().querySelector('.reading-close').click();await settle();

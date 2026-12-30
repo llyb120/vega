@@ -15,9 +15,9 @@ const unavailable = computed(() => {
 </script>
 
 <template>
-  <section class="coverage-overview" aria-label="证据链覆盖率">
+  <section class="coverage-overview" aria-label="需求覆盖率">
     <header>
-      <strong>证据链覆盖率</strong>
+      <strong>需求覆盖率</strong>
       <span v-if="display.denominator">{{ display.scope === "registered" ? "仅统计已登记的" : "共" }} {{ display.denominator }} 项要求</span>
     </header>
     <div class="coverage-rates">

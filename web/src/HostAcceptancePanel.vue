@@ -1,9 +1,8 @@
 <script setup vapor>
 import { isReportStatementSurface, reportCitationSourceAllowed, reportCitationScopeAllowed } from "../../shared/host-delivery-proof";
-import { computed, nextTick, onBeforeUnmount, ref, shallowRef, useId, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { deliveryVersionPath } from "./export-meta.js";
 import Icon from "./Icon.vue";
-import HostCausalIndex from "./HostCausalIndex.vue";
 import ProofExcerpt from "./ProofExcerpt.vue";
 import ProofResults from "./ProofResults.vue";
 import ProofCoverage from "./ProofCoverage.vue";
@@ -11,12 +10,12 @@ import ReportSourceGaps from "./ReportSourceGaps.vue";
 import { hostProofDisplay } from "./host-proof-display.js";
 import { hostCoverageDisplay, hostDeliveryIssues } from "./host-coverage-display.js";
 
-const props = defineProps({ acceptance: Object, versionId: String, employeeId: String, taskId: String, groupId: String, api: Function, compact: Boolean, hideSemantic: Boolean, versionDetail: Boolean, causalIndex: Object, coverageIssues: Object, requirementSources: Array, requirementClaims: Array, requirementAssertions:Object, reportCitations:Array, reportCitationGaps:Array, openCausal: Boolean, loadDetail: Function });
+const props = defineProps({ acceptance: Object, versionId: String, employeeId: String, taskId: String, groupId: String, api: Function, compact: Boolean, hideSemantic: Boolean, versionDetail: Boolean, coverageIssues: Object, requirementSources: Array, requirementClaims: Array, requirementAssertions:Object, reportCitations:Array, reportCitationGaps:Array, loadDetail: Function });
 const status = computed(() => props.acceptance?.semantic === "not_performed" && props.acceptance?.factsVersion === 1 ? props.acceptance : null);
 const display = computed(() => hostCoverageDisplay(status.value));
 const issues = computed(() => hostDeliveryIssues(status.value, props.versionDetail ? props.coverageIssues : undefined));
-const issueLimit = ref(8), overviewEl=ref(null), technical=ref(null);
-const proofView=computed(()=>hostProofDisplay(display.value,issues.value,props.versionDetail?props.causalIndex:undefined,
+const issueLimit = ref(8), overviewEl=ref(null);
+const proofView=computed(()=>hostProofDisplay(display.value,issues.value,
   props.versionDetail?props.requirementSources:undefined,props.versionDetail?props.requirementClaims:undefined,props.versionDetail?props.requirementAssertions:undefined));
 const citations=computed(()=>{
   const s=status.value;
@@ -25,84 +24,45 @@ const citations=computed(()=>{
     /^r-[a-f0-9]{64}$/.test(c.claimId)&&/^pr-[a-f0-9]{64}$/.test(c.proofRef)&&reportCitationSourceAllowed(s,c.proofRef,c.supplementary===true)&&
     isReportStatementSurface(c.surface)&&["native_observation","tool_output"].includes(c.citationState));
 });
-// These are publication links, not requirement facts, verified conclusions or causal premises.
+// These are publication links, not requirement facts, verified conclusions.
 const publishedResults=computed(()=>{
   const groups=citations.value.map(c=>{
     const output=c.citationState==="tool_output", label=c.surface==="table_row"?"表格整行（含表头）":c.surface==="table_cell"?"报告表格":"报告原句";
     return {id:c.claimId,label,items:[{key:c.claimId,label,claim:c.text,title:c.text,quote:c.evidenceText,
-      same:c.text===c.evidenceText,surface:c.surface,ref:{...c,reportCitation:true},path:false,premises:[],
+      same:c.text===c.evidenceText,surface:c.surface,ref:{...c,reportCitation:true},
       badge:output?"工具返回":"来源记录",tone:output?"warn":"normal",basis:output?"工具返回原文":"引用原文",
       limit:output?"只确认工具返回过这段内容，不代表结论已获独立验证。":"已定位引用出处，未判断其能否支持整句结论。"}]};
   });
   return groups.length?{...proofView.value.results,groups:status.value?.scope==="unknown"?[...groups,...proofView.value.results.groups]:[...proofView.value.results.groups,...groups]}:proofView.value.results;
 });
 const kind = computed(() => status.value?.kind === "host_gaps" ? "交付条件有缺口" : status.value?.kind === "host_partial" ? "部分成果" : "已检查交付条件");
-const claimPairing = computed(() => {
-  const paired = proofView.value.cards.filter(fact => fact.claimLinked).length;
-  const unpaired = proofView.value.unresolved.filter(issue => issue.claimText && !issue.fact?.claimLinked);
-  const grouped = proofView.value.cards.filter(fact => fact.assertions.length);
-  if (!paired && !unpaired.length && !grouped.length) return;
-  const unlinked = new Set((props.requirementClaims || []).filter(claim => claim?.citationState === "unlinked").map(claim => claim.factId));
-  if (unpaired.some(issue => !unlinked.has(issue.fact?.id))) return;
-  const groupedPaired=grouped.filter(fact=>fact.assertions.every(a=>a.proofRef&&a.citationState!=="unlinked")).length;
-  return {total:paired+unpaired.length+grouped.length,paired:paired+groupedPaired,
-    multi:!!grouped.length||!!(props.versionDetail&&props.requirementAssertions?.omitted)};
-
-});
 const pendingPreview=computed(()=>proofView.value.pending.slice(0,2).map(x=>x.label).join("、"));
-const prefix = useId();
-const tabs = [
-  { key: "evidence", title: "结论依据", icon: "file-text" },
-  { key: "graph", title: "证据推导图", icon: "graph" },
-];
-const activeTab = ref("evidence"), filterKey = shallowRef(null);
-function selectTab(key, resultKey = null) {
-  clear();
-  filterKey.value = resultKey;
-  if (technical.value) technical.value.open = false;
-  activeTab.value = key;
-  if (resultKey) nextTick(() => {
-    const tab = document.getElementById(prefix + "-tab-graph");
-    tab?.focus({preventScroll:true});
-    tab?.scrollIntoView({block:"start"});
-  });
-}
-function navigateTabs(event) {
-  const keys = ["ArrowLeft", "ArrowRight", "Home", "End"];
-  if (!keys.includes(event.key)) return;
-  event.preventDefault();
-  const key = event.key === "Home" ? "evidence" : event.key === "End" ? "graph"
-    : activeTab.value === "evidence" ? "graph" : "evidence";
-  selectTab(key);
-  document.getElementById(prefix + "-tab-" + key)?.focus();
-}
-const sourceRef = ref(""), sourceText = ref(""), sourceExcerpt=ref(""), sourceError = ref(""), sourceBusy = ref(false), nextOffset = ref(null), sourceCoverage = ref(""), sourceOrigin = ref(""), causalEvent = ref(null);
+const sourceRef = ref(""), sourceText = ref(""), sourceExcerpt=ref(""), sourceError = ref(""), sourceBusy = ref(false), nextOffset = ref(null), sourceCoverage = ref(""), sourceKey = ref(null);
 let sourceRequest;
 function clear() {
   sourceRequest?.abort(); sourceRequest = undefined;
-  sourceRef.value = ""; sourceText.value = ""; sourceExcerpt.value=""; sourceError.value = ""; sourceBusy.value = false; nextOffset.value = null; sourceCoverage.value = ""; sourceOrigin.value = ""; causalEvent.value = null;
+  sourceRef.value = ""; sourceText.value = ""; sourceExcerpt.value=""; sourceError.value = ""; sourceBusy.value = false; nextOffset.value = null; sourceCoverage.value = ""; sourceKey.value = null;
 }
-watch(() => [props.employeeId, props.taskId, props.groupId, props.versionId, props.api, props.versionDetail, status.value?.digest, props.openCausal], () => {
-  selectTab(props.openCausal && props.versionDetail ? "graph" : "evidence");
+watch(() => [props.employeeId, props.taskId, props.groupId, props.versionId, props.api, props.versionDetail, status.value?.digest], () => {
+  clear();
   issueLimit.value = 8;
-
 }, { immediate: true, flush: "sync" });
 watch(() => props.versionDetail, expanded => {
   if (expanded && overviewEl.value) {
     overviewEl.value.open = true;
-    document.getElementById(prefix + "-tab-" + activeTab.value)?.focus({preventScroll:true});
+    overviewEl.value.querySelector('summary')?.focus({preventScroll:true});
   }
 }, { flush: "post" });
 onBeforeUnmount(clear);
-async function readSource(fact, more = false, origin = "facts", eventKey = null) {
+async function readSource(fact, more = false, key = null) {
   if (!fact?.proofRef || !props.api || !props.versionId || !props.employeeId || !props.taskId) return;
-  if (!more && sourceRef.value === fact.proofRef && sourceOrigin.value === origin && causalEvent.value === eventKey) { clear(); return; }
+  if (!more && sourceRef.value === fact.proofRef && sourceKey.value === key) { clear(); return; }
   const offset = more ? nextOffset.value : 0;
   if (!Number.isSafeInteger(offset) || offset < 0) return;
   if (!more) clear();
   const controller = new AbortController();
   sourceRequest?.abort(); sourceRequest = controller;
-  sourceRef.value = fact.proofRef; sourceOrigin.value = origin; causalEvent.value = eventKey;
+  sourceRef.value = fact.proofRef; sourceKey.value = key;
   sourceBusy.value = true;
   sourceError.value = "";
   try {
@@ -138,7 +98,7 @@ async function readSource(fact, more = false, origin = "facts", eventKey = null)
 }
 const reader = computed(() => ({
   available: !!(props.api && props.versionId && props.employeeId && props.taskId),
-  key: sourceOrigin.value === "result" ? causalEvent.value : null,
+  key: sourceKey.value,
   ref: sourceRef.value, busy: sourceBusy.value, error: sourceError.value, text: sourceText.value,
   coverage: sourceCoverage.value, excerpt: sourceExcerpt.value, more: nextOffset.value !== null, read: readSource,
 }));
@@ -146,33 +106,20 @@ const availabilityLabel = value => ({ captured: "已留存原始回执", capture
 const provenance = computed(() => proofView.value.facts.filter(f => f.proofRef || f.sourceLabel || f.evidenceLabel || availabilityLabel(f.availability)));
 </script>
 <template>
-  <details v-if="status || versionDetail" ref="overviewEl" class="host-facts" :class="{compact}" :open="openCausal || !compact">
+  <details v-if="status || versionDetail" ref="overviewEl" class="host-facts" :class="{compact}" :open="!compact">
     <summary><Icon name="layers" :size="15" /><strong>结论与依据</strong>
       <span v-if="!status" class="host-facts-note">本版未留存证据摘要</span>
       <span v-else-if="!display.denominator" class="host-facts-note">覆盖率未知</span>
     </summary>
     <div class="host-facts-content">
       <ProofCoverage v-if="display && !versionDetail" :display="display" :hide-semantic="hideSemantic" />
-      <div v-if="versionDetail" class="proof-tabs" role="tablist" aria-label="结论依据与证据推导图" @keydown="navigateTabs">
-        <button v-for="tab in tabs" :key="tab.key" type="button" role="tab"
-          :id="prefix + '-tab-' + tab.key" :aria-controls="prefix + '-' + tab.key"
-          :aria-selected="activeTab === tab.key" :tabindex="activeTab === tab.key ? 0 : -1"
-          @click="selectTab(tab.key)">
-          <Icon :name="tab.icon" :size="15" />{{ tab.title }}
-          <span v-if="tab.key === 'graph' && proofView.results.paths.length">{{ proofView.results.paths.length }}</span>
-        </button>
+      <div v-if="!versionDetail && loadDetail" class="proof-actions">
+        <button type="button" @click="loadDetail()"><Icon name="file-text" :size="15" />查看结论依据</button>
       </div>
-      <div v-else-if="loadDetail" class="proof-actions">
-        <button v-for="tab in tabs" :key="tab.key" type="button" @click="loadDetail(tab.key)">
-          <Icon :name="tab.icon" :size="15" />查看{{ tab.title }}
-        </button>
-      </div>
-      <div :id="prefix + '-evidence'" :hidden="activeTab !== 'evidence'"
-        :role="versionDetail ? 'tabpanel' : undefined" :aria-labelledby="versionDetail ? prefix + '-tab-evidence' : undefined">
       <section class="host-fact-section host-requirements" aria-label="需求与结论依据">
         <p v-if="!publishedResults.groups.length && !loadDetail" class="facts-empty">本版没有可逐项对照的结论与引文。报告中仍可能有相关回答。</p>
         <p v-if="citations.length" class="facts-empty">{{ status?.scope==="unknown"?"以下是报告结论及其出处；需求覆盖范围未知，未进行语义复核。":"补充报告结论的出处不计入已登记的需求覆盖率；未进行语义复核。" }}</p>
-        <ProofResults :results="publishedResults" :reader="reader" :version-detail="versionDetail" @trace="selectTab('graph',$event)" />
+        <ProofResults :results="publishedResults" :reader="reader" />
         <ReportSourceGaps v-if="versionDetail && status && reportCitationScopeAllowed(status,true)" :gaps="reportCitationGaps" />
         <details v-if="proofView.unresolved.length || issues?.unnamedCount > 0 || issues?.omitted > 0" class="requirement-issues proof-unresolved">
           <summary>
@@ -191,20 +138,12 @@ const provenance = computed(() => proofView.value.facts.filter(f => f.proofRef |
           <p v-if="issues?.unnamedCount > 0">另有 {{ issues.unnamedCount }} 项未登记具体名称。</p>
         </details>
       </section>
-      </div>
-      <div v-if="versionDetail" :id="prefix + '-graph'" :hidden="activeTab !== 'graph'" role="tabpanel" :aria-labelledby="prefix + '-tab-graph'">
-        <ProofResults graph :results="proofView.results" :reader="reader" :filter-key="filterKey" @reset="selectTab('graph')" />
-      </div>
       <p v-if="versionDetail && requirementAssertions?.omitted>0" class="proof-limit">另有 {{ requirementAssertions.omitted }} 条报告原文片段因展示上限未列出，不影响需求项计数。</p>
       <details v-if="status && display" class="coverage-stats">
-        <summary v-if="versionDetail">证据链覆盖率<template v-if="display.denominator"> · {{ display.coverage.fraction }} 项有可核对结果</template></summary>
+        <summary v-if="versionDetail">需求覆盖率<template v-if="display.denominator"> · {{ display.coverage.fraction }} 项有可核对结果</template></summary>
         <summary v-else>统计范围与来源</summary>
         <ProofCoverage v-if="versionDetail" :display="display" :hide-semantic="hideSemantic" />
-        <div v-if="claimPairing" class="proof-pairing">
-          <p>{{ kind }}</p>
-          <p v-if="claimPairing.multi">{{ claimPairing.total }} 项要求列有报告原句，其中 {{ claimPairing.paired }} 项的每句都有引文。</p>
-          <p v-else>有报告陈述的 {{ claimPairing.total }} 项要求中，{{ claimPairing.paired }} 项已配对引文。</p>
-        </div>
+        <p class="acceptance-kind">{{ kind }}</p>
         <p class="fact-scope">{{ display.scope === "registered" ? "只统计已登记的要求，可能还有未登记项。" : display.scope === "closed" ? "统计范围已明确。" : "完整要求范围未知。" }}</p>
         <p class="coverage-explainer">{{ display.associationMetrics ? "只有程序能将原始依据与具体对象或字段对应起来，才计入第一项。" : "有结果依据的要求包括有记录的失败和来源明确未公开的结果。" }} 两项比例都按要求数计算，工具运行次数不计入。</p>
           <p v-if="display.required > 0 && display.investigationCount !== null" class="coverage-investigated">已调查 {{ display.investigationCount }} / {{ display.required }} 项（调查过不等于获得有效结果）。</p>
@@ -224,29 +163,8 @@ const provenance = computed(() => proofView.value.facts.filter(f => f.proofRef |
         </details>
         <p v-if="display.omitted > 0" class="facts-omitted">另有 {{ display.omitted }} 条记录未列出，其中可能包含工具操作。</p>
       </details>
-      <details v-if="status && display || versionDetail" ref="technical" class="proof-technical">
+      <details v-if="status && display || versionDetail" class="proof-technical">
         <summary>技术记录</summary>
-        <HostCausalIndex v-if="versionDetail" :display="proofView.graph" :relations="proofView.relations" :missing="proofView.missingRelations"
-          :fragment-refs="proofView.fragmentRefs" :facts="status?.facts"
-          :can-read="!!api && !!versionId && !!employeeId && !!taskId"
-          :selected-event="sourceOrigin === 'causal' ? causalEvent : null" :busy="sourceBusy"
-          @read-proof="({key,fact}) => readSource(fact,false,'causal',key)">
-          <template #source>
-            <div v-if="sourceOrigin === 'causal' && sourceRef" class="proof-slice" aria-label="因果链原始回执">
-              <p v-if="sourceError" role="alert">{{ sourceError }}</p><p v-else-if="sourceBusy && !sourceText" role="status">正在读取原始记录…</p>
-              <p v-if="sourceText && sourceCoverage === 'host_received_partial'">仅收到部分原始内容，无法确认完整结果。</p>
-              <div v-if="sourceExcerpt" class="proof-original-excerpt"><small>本项原始依据</small><blockquote>{{ sourceExcerpt }}</blockquote></div>
-              <details v-if="sourceText && sourceExcerpt" class="raw-source">
-                <summary>展开原始记录</summary><pre>{{ sourceText }}</pre>
-                <button v-if="nextOffset !== null" type="button" class="sm" :disabled="sourceBusy" @click="readSource({proofRef:sourceRef},true,'causal',causalEvent)">读取下一段</button>
-              </details>
-              <template v-else>
-                <pre v-if="sourceText">{{ sourceText }}</pre>
-                <button v-if="nextOffset !== null" type="button" class="sm" :disabled="sourceBusy" @click="readSource({proofRef:sourceRef},true,'causal',causalEvent)">读取下一段</button>
-              </template>
-            </div>
-          </template>
-        </HostCausalIndex>
         <section v-if="status && display" class="host-fact-section host-execution" aria-label="执行记录">
           <h4>执行回执<span>本栏留存 {{ display.execution.length }} 条</span></h4>
           <p class="execution-explainer">这里只列出本版保存的操作。单次操作失败不代表整项要求未满足。</p>
@@ -284,14 +202,8 @@ const provenance = computed(() => proofView.value.facts.filter(f => f.proofRef |
 .fact-row{display:flex;gap:8px;align-items:flex-start;min-width:0}.fact-label{flex:1;min-width:0;overflow-wrap:anywhere}
 .fact-provenance{display:flex;gap:4px 7px;flex-wrap:wrap;margin-top:4px;color:var(--muted)}.fact-provenance small{font-size:11px;overflow-wrap:anywhere}
 .source-info{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin-top:4px}.source-info small{color:var(--muted)}
-.proof-slice{margin-top:6px;min-width:0;overflow-wrap:anywhere}.proof-slice pre{white-space:pre-wrap;word-break:break-word;max-height:340px;overflow:auto;background:var(--surface-2);padding:8px;border-radius:6px;font-size:12px}
-.proof-pairing{display:flex;align-items:baseline;gap:5px 12px;flex-wrap:wrap;margin:10px 0;overflow-wrap:anywhere}
-.proof-pairing p:first-child{color:var(--text);font-weight:600}
-.proof-tabs,.proof-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
-.proof-tabs{border-bottom:1px solid var(--border)}
-.proof-tabs button{background:none;border:0;border-bottom:2px solid transparent;border-radius:0;min-height:38px;padding:0 10px;color:var(--text-2)}
-.proof-tabs button[aria-selected=true]{color:var(--accent-text);border-color:var(--accent);font-weight:600}
-.proof-tabs button span{padding:2px 5px;border-radius:5px;background:var(--surface-2);font-size:11px}
+.acceptance-kind{color:var(--text);font-weight:600;margin:10px 0}
+.proof-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
 .proof-actions button{flex:1;min-width:fit-content;color:var(--accent-text)}
 .coverage-stats>summary{padding:4px 0}
 .proof-unresolved{background:var(--warn-soft);border-color:var(--warn-border);padding:10px 12px}
@@ -302,11 +214,7 @@ const provenance = computed(() => proofView.value.facts.filter(f => f.proofRef |
 .unresolved-heading{display:flex;flex-wrap:wrap;align-items:baseline;gap:3px 8px;overflow-wrap:anywhere}
 .unresolved-heading strong{font-size:13px;color:var(--text);font-weight:500;min-width:0}
 .proof-provenance{margin:7px 0;color:var(--text-2)}
-@container proof (max-width:400px){
-  .proof-tabs button{flex:1;padding:0 3px}
-}
 .coverage-stats,.proof-technical{min-width:0;margin-top:10px;padding:7px 9px;border:1px solid var(--border);border-radius:6px}
 .coverage-stats>summary,.proof-technical>summary,.raw-source>summary{cursor:pointer;color:var(--text-2);font-size:12px;overflow-wrap:anywhere}
-.proof-original-excerpt small{color:var(--muted)}.raw-source{min-width:0;margin-top:7px}
 .compact{padding:7px 9px}
 </style>

@@ -167,7 +167,6 @@ export const REVIEW_LEDGER_KIND = "task-review-ledger";
 export const MSG_UPDATES_KIND = "msg-updates";
 export type MessageUpdatesRecord = { rev: number; entries: { seq: number; rev: number }[] };
 export type DynamicPromptRecord = {
-  completionHintFrame?:string;
   progressiveQueryDispatch?: boolean | 2;
   snapshots: Record<string, Message[]>;
   sections?: import("./prompt").DynamicSections;
