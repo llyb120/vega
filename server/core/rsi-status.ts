@@ -106,7 +106,7 @@ export async function recordRsiLastCheck(store:Store,e:string,owner:string|undef
  if(!owner)return;
  for(const plan of tasks){
   const r=plan.rsi;
-  if(r?.kind!=="plan"||!r.lastScan||r.lastCheck?.at===r.lastScan||!active(plan))continue;
+  if(r?.kind!=="plan"||!r.lastScan||r.lastCheck?.scanId===plan.scheduleStats?.latestRunId||!active(plan))continue;
   const scan=tasks.find(t=>t.id===plan.scheduleStats?.latestRunId);
   if(!scan||scan.rsi?.kind!=="scan"||scan.rsi.planId!==plan.id||scan.creatorId!==owner||scan.owner?.token!==owner||
     scan.employeeId!==e||scan.scheduleTemplateId!==plan.id||!["done","failed"].includes(scan.status)||!scan._statsCounted)continue;

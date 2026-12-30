@@ -25,12 +25,15 @@ export async function loadRows(store: Store, employee: string, state: Obj, opts?
     else if (current.task.scheduleTemplateId) tasks = await store.employeeTasks(employee);
     else {
       tasks = [{ id, data: JSON.stringify(current.task) }];
-      // An RSI completion can advance its plan's next check. Keep the common
-      // path bounded and track both rows in the same transaction.
+      // A terminal worker may wake its plan only after the last sibling.
+      // Read active rows in this transaction, never the full execution archive.
       if (current.task.rsi?.kind === "work" && current.task.rsi.planId) {
-        const plan = await store.employeeTask(current.task.rsi.planId);
-        if (plan?.employee === employee && plan.task.rsi?.kind === "plan")
-          tasks.push({ id: plan.task.id, data: JSON.stringify(plan.task) });
+        const planId=current.task.rsi.planId;
+        for(const row of await store.employeeTickTasks(employee)){
+          if(row.id===id)continue;
+          const binding=JSON.parse(row.data).rsi;
+          if(binding?.planId===planId && (binding.kind==="work" || binding.kind==="plan"))tasks.push(row);
+        }
       }
     }
   } else {
