@@ -1,3 +1,4 @@
+import {assistPromptKey} from "../shared/task-assist";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -29,6 +30,7 @@ const tab=text=>[...document.querySelectorAll('.employee-tabs button')].find(x=>
 const buttons=()=>[...document.querySelectorAll('.matter-workspace .rsi-continue-work')].filter(x=>x.getClientRects().length);
 async function run(){
  const member=new URLSearchParams(location.search).get('member');
+ const decision=new URLSearchParams(location.search).has("decision");
  const log=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:member||'rsi-action-owner',password:'synthetic-rsi-action-password'})});
  check(log.ok,'login');
  createVaporApp(App).mount('#app');
@@ -37,8 +39,24 @@ async function run(){
  tab('事项').click();await wait(()=>document.querySelector('.matter-workspace'),'actual matter workspace');
  if(member){await new Promise(r=>setTimeout(r,700));check(!buttons().length,'shared cannot see owner-only recovery');result.textContent='ok';return}
  const dir=await wait(()=>[...document.querySelectorAll('.matter-directory-item')].find(x=>x.textContent.includes('持续检查测试日志')),'exact original matter');
- check(dir.textContent.includes('需要你处理'),'owner matter surfaces attention instead of auto-follow');
- dir.click();const b=await wait(()=>buttons()[0],'direct continue button in the original timeline');
+ check(dir.textContent.includes(decision?'待你补充':'需要你处理'),'owner matter surfaces attention instead of auto-follow');
+ dir.click();
+ if(decision){
+  const timeline=()=>document.querySelector(".matter-workspace .unified-timeline");
+  const form=await wait(()=>timeline()?.querySelector(".matter-decision-actions"),"direct real RSI original question");
+  check(timeline().querySelectorAll(".matter-decision-actions").length===1,"one current direct form");
+  check(!document.querySelector(".attention-strip,.attention-notice"),"no top banner");
+  const original=form.closest("li[data-kind=decision]"),at=Number(original.dataset.at),url=location.href;
+  check(!original.querySelector(".special-decision")&&form.innerText.includes("请选择统计口径"),"question and choices directly present");
+  (await wait(()=>form.querySelector(".assist-option"),"actual original option")).click();
+  const answer=await wait(()=>timeline()?.querySelector("[data-kind=decision_reply]"),"actual reply appears as a new timeline row");
+  check(Number(answer.dataset.at)>=at&&answer!==original,"actual answer at latest timestamp");
+  await wait(()=>!timeline().querySelector(".matter-decision-actions"),"old question read only");
+  const prior=timeline().querySelector("[data-kind=decision]"),start=timeline().querySelector("[data-kind=start]");
+  check(prior&&start&&Number(start.dataset.at)<=Number(prior.dataset.at)&&location.href===url,"original matter begins at its own older event and remains on the same route");
+  result.textContent="ok";return;
+ }
+ const b=await wait(()=>buttons()[0],'direct continue button in the original timeline');
  check(buttons().length===1,'no duplicate recovery buttons');check(b.closest('li[data-kind=activity]'),'same timeline');
  check(b.textContent.trim()==='继续完成剩余工作'&&b.getBoundingClientRect().height>=40,'clear actionable button');
  b.scrollIntoView({block:'center'});const rect=b.getBoundingClientRect();check(rect.left>=0&&rect.right<=innerWidth+1,'action fits viewport');
@@ -154,11 +172,34 @@ test("real H3 owner-only paused work: exact grant/matter/root, one explicit retr
  const decision=await f.prepare("decision"),d=await decision.feed();assert.equal(d.rsiStatuses[0].state,"needs_owner");assert.equal(d.rsiStatuses[0].pausedWork,undefined);
  await decision.submit({...offer,task:decision.work.id,plan:decision.plan.id,matter:decision.plan.matterId},409);
  assert.equal((await decision.employee.findTask(decision.work.id))?.status,"waiting");
+ const decisionPath=decision.base+"/tasks/"+decision.plan.id+"/matter-decisions?task="+encodeURIComponent(decision.work.id);
+ const read=()=>f.req(decisionPath),page=await read(),card=page.cards.find((c:any)=>c.current);
+ assert(card?.decision&&card.key.startsWith("q.")&&card.text.includes("请选择统计口径"),JSON.stringify(page));
+ assert.equal(card.task,decision.work.id);assert.equal(page.matterId,decision.plan.matterId);
+ await f.req(decisionPath,undefined,404,f.memberH);
+ await f.req(decisionPath,undefined,403,f.viewerH);
+ const prompt=assistPromptKey(card.decision.task);
+ const body={id:card.task,action:"answer",text:"已交付",expectedPrompt:prompt,
+  assistChoice:{taskId:card.task,prompt,refs:[{index:0,key:card.decision.task.waitingAssist.options[0].id||card.decision.task.waitingAssist.options[0].value||card.decision.task.waitingAssist.options[0].label}]},
+  matterDecision:{matter:page.matterId,anchor:decision.plan.id,event:card.key,binding:card.decision.binding}};
+ await f.req(decision.base+"/control",body,409,f.memberH);
+ await f.req(decision.base+"/control",body);
+ const answeredTask=(await decision.employee.findTask(decision.work.id))!;assert.equal(answeredTask.status,"queued");assert.equal(answeredTask.workSession,decision.work.workSession);
+ await f.req(decision.base+"/control",body,409);
+ const history=await read(),reply=history.cards.find((c:any)=>c.kind==="decision_reply"),question=history.cards.find((c:any)=>c.kind==="decision");
+ assert(reply&&question&&!question.current&&!question.decision&&reply.at>=question.at&&reply.text.includes("已交付"),JSON.stringify(history));
+
  await t.test("actual matter timeline 390 and 1280: resume the original RSI work without navigating into execution records",{skip:process.env.VEGA_TEST_CHROME!=="1",timeout:150000},async()=>{
   for(const width of [390,1280]){
    const x=await f.prepare(),a=await x.offer(),url=f.origin+"/employees/"+x.profile.id;
    const report=await browserFixtureResult(process.env.VEGA_CHROME_PATH||"chromium",url,join(f.dir,"owner-"+width),{width,height:844,timeoutMs:45000});
    assert.equal(report,"ok",width+"px "+report);const queued=(await x.employee.findTask(x.work.id))!;assert.equal(queued.status,"queued");assert.equal(queued.workSession,x.work.workSession);assert.equal(queued.matterId,x.work.matterId);await x.submit(a,409);
+  }
+  for(const width of [390,1280]){
+   const x=await f.prepare("decision"),url=f.origin+"/employees/"+x.profile.id+"?decision=1";
+   const report=await browserFixtureResult(process.env.VEGA_CHROME_PATH||"chromium",url,join(f.dir,"decision-"+width),{width,height:844,timeoutMs:45000});
+   assert.equal(report,"ok",width+"px direct decision "+report);
+   const queued=(await x.employee.findTask(x.work.id))!;assert.equal(queued.status,"queued");assert.equal(queued.workSession,x.work.workSession);
   }
   const x=await f.prepare();
   for(const [user,width] of [["rsi-action-member",390],["rsi-action-viewer",1280]] as const){

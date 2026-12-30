@@ -68,18 +68,36 @@ const directoryRows=computed(()=>[...directory.value].sort((a,b)=>attentionRank(
 // Current original controls are carried by the authorized feed, not by a local
 // task cache. Resolve an older current request by its source, never by its title.
 const intentNoteNotice=ref("");
-const outsideDecisions=shallowRef({}),outsideActivities=shallowRef({}),decisionPosting=ref(""),decisionNotice=ref("");
-const decisionFor=(r)=>cards.value.find(c=>c.kind==="decision"&&c.task===r.task)||outsideDecisions.value[r.task];
-const decisionScope=computed(()=>[props.employeeId,selected.value,props.active,props.readOnly,loaded.value,
-  ...(choice.value?.attention?.requests||[]).map(r=>r.task+":"+r.stamp),...cards.value.filter(c=>c.kind==="decision").map(c=>c.key)].join("|"));
+const outsideDecisions=shallowRef({}),outsideActivities=shallowRef({}),decisionPosting=ref(""),decisionNotice=ref(""),settledRequests=shallowRef({});
+const pendingRequest=task=>(choice.value?.attention?.requests||[]).find(r=>r.task===task&&settledRequests.value[r.task]!==r.stamp);
+const matchingDecision=(c,r)=>!!r&&r.kind!=="resume"&&settledRequests.value[r.task]!==r.stamp&&c?.kind==="decision"&&c.task===r.task&&c.current!==false&&c.requestStamp===r.stamp;
+const decisionFor=r=>Object.values(outsideDecisions.value).find(c=>matchingDecision(c,r))||
+ cards.value.find(c=>matchingDecision(c,r));
+const decisionTasks=computed(()=>[...new Set([...(choice.value?.attention?.requests||[]).filter(r=>r.kind!=="resume").map(r=>r.task),
+ ...cards.value.flatMap(c=>c.activity?.task?[c.activity.task]:c.task?[c.task]:[])])]);
+const decisionScope=computed(()=>[props.employeeId,selected.value,props.active,props.readOnly,loaded.value,props.liveRevision,
+  ...(choice.value?.attention?.requests||[]).map(r=>r.task+":"+r.stamp),...cards.value.map(c=>c.key+":"+(c.activity?.status||"")),
+  ...decisionTasks.value].join("|"));
 watch(decisionScope,async(_key,_old,onCleanup)=>{
- const c=choice.value,bot=props.employeeId,req=new AbortController();onCleanup(()=>req.abort());outsideDecisions.value={};outsideActivities.value={};
- if(!c||props.readOnly||!props.active||!loaded.value||c.historical)return;
- const missing=(c.attention?.requests||[]).filter(r=>r.kind!=="resume"&&!decisionFor(r));
+ const c=choice.value,bot=props.employeeId,req=new AbortController();onCleanup(()=>req.abort());
+ if(!c||props.readOnly||!props.active||!loaded.value){outsideDecisions.value={};outsideActivities.value={};return;}
+ const found={};
+ for(let i=0;i<Math.max(1,decisionTasks.value.length);i+=32){
+  const query=new URLSearchParams();if(i===0)query.set("recent","1");for(const id of decisionTasks.value.slice(i,i+32))query.append("task",id);
+  try{
+   const page=await props.api("/employees/"+E(bot)+"/tasks/"+E(c.anchor)+"/matter-decisions?"+query,"GET",undefined,{signal:req.signal});
+   if(req.signal.aborted)return;
+   if(page.matterId===c.id&&Array.isArray(page.cards))for(const item of page.cards)if(item.key&&item.task)found[item.key]=item;
+  }catch{if(req.signal.aborted)return;}
+ }
+ if(req.signal.aborted)return;outsideDecisions.value=found;outsideActivities.value={};
+ const missing=(c.attention?.requests||[]).filter(r=>r.kind!=="resume"&&settledRequests.value[r.task]!==r.stamp&&!decisionFor(r));
  for(const r of missing){
-  try{const page=await props.api("/employees/"+E(bot)+"/tasks/"+E(c.anchor)+"/matter-feed?lane=timeline&decisionTask="+E(r.task),"GET",undefined,{signal:req.signal});
-   if(req.signal.aborted)return;if(page.matterId===c.id&&page.card?.task===r.task)outsideDecisions.value={...outsideDecisions.value,[r.task]:page.card};
-  }catch{if(req.signal.aborted)return;outsideDecisions.value={...outsideDecisions.value,[r.task]:null};}
+  // Old native indexed questions still work when the original DM is absent.
+  if(!c.historical)try{
+   const page=await props.api("/employees/"+E(bot)+"/tasks/"+E(c.anchor)+"/matter-feed?lane=timeline&decisionTask="+E(r.task),"GET",undefined,{signal:req.signal});
+   if(req.signal.aborted)return;if(page.matterId===c.id&&page.card?.task===r.task)outsideDecisions.value={...outsideDecisions.value,[page.card.key]:page.card};
+  }catch{if(req.signal.aborted)return;}
   if(!cards.value.some(x=>x.activity?.task===r.task)){
    try{const page=await props.api("/employees/"+E(bot)+"/matters?view=records&lane=activity&anchor="+E(c.anchor)+"&task="+E(r.task),"GET",undefined,{signal:req.signal});
     if(req.signal.aborted)return;const a=page?.id===c.id&&page.records?.find(x=>x.task===r.task);
@@ -88,19 +106,19 @@ watch(decisionScope,async(_key,_old,onCleanup)=>{
   }
  }
 });
-watch(()=>[selected.value,props.employeeId,props.readOnly,props.active],()=>{intentNoteNotice.value="";decisionNotice.value="";decisionPosting.value="";});
+watch(()=>[selected.value,props.employeeId,props.readOnly,props.active],()=>{intentNoteNotice.value="";decisionNotice.value="";decisionPosting.value="";outsideDecisions.value={};outsideActivities.value={};settledRequests.value={};});
 async function decide(card,action,payload){
  const c=choice.value,bot=props.employeeId,d=card?.decision;
- if(!props.active||props.readOnly||!c||!d||decisionPosting.value)return;
+ const request=pendingRequest(card?.task);
+ if(!props.active||props.readOnly||!c||!d||decisionPosting.value||!matchingDecision(card,request))return;
  const stillHere=()=>!dead&&props.active&&!props.readOnly&&bot===props.employeeId&&choice.value?.id===c.id;
  decisionPosting.value=d.binding;decisionNotice.value="";
  try{
   await props.api("/employees/"+E(bot)+"/control","POST",{id:card.task,action,...(action==="approve"?{approved:payload}:payload),matterDecision:{matter:c.id,anchor:c.anchor,event:card.key,binding:d.binding}});
-  if(stillHere()){decisionNotice.value="已回复原问题。";if(detail.value?.card.key===card.key)await closeEntry();}
+  if(stillHere()){settledRequests.value={...settledRequests.value,[card.task]:request.stamp};decisionNotice.value="已回复原问题。";if(detail.value?.card.key===card.key)await closeEntry();}
  }catch(e){if(stillHere())decisionNotice.value=e?.status===409?"原问题或权限已变化，未重复提交。":"未能确认回复，正在刷新原问题。";}
  finally{if(stillHere())await list(false,props.preferredTaskId,true);if(decisionPosting.value===d.binding)decisionPosting.value="";}
 }
-const pendingRequest=task=>(choice.value?.attention?.requests||[]).find(r=>r.task===task);
 const pausedWork=computed(()=>props.readOnly?[]:rsiStatuses.value.flatMap(s=>s.pausedWork||[]).filter(w=>w.matter===choice.value?.id));
 const pausedWorkFor=task=>pausedWork.value.find(w=>w.task===task);
 async function continuePausedWork(task){
@@ -115,40 +133,44 @@ async function continuePausedWork(task){
  finally{if(stillHere())await list(false,props.preferredTaskId,true);if(decisionPosting.value===w.token)decisionPosting.value="";}
 }
 const chronological=computed(()=>{
- const extra=[...Object.values(outsideDecisions.value).filter(Boolean),...Object.values(outsideActivities.value).filter(c=>!cards.value.some(x=>x.activity?.task===c.task))];
- const all=[...new Map([...extra,...cards.value].map(c=>[c.key,c])).values()];
- // A current authorized pause may predate the loaded page. Present that
- // exact host status once until its original activity is paged into view.
+ const extra=[...Object.values(outsideActivities.value).filter(c=>!cards.value.some(x=>x.activity?.task===c.task)),...Object.values(outsideDecisions.value).filter(Boolean)];
+ const all=[...new Map([...cards.value,...extra].map(c=>[c.key,c])).values()].flatMap(c=>{
+  if(c.kind!=="decision"||c.current===false||matchingDecision(c,pendingRequest(c.task)))return [c];
+  // A newly resolved or replaced request must never revive the old form
+  // during async history refresh. Only real original notice rows remain.
+  return Number.isSafeInteger(c.conversationOrder)?[{...c,current:false,title:"原问题",decision:undefined}]:[];
+ });
  for(const w of pausedWork.value)if(!all.some(c=>c.kind==="activity"&&c.activity?.task===w.task))
   all.push({kind:"activity",key:"paused-work:"+w.task,at:w.at,task:w.task,title:w.title,activity:{task:w.task,title:w.title,status:"review_paused",at:w.at,when:"progress"}});
- // Linked work can predate registration of the matter itself.
  const created=choice.value?.createdAt;
  if(!cursor.value&&created>0){
   const title=choice.value.historical?"原记录建立":all.some(c=>c.at<created)?"登记事项":"事项开始";
   all.push({kind:"start",at:created,key:"",title});
  }
  const activity=new Map(all.filter(c=>c.activity).map(c=>[c.activity.task,c.activity]));
- const decisions=new Set(all.filter(c=>c.kind==="decision").map(c=>c.task));
- // A current need for input and the corresponding current waiting state
- // are one fact. Put its authorized controls/record links on the same row.
- return all.filter(c=>c.kind!=="activity"||!decisions.has(c.task)||!["waiting","approval"].includes(c.activity?.status))
-  .map(c=>c.kind==="decision"&&activity.has(c.task)?{...c,activity:activity.get(c.task)}:c)
-  .sort((a,b)=>b.at-a.at||(a.key===b.key?0:a.key<b.key?1:-1));
+ const decisions=new Set(all.filter(c=>c.kind==="decision"&&c.current!==false).map(c=>c.task));
+ const replies=all.filter(c=>c.kind==="decision_reply");
+ const answeredNotices=new Set(replies.map(c=>c.answerNotice).filter(Boolean)),sourceRefs=new Set(replies.map(c=>c.sourceRef).filter(Boolean));
+ return all.filter(c=>c.kind!=="clarification"||!(c.answerNotice&&answeredNotices.has(c.answerNotice)||c.sourceRef&&sourceRefs.has(c.sourceRef)))
+  .map(c=>c.kind==="activity"&&decisions.has(c.task)&&["waiting","approval"].includes(c.activity?.status)?
+   {...c,questionOnTimeline:true}:c.kind==="decision"&&c.current!==false&&activity.has(c.task)?{...c,activity:activity.get(c.task)}:c)
+  .sort((a,b)=>b.at-a.at||((Number.isSafeInteger(b.conversationOrder)?b.conversationOrder:0)-(Number.isSafeInteger(a.conversationOrder)?a.conversationOrder:0))||(a.key===b.key?0:a.key<b.key?1:-1));
 });
 const stateTone=c=>{
- const status=c.activity?.status;if(c.kind==="decision"||["waiting","approval","review_pending","review_paused","blocked"].includes(status))return "waiting";
+ const status=c.activity?.status;if(c.kind==="decision"&&c.current===false||c.kind==="decision_reply")return "done";if(c.questionOnTimeline)return "";if(c.kind==="decision"||["waiting","approval","review_pending","review_paused","blocked"].includes(status))return "waiting";
  if(["failed","cancelled","stopped","sealed"].includes(status))return status==="failed"?"failed":"stopped";
  if(["running","recovering","in_progress"].includes(status))return "working";
  return nodeDone(c)||["done","completed"].includes(status)?"done":"";
 };
 const stateText=c=>c.activity?.partial?"部分交付":({done:"已完成",completed:"已完成",failed:"失败",stopped:"已停止",cancelled:"已取消",sealed:"已封存",waiting:"待你补充",approval:"待确认",running:"执行中",recovering:"恢复中",queued:"排队中",pending:"排队中",review_pending:"核验中",review_paused:"等待核验"})[c.activity?.status]||"";
-const eventIcons={intent:"target",clarification:"edit",revision:"clock",report:"file",step:"file",archive_report:"archive",archive_step:"archive",decision:"hand"};
+const eventIcons={intent:"target",clarification:"edit",revision:"clock",decision_reply:"chat",report:"file",step:"file",archive_report:"archive",archive_step:"archive",decision:"hand"};
 function eventLabel(item){
  switch(item.kind){
   case "start":return item.title;
   case "intent":return (item.current?"当前意图":"历史意图")+(item.intentVersion?" V"+item.intentVersion:"");
   case "activity":return ({finished:"执行结束",progress:"事项进展",created:"建立任务"})[item.activity.when]||"事项进展";
-  case "decision":return "需要你决定";
+  case "decision":return item.current===false?"原问题":"需要你决定";
+  case "decision_reply":return item.title||"你已回复";
   case "clarification":return item.title==="意图批注"?"意图批注":"你补充了要求";
   case "report":return item.previous?"结论已更新":"发布结论";
   case "step":return item.previous?"更新产物":"发布产物";
@@ -684,21 +706,24 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
            <span v-if="item.kind==='report'&&item.activity" class="completion-label" :class="stateTone(item)">{{stateText(item)}}</span>
           </div>
           <template v-if="item.kind==='activity'">
-           <TaskChainItem class="timeline-activity" hide-time :task="{id:item.activity.task,title:item.title,status:item.activity.status}" :activity="item.activity" :status-heading="item.title===(title||choice.title)" :selectable="item.activity.recordCount>0" @select="openActivity"/>
+           <p v-if="item.questionOnTimeline" class="historical-task-title">{{item.title}}</p>
+           <TaskChainItem v-else class="timeline-activity" hide-time :task="{id:item.activity.task,title:item.title,status:item.activity.status}" :activity="item.activity" :status-heading="item.title===(title||choice.title)" :selectable="item.activity.recordCount>0" @select="openActivity"/>
            <div v-if="pausedWorkFor(item.task)&&!readOnly" class="attention-request personal-requests" aria-label="原工作核查暂停">
             <span>核验尚未完成，原稿保留。</span>
             <button type="button" class="primary rsi-continue-work" :disabled="!!decisionPosting" @click="continuePausedWork(item.task)">继续完成剩余工作</button>
            </div>
-           <div v-else-if="pendingRequest(item.task)&&pendingRequest(item.task).kind!=='resume'&&!readOnly" class="attention-request personal-requests" :aria-label="'需要关注：'+attentionText(choice)">
+           <div v-else-if="pendingRequest(item.task)&&!decisionFor(pendingRequest(item.task))&&pendingRequest(item.task).kind!=='resume'&&!readOnly" class="attention-request personal-requests" :aria-label="'需要关注：'+attentionText(choice)">
             <button type="button" class="special-decision" @click="emit('open-task',item.task)">{{pendingRequest(item.task).kind==='approval'?'查看原审批':'打开原问题'}} <Icon name="right" :size="13"/></button>
            </div>
           </template>
           <template v-else-if="item.kind==='decision'">
-           <div v-if="!readOnly" class="personal-requests attention-request" :aria-label="'需要关注：'+attentionText(choice)">
+           <p v-if="item.current===false" class="historical-question">{{item.text}}</p>
+           <div v-else-if="!readOnly" class="personal-requests attention-request" :aria-label="'需要关注：'+attentionText(choice)">
             <MatterDecisionActions v-if="item.decision" :key="item.decision.binding" :card="item" show-question :busy="!!decisionPosting" @decide="decide"/>
-            <button v-else type="button" class="special-decision" @click="emit('open-task',item.task)">{{pendingRequest(item.task)?.kind==='approval'?'查看原审批':'打开原问题'}} <Icon name="right" :size="13"/></button>
+            <template v-else><p v-if="item.text" class="historical-question">{{item.text}}</p><button type="button" class="special-decision" @click="emit('open-task',item.task)">{{pendingRequest(item.task)?.kind==='approval'?'查看原审批':'打开原问题'}} <Icon name="right" :size="13"/></button></template>
            </div>
           </template>
+          <p v-else-if="item.kind==='decision_reply'" class="historical-question decision-answer">{{item.text}}</p>
           <template v-else-if="item.kind!=='start'">
            <button class="milestone-link" :class="{'content-link':['report','step','archive_report','archive_step'].includes(item.kind),'intent-link':item.kind==='intent'}" type="button" :aria-label="eventLabel(item)+' · '+entryTitle(item)+' · 查看详情'" :disabled="busyDetail" @click="openEntry(item)">
             <span class="milestone-title"><span>{{entryTitle(item)}}</span><Icon name="right" :size="14"/></span>
@@ -859,4 +884,5 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
 @media(max-width:480px){.event-actions{gap:0 12px}.unified-timeline .event-record{min-height:44px}}
 .unified-timeline .personal-requests{margin:4px 0 0;padding:5px 0 5px 9px;border-inline-start:2px solid var(--warn-border)}
 
+.historical-question,.historical-task-title{white-space:pre-wrap;overflow-wrap:anywhere;margin:.25rem 0;color:var(--text-2);line-height:1.55;font-size:13px}.decision-answer{color:var(--text)}
 </style>

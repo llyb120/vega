@@ -2170,6 +2170,21 @@ export class Store {
       AND (${version} IS NOT NULL OR ${requirement} IS NOT NULL OR ${this.json("$.text")} LIKE '**需求理解 · V%')
       ORDER BY seq`,key,...taskIds)).map(r=>this.parseMessage(r));
   }
+  /** Bounded native decision notices and quoted replies in one already
+   * authorized private dialog; never load a worker transcript. */
+  async matterDecisionMessages(dialog:string,tasks:readonly string[],matterSource?:{sql:string;args:readonly any[]}){
+    const ids=[...new Set(tasks)].slice(0,32);if(!ids.length&&!matterSource)return [];
+    // The optional subquery is built solely by HistoryCatalog's authorized
+    // matter-member/chain/RSI candidate selector, never from request text.
+    const list=matterSource?.sql??ids.map(()=>"?").join(","),params=matterSource?.args??ids,topic=this.json("$.topicTaskId"), quote=this.json("$.quote.taskId");
+    const first=this.db.dialect==="sqlite"?"json_extract(data,'$.tasks[0].id')":"JSON_UNQUOTE(JSON_EXTRACT(data,'$.tasks[0].id'))";
+    const status=this.db.dialect==="sqlite"?"json_extract(data,'$.tasks[0].status')":"JSON_UNQUOTE(JSON_EXTRACT(data,'$.tasks[0].status'))";
+    const role=this.json("$.role");
+    return (await this.all(`SELECT seq,data FROM messages WHERE session=? AND
+      ((actor='$task-notice' AND ${first} IN (${list}) AND ${status} IN ('waiting','approval')) OR
+       (${role}='user' AND COALESCE(${topic},${quote}) IN (${list}) AND ${this.json("$.quote.seq")} IS NOT NULL))
+      ORDER BY seq DESC LIMIT 256`,dialog,...params,...params)).map(r=>this.parseMessage(r));
+  }
   /** The message a sender already stored under its idempotency key (actorId + clientMessageId). */
   async clientMessage(key: string, actor: string, client: string) {
     const row = await this.one("SELECT seq,data FROM messages WHERE session=? AND actor=? AND client=?", key, actor, client);

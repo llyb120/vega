@@ -503,7 +503,14 @@ test("real App matter workspace shows published revisions and active intentions 
     const row=await store.append(dialog.id,{role:"user",actorId:actor.id,text:title});
     const id=String((await w.execute("",{action:"add",kind:"todo",title,text:title},undefined,undefined,[],undefined,{origin:"model_chat",actorId:actor.id,sessionId:dialog.id,dmSource:{session:dialog.id,seq:row.seq!},matterContext:{session:dialog.id,seq:row.seq!}})).value.id);
     await w.updateTask(id,t=>{t.status=status;if(status==="waiting"){t.waiting="OWNER_CONCRETE_INPUT_ONLY";t.waitingAssist={options:[{label:"使用本地测试",value:"local"}],allowCustom:false};}if(status==="approval")t.approval="MEMBER_CONCRETE_APPROVAL_ONLY";});
-    return (await w.findTask(id))!;
+    const saved=(await w.findTask(id))!;
+    if(status==="waiting"||status==="approval"){
+     const {taskNoticeId}=await import("../server/core/task-notice-id");
+     const when=Math.max(Date.now(),saved.createdAt+1);
+     await store.upsertTaskNotice(dialog.id,taskNoticeId(b.id,saved,status),()=>({role:"assistant",delivery:true,
+      text:"**需要你处理**\n\n"+(saved.waiting||saved.approval),at:when,topicTaskId:id,decisionSeq:saved.attentionSeq,tasks:[{id,title,status}]}));
+    }
+    return saved;
    };
    const first=await create(owner,o,"确认套餐需求","waiting"),second=await create(owner,o,"补充报告范围","waiting");
    const other=await create(member,m,"成员专属确认","approval"),working=await create(owner,o,"模型价格整理","running"),quiet=await create(owner,o,"已归档研究成果","done");
