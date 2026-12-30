@@ -196,7 +196,7 @@ import {
   resolveExecutionEndpoint,
   type ExecutionEndpoint,
 } from "./execution-router";
-import { absoluteFilePath, assert, clip, httpURL, id, Redactor, workspaceFile, type Obj } from "./util";
+import { absoluteFilePath, assert, clip, httpURL, id, Redactor, workspaceFile, withinRoot, type Obj } from "./util";
 import { collectStaticDirectory, type CollectedPreview } from "./previews";
 import { usageScope } from "./request-usage";
 
@@ -771,15 +771,31 @@ export class Tools {
       if (endpoint.cwd !== this.session.cwd || endpoint.side !== (this.session.localAgent ? "client" : "cloud") ||
           (endpoint.agent && endpoint.clientId !== this.session.clientId)) return;
       let dir = endpoint.cwd;
+      const absent = new Set<string>();
       if (!endpoint.agent) {
         // Resolve symlinks in the execution filesystem before looking up a
         // nested checkout. Remote agents only probe their assigned root.
         const fs = endpoint.cloud?.fs || filesystem;
-        const files = await Promise.all(paths.map(p => workspaceFile(endpoint.cwd, resolve(endpoint.cwd, p), fs)));
+        const files = await Promise.all(paths.map(async path => {
+          const file = resolve(endpoint.cwd, path);
+          if (!withinRoot(resolve(endpoint.cwd), file)) return;
+          try {
+            await fs.lstat(file);
+          } catch (error: any) {
+            // An old diagnostic write can outlive its file. Never treat an
+            // inaccessible file, dangling symlink or missing parent as absent.
+            if (error?.code !== "ENOENT" || await fs.realpath(dirname(file)) !== dirname(file)) throw error;
+            absent.add(path);
+            return file;
+          }
+          return workspaceFile(endpoint.cwd, file, fs);
+        }));
         if (files.some((file, i) => file !== resolve(endpoint.cwd, paths[i]))) return;
-        dir = dirname(files[0]);
+        const live = files.find((_, i) => !absent.has(paths[i]));
+        if (!live) return;
+        dir = dirname(live);
       }
-      return await cleanCheckoutKey(endpoint, dir, paths, this.makeReadOnlyGitRunner(endpoint));
+      return await cleanCheckoutKey(endpoint, dir, paths, this.makeReadOnlyGitRunner(endpoint), absent);
     } catch { return; } // A missing probe leaves the conservative transcript-based rules in force.
   }
   /** Cross-endpoint read-only `git` probe runner for host Git sync/divergence preflight & snapshot capture. */

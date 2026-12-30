@@ -2,14 +2,14 @@ import { renderModelText } from "./model-protocol.js";
 import { createHash } from "node:crypto";
 import type { Message, Session, Store } from "./store";
 import type { Redactor } from "./util";
-import { checkLabel, passiveInspection, shellLocation, scopeKey, type ShellScope } from "./coding-receipt-scope";
+import { checkLabel, projectCheck, passiveInspection, shellLocation, scopeKey, type ShellScope } from "./coding-receipt-scope";
 
 export const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 export type Criterion = { id: string; decision: string; acceptance: string; basis: "implementation"|"verification"|"browser"|"artifact"; commit?: string };
 export type Design = { revision: number; approach: string; criteria: Criterion[]; format?: "text" };
 export type PlannerReconNeeded = { status: "needs_recon"; missing: string; nextRecon: string };
 export type ParsedPlannerOutput = { kind: "design"; design: Design } | { kind: "needs_recon"; recon: PlannerReconNeeded };
-export type Proof = { ref: string; kind: "implementation"|"verification"|"observation"|"artifact"; scope?: string; subject: string; detail: string; fingerprint: string; pinnedCommit?: string };
+export type Proof = { ref: string; kind: "implementation"|"verification"|"observation"|"artifact"; scope?: string; subject: string; detail: string; fingerprint: string; pinnedCommit?: string; checkedEdits?: string[] };
 type EditHint = { path: string; ref: string; lines: number[]; removed?: string; added?: string };
 export type DesignEvidence = { revision: string; implementationKey?: string; proofs: Proof[]; changedPaths?: string[];
   editHints?: EditHint[]; incompletePaths?: true };
@@ -401,15 +401,16 @@ function project(w:EvidenceWork,rows:readonly Readonly<Message>[],root:Session,p
   const binding={side,clientId:root.clientId,cwd:root.cwd||"",windows:root.localPlatform==="windows" || /^[A-Za-z]:[\\/]/.test(root.cwd||"")};
   const workspace=scopeKey(binding,binding.cwd);
   const calls=new Map<string,{name:string;arguments:Record<string,any>}>();
-  type Job={id:number; label?:string; scope:ShellScope; generation:number; mutating:boolean};
+  type Job={id:number; label?:string; checkedEdits?:string[]; scope:ShellScope; generation:number; mutating:boolean};
   const jobs=new Map<string,Job>();
   let generation=0;
   const note=(ref:string,kind:Proof["kind"],subject:string,detail:string,scope:string,extra?:unknown):Proof=>
     ({ref,kind,subject,detail,scope,fingerprint:hash([ref,kind,subject,detail,scope,extra])});
   const finish=(ref:string,job:Job,exit:number|null,err:boolean,identity?:string)=>{
     const detail=(identity?"job "+job.id+" ":"")+"exit="+(exit??"unavailable")+(err?" (error)":"");
-    const valid=job.label && Number.isInteger(exit) && job.generation===generation && job.scope.assigned;
+    const valid=job.label && Number.isInteger(exit) && job.generation===generation && (job.scope.assigned || job.checkedEdits?.length);
     const p=note(ref,valid?"verification":"observation",job.label||"shell process",detail,job.scope.cwd,identity);
+    if (valid && !err && exit===0 && job.checkedEdits?.length) p.checkedEdits=job.checkedEdits;
     (valid?w.checks:w.context).push(p);
   };
   for (const r of rows) {
@@ -499,7 +500,7 @@ function project(w:EvidenceWork,rows:readonly Readonly<Message>[],root:Session,p
       const meta=r.commandReceipt, identity=meta?.identity;
       if(tool==="bash_poll"){
         const job=identity && jobs.get(identity);
-        if(!job || job.id!==meta?.job || job.id!==(a.job_id??a.jobId) || meta?.running) continue;
+        if(!job || a.kill || job.id!==meta?.job || job.id!==(a.job_id??a.jobId) || meta?.running) continue;
         if(job.mutating){reset(w,ref);w.lastMutation=Math.max(w.lastMutation,r.at||0);}
         finish(ref,job,Number.isInteger(meta?.exit)?meta!.exit!:null,!!r.error,identity||undefined);
         jobs.delete(identity!);if(job.mutating)generation++;
@@ -508,14 +509,18 @@ function project(w:EvidenceWork,rows:readonly Readonly<Message>[],root:Session,p
       const loc=shellLocation(cmd,binding), scope=meta?.scope || loc.scope;
       // A different side / client / worktree is useful telemetry, never an
       // implicit check of the assigned code. Old rows have no resolved endpoint.
-      const matches=scope.workspace===loc.scope.workspace && scope.cwd===loc.scope.cwd && scope.assigned && loc.scope.assigned
+      const endpointMatches=scope.workspace===loc.scope.workspace && scope.cwd===loc.scope.cwd
         && (a.target===undefined || a.target===side) && (!a.clientId || a.clientId===root.clientId) && (!a.cwd || a.cwd===root.cwd);
-      const label=matches?checkLabel(loc.inner):undefined;
+      const matches=endpointMatches && scope.assigned && loc.scope.assigned;
+      const project=endpointMatches && meta?.scope && scope.assigned===loc.scope.assigned && scope.windows===binding.windows
+        ? projectCheck(loc,binding,w.changedPaths) : undefined;
+      const label=project?.label ?? (matches?checkLabel(loc.inner):undefined);
+      const checkedEdits=project?.paths.flatMap(path=>w.hints.get(path)?.ref ?? []);
       const mutating=!passiveInspection(loc.inner,scope.windows);
       if (mutating) {
         w.lastMutation=Math.max(w.lastMutation,r.at||0);reset(w,ref);generation++;
       }
-      const job:Job={id:meta?.job??0,label,scope,generation,mutating};
+      const job:Job={id:meta?.job??0,label,scope,generation,mutating,checkedEdits};
       if (meta?.running && identity && Number.isSafeInteger(meta.job) && !r.error) jobs.set(identity,job);
       if (!meta?.running && Number.isInteger(meta?.exit)) {
         // Read-only process completion adds nothing by itself. Keep a typed

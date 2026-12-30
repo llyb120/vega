@@ -149,3 +149,82 @@ test("a changed Git identity invalidates old source/checks; a fixed shape can ne
     assert.equal(await observeGit(binding,"git rev-parse HEAD",mock),undefined);assert.equal(probes,1);
   }finally{await store.close();}
 });
+
+test("a removed scratch file can coexist with a clean tracked edit but never hides a live or tracked path",async t=>{
+  const {Tools}=await import("../server/core/tools");
+  const cwd=await mkdtemp(join(tmpdir(),"vega-recheck-"));
+  t.after(()=>rm(cwd,{recursive:true,force:true}));
+  const repo=join(cwd,"vega"), dir=join(repo,"tests");
+  await mkdir(dir,{recursive:true});
+  const git=(...args:string[])=>execFileSync("git",["-C",repo,...args],{encoding:"utf8"});
+  git("init","--quiet");
+  await writeFile(join(dir,"a.ts"),"export const a=1");
+  await writeFile(join(repo,".gitignore"),"tests/tmp.ts\n");
+  git("add",".");
+  git("-c","user.name=Fixture","-c","user.email=t@example.org","commit","-qm","test");
+  const tools=Object.assign(Object.create(Tools.prototype),{
+    session:{cwd,asyncCoordinator:true,codingDesignV2:true},
+    resolveEndpoint:async()=>({side:"cloud",cwd,windows:false}),
+    makeReadOnlyGitRunner:()=>async (directory:string,args:string[])=>({
+      ok:true,stdout:git("-C",directory,...args),stderr:"",exitCode:0}),
+  }) as import("../server/core/tools").Tools;
+  const key=()=>tools.implementationCheckout(["vega/tests/tmp.ts","vega/tests/a.ts"]);
+  const clean=await key();
+  assert.ok(clean);
+  await writeFile(join(dir,"tmp.ts"),"ignored");
+  assert.equal(await key(),undefined);
+  await rm(join(dir,"tmp.ts"));
+  assert.equal(await key(),clean);
+  await writeFile(join(dir,"a.ts"),"export const a=2");
+  assert.equal(await key(),undefined);
+  await rm(join(dir,"a.ts"));
+  assert.equal(await key(),undefined);
+});
+
+test("host checks one edited test in a nested repo and binds the background check to its launch",async t=>{
+  const {HostDeliveryGate}=await import("../server/core/host-delivery-gate");
+  const store=await Store.open(":memory:");
+  t.after(()=>store.close());
+  await store.save("employee","dev",{ownerId:"owner"});
+  const root=await store.newSession({ownerId:"owner",taskId:"t",employeeId:"dev",asyncCoordinator:true,codingDesignV2:true,cwd:tmpdir()});
+  const task={id:"t",status:"running",workKind:"coding",text:"check",createdAt:1,profile:"coding",cwd:root.cwd,workSession:root.id,owner:{token:"",name:"owner"}} as import("../server/core/employee").Task;
+  store.employeeTask=async()=>({task} as any);
+  const gate=new HostDeliveryGate(store,root,new AbortController().signal,new Redactor());
+  const edit:Message[]=[
+    {role:"assistant",seq:1,calls:[{id:"edit",name:"edit",arguments:{path:"vega/tests/a.test.ts"}}]},
+    {role:"tool",seq:2,callId:"edit",name:"edit",text:"+ 1 const x=1"},
+  ];
+  const binding={cwd:root.cwd,side:"cloud",windows:false};
+  const scope=(s:string)=>shellLocation(s,binding).scope;
+  const absolute=`TMPDIR=/tmp timeout 180 ${root.cwd}/vega/node_modules/.bin/tsx --test ${root.cwd}/vega/tests/a.test.ts`;
+  const nested=`cd ${root.cwd}/vega && TMPDIR=/tmp npx tsx --test tests/a.test.ts`;
+  const check=`npm --prefix ${root.cwd}/vega run check`;
+  const verified=async(rows:Message[])=>(await designEvidence(store,root,[...edit,...rows],new Redactor())).proofs
+    .filter(p=>p.kind==="verification").flatMap(p=>p.checkedEdits||[]);
+  for (const s of [absolute,nested,check]) {
+    assert.deepEqual(await verified(cmd(3,s,{exit:0,scope:scope(s)})),["main#2"]);
+    assert.deepEqual(await verified(cmd(3,s,{exit:1,scope:scope(s)})),[]);
+  }
+  for(const s of [absolute+" | cat",nested+"; echo ok",nested+" --help",nested.replace("a.test","other.test"),
+    `cd ${root.cwd}/other && ${absolute}`,check.replace("vega","vega2"),absolute.replace("/vega/node_modules","/other/node_modules"),nested.replace("tests/","../tests/")])
+    assert.deepEqual(await verified(cmd(3,s,{exit:0,scope:scope(s)})),[],s);
+  assert.deepEqual(await verified(cmd(3,nested,{exit:0,scope:scope(check)})),[]);
+  const launch=cmd(3,check,{scope:scope(check),running:true,job:4,identity:"boot:4"});
+  const done:Message={role:"user",seq:5,backgroundJobs:[{id:4,identity:"boot:4",exit:0}]};
+  assert.deepEqual(await verified([...launch,done]),["main#2"]);
+  assert.deepEqual(await verified([...launch,{...done,backgroundJobs:[{id:4,identity:"other:4",exit:0}]}]),[]);
+  assert.deepEqual(await verified([...launch,...cmd(5,"node change.js",{exit:0}),{...done,seq:7}]),[]);
+  const rows=[...edit,...cmd(3,absolute,{exit:0,scope:scope(absolute)})];
+  for (const row of rows) await store.append(root.id,row);
+  assert.equal(await gate.codingPreflight(task),undefined);
+  const result=await gate.check(task,rows,{summary:"完成",body:"",evidence:"main#4",files:[],waived:[]});
+  assert.ok("hostChecked" in result,JSON.stringify(result));
+  const readBack:Message[]=[
+    {seq:5,role:"assistant",calls:[{id:"read",name:"read",arguments:{path:"vega/tests/a.test.ts"}}]},
+    {seq:6,role:"tool",name:"read",callId:"read",text:"1|const x=1"},
+  ];
+  for(const row of readBack) await store.append(root.id,row);
+  const cited=await gate.check(task,[...rows,...readBack],{summary:"完成",body:"",evidence:"main#6",files:[],waived:[]});
+  assert.ok("missing" in cited);
+  assert.match(cited.missing.join(" "),/无需重复读取/);
+});
