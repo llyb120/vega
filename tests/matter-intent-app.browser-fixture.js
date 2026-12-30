@@ -88,11 +88,13 @@ async function verifyNotes(container,comment,readonly=false,forbidden=""){
  if(readonly)check(!button(modal,"仅保存批注")&&!modal.querySelector("textarea"),"readonly annotation editor writable");
  await closeNotes();
 }
-async function verifyPreviewExport(container,expected,excluded){
+async function verifyPreviewExport(container,expected,excluded,keyboard=false){
       const previewCount=(await (await nativeFetch("/__matter_preview_receipt")).json()).length;
       const originalOpen=window.open;let tab;window.open=(...args)=>{tab=originalOpen.apply(window,args);return tab;};
       try{
-       button(container,"HTML 预览").click();
+       const preview=button(container,"HTML 预览");
+       if(keyboard){preview.focus({preventScroll:true});result.textContent="press-key:Enter:header-preview";await wait(()=>tab,"Enter opens the real preview window");}
+       else preview.click();
        let previewURL="";
        const deadline=Date.now()+12000;
        while(Date.now()<deadline){const urls=await (await nativeFetch("/__matter_preview_receipt")).json();if(urls.length>previewCount){previewURL=urls.at(-1);break;}await new Promise(r=>setTimeout(r,60));}
@@ -125,7 +127,7 @@ async function choose(id){
 
 (async()=>{
  try{
-  const username=["matter-overview-readonly","compact-progress-shared","record-shared","readonly","rsi-readonly","rsi-native-regrant-readonly","rsi-cadence-active-readonly","nav-cold-readonly", "artifact-readonly","intention-readonly","matter-revisions-readonly","unified-shell-readonly","active-order-readonly","desktop-side-panel-readonly","workspace-unread-readonly","matter-attention-readonly"].includes(scenario)?"matter-viewer":["compact-progress-revoke","revoke","artifact-revoke","intention-revoke","refresh-matter-revoke","refresh-artifact-revoke","matter-attention-member"].includes(scenario)?"matter-member":"matter-owner";
+  const username=["matter-overview-readonly","compact-progress-shared","record-shared","readonly","rsi-readonly","rsi-native-regrant-readonly","rsi-cadence-active-readonly","nav-cold-readonly", "artifact-readonly","artifact-header-readonly","intention-readonly","matter-revisions-readonly","unified-shell-readonly","active-order-readonly","desktop-side-panel-readonly","workspace-unread-readonly","matter-attention-readonly"].includes(scenario)?"matter-viewer":["compact-progress-revoke","revoke","artifact-revoke","intention-revoke","refresh-matter-revoke","refresh-artifact-revoke","matter-attention-member"].includes(scenario)?"matter-member":"matter-owner";
   // Real local synthetic account: native browser cookie/CSRF login,
   // no mocked application API, no paid provider or actual user data.
   window.__matterFixtureStage="synthetic login";
@@ -1253,6 +1255,86 @@ async function choose(id){
     await wait(()=>workspace()&&artRows().length,"real Bot artifact feed");
     check(navTab("产物")?.getAttribute("aria-current")==="page","artifact is a top-level tab");
     const findMore=async(name)=>{await artifactDirectoryVisible();for(let i=0;i<8&&!find(name)&&workspace().querySelector(".artifact-more");i++){const n=artRows().length;workspace().querySelector(".artifact-more").click();await wait(()=>artRows().length>n||!workspace().querySelector(".artifact-more"),"actual next page");}return find(name);};
+    if(scenario.startsWith("artifact-header-")){
+      const readonly=scenario.endsWith("readonly"),baseline=params.get("baseline")==="1";
+      const measure=(name,container,heading,copy,content)=>{
+        const bar=container.querySelector(".publication-action-row"),controls=[...bar.querySelectorAll("button")],rect=e=>e.getBoundingClientRect();
+        const h=rect(heading),c=rect(copy),b=rect(bar),p=rect(content);
+        const sameLine=b.top<c.bottom&&b.bottom>c.top;
+        const data={name,width:innerWidth,headerWidth:Math.round(h.width),headerHeight:Math.round(h.height),bodyOffset:Math.round(p.top-h.top),
+          actionOffset:Math.round(b.top-h.top),actionRowHeight:Math.round(b.height),sameLine,titleWidth:Math.round(c.width),controls:controls.length};
+        check(heading.scrollWidth<=heading.clientWidth+1&&container.scrollWidth<=container.clientWidth+1,"header layout overflow: "+JSON.stringify(data));
+        check(controls.every(el=>rect(el).height>=44&&rect(el).left>=h.left-1&&rect(el).right<=h.right+1),"action touch targets fit the actual content width");
+        if(!baseline){
+          check(heading.contains(bar),"publication actions do not share the actual heading");
+          check(controls.every(el=>rect(el).bottom<=h.bottom+1),"publication actions outside heading");
+          if(!sameLine)check(b.top>=c.bottom-1,"a wrapped action group overlaps the title");
+          if(sameLine)check(rect(controls[0]).left>=c.right-1,"action row overlaps title text");
+          if(name==="short"&&h.width>=530)check(sameLine,"available desktop space was not used: "+JSON.stringify(data));
+        }
+        return data;
+      };
+      const detailPanel=()=>workspace().querySelector(".artifact-detail-panel");
+      const open=async(row,bodyText)=>{
+        await openArtifactRow(row);
+        return await wait(()=>{const box=detailPanel();return artifactOpenedFor(row)&&box?.querySelector(".publication-action-row")&&box.innerText.includes(bodyText)&&!box.querySelector(".artifact-notice[role=status]")?box:null;},"actual exact publication content");
+      };
+      // A native archived report contains genuine old-version text; a shared reader
+      // uses a native published report, not an owner-only archive.
+      const report=readonly?await findMore("核对平台套餐与模型额度"):await findMore("原始价格报告");
+      const reportRow=readonly?artRows().find(r=>r.dataset.artifactKind==="report"&&!r.querySelector(".archived-label")&&r.querySelector(".artifact-title")?.textContent.includes("核对平台套餐与模型额度")):report;
+      check(reportRow,"actual authorized report row");
+      const reportText=readonly?"官网年付为四十二元":"归档新版：十一元。";
+      const inspect=box=>{const heading=box.querySelector(".artifact-detail-heading"),copy=heading.querySelector(".artifact-detail-heading-copy");
+        return measure("short",box,heading,copy,box.querySelector(".report-reading"));};
+      const box=await open(reportRow,reportText),metrics=[inspect(box)];
+      const header=box.querySelector(".artifact-detail-heading"),copy=header.querySelector(".artifact-detail-heading-copy");
+      check(copy.querySelector("h2")?.textContent.trim()&&copy.querySelector(".artifact-matter")?.getClientRects().length,"exact title and matter link preserved");
+      if(!baseline){
+        // Native Tab and Enter through CDP (no synthetic click event) on
+        // the same three authorized action buttons.
+        const buttons=[...box.querySelectorAll(".publication-action-row button")];
+        check(buttons.map(b=>b.textContent.trim()).join("|")==="HTML 预览|导出|"+(readonly?"查看批注":"批注"),"exact tool labels/permissions");
+        buttons[0].focus({preventScroll:true});check(document.activeElement===buttons[0],"preview keyboard focus");
+        result.textContent="press-tab:header-export";await wait(()=>document.activeElement===buttons[1],"Tab to export");
+        result.textContent="press-tab:header-note";await wait(()=>document.activeElement===buttons[2],"Tab to annotation");
+        result.textContent="press-key:Enter:header-note";await wait(notesModal,"Enter opens the exact version's annotation");
+        if(readonly)check(!notesModal().querySelector("textarea")&&!button(notesModal(),"仅保存批注"),"reader must not acquire annotation write permission");
+        await closeNotes();result.textContent="pending";
+        buttons[1].focus({preventScroll:true});result.textContent="press-key:Enter:header-export";
+        const menu=await wait(()=>box.querySelector('.publication-export[role=menu]'),"Enter opens real export menu");
+        check(menu.querySelectorAll("button[role=menuitem]").length===4&&menu.scrollWidth<=menu.clientWidth+1,"four real export options available");
+        buttons[1].click();await wait(()=>!box.querySelector(".publication-export"),"close export menu");result.textContent="pending";
+        if(!readonly&&innerWidth===1280){
+          await verifyPreviewExport(box,reportText,["归档初版：十二元"],true);
+        }
+      }
+      const long=await findMore(fixture.densityLongTitle.slice(0,20));
+      check(long,"actual long-title native step");
+      const longBox=await open(long,"实际长标题产物的原始内容。"),longHead=longBox.querySelector(".artifact-detail-heading"),longCopy=longHead.querySelector(".artifact-detail-heading-copy");
+      check(longCopy.querySelector("h2")?.textContent===fixture.densityLongTitle,"long title never truncated or clipped");
+      metrics.push(measure("long",longBox,longHead,longCopy,longBox.querySelector(".artifact-detail-column .markdown-body")||longBox.querySelector(".artifact-reading")||longBox.querySelector(".artifact-opened")));
+      const sticky=workspace().querySelector(".artifact-toolbar");check(sticky&&getComputedStyle(sticky).position==="sticky","directory header lost sticky positioning");
+      if(!baseline&&!readonly&&innerWidth===1280){
+        longHead.querySelector(".artifact-matter").click();
+        await wait(()=>panel()?.querySelector(".unified-timeline")&&selectedEntry()?.dataset.matterId===fixture.dotMatter,"original artifact links to exact matter timeline");
+        const node=await wait(()=>[...panel().querySelectorAll('.feed li[data-kind="step"] .milestone-link')].find(e=>e.querySelector(".milestone-title")?.textContent.trim()===fixture.densityLongTitle),"actual long publication in original matter");
+        node.click();const article=await wait(()=>{const a=panel()?.querySelector("article.opened");return a?.querySelector(".opened-publication-heading")&&a.innerText.includes("实际长标题产物的原始内容。")?a:null;},"same original publication in matter detail");
+        metrics.push(measure("matter-long",article,article.querySelector(".opened-publication-heading"),article.querySelector(".opened-publication-copy"),article.querySelector(".markdown-body")||article.lastElementChild));
+        check(button(article,"HTML 预览")&&button(article,"导出")&&button(article,"批注"),"original matter detail lost authorized publication actions");
+        button(article,"批注").click();await wait(notesModal,"original matter's exact annotation opens");await closeNotes();
+        panel().querySelector(".return-record").click();await wait(()=>panel().querySelector(".unified-timeline"),"return to original reading anchor");
+        navTab("产物").click();await wait(()=>workspace()&&artRows().length,"return to artifact directory");
+      }
+      // Reopen the exact short report for evidence screenshots and to prove
+      // header actions continue to be tied to the selected publication.
+      await artifactDirectoryVisible();
+      const reopenRow=artRows().find(r=>r.dataset.artifactKey===reportRow.dataset.artifactKey)||await findMore(readonly?"核对平台套餐与模型额度":"原始价格报告");
+      const reopened=await open(reopenRow,reportText);
+      check(reopened.querySelector(".publication-action-row")?.querySelectorAll("button").length===3,"newly selected report lost actions");
+      detailPanel().scrollTop=0;await nextTick();await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+      result.textContent="PASS_HEADER "+JSON.stringify(metrics);return;
+    }
     if(scenario==="artifact-directory-compact"){
       const archive=await findMore("原始价格报告"),latest=await findMore("官网套餐清单"),long=await findMore(fixture.densityLongTitle.slice(0,20));
       check(archive&&latest&&long,"actual archive subject first and named native artifacts intact");
@@ -1792,6 +1874,6 @@ async function choose(id){
  finally{
   // Retain rendered state for screenshot, except after error. Browser teardown
   // closes all local realtime connections and leaves no background work.
-  if(result.textContent!=="PASS")app?.unmount();
+  if(result.textContent!=="PASS"&&!result.textContent.startsWith("PASS_HEADER "))app?.unmount();
  }
 })();

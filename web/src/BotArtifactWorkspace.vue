@@ -351,20 +351,22 @@ const fileURL=(card,i)=>"/api/employees/"+E(props.employeeId)+"/tasks/"+E(card.t
    <button v-if="cursor" type="button" class="ghost artifact-more" :disabled="loading" @click="load(true)">{{loading?"正在读取…":"更早的"+label}}<Icon name="down" :size="15"/></button>
   </div>
   <div v-if="!intent&&(artifactWide||selectedArtifact)" ref="artifactDetailScroll" class="artifact-detail-panel" :data-selected-artifact-key="selectedArtifact?.key" aria-label="产物详情">
-   <div v-if="selectedArtifact" class="artifact-detail-column">
+   <div v-if="selectedArtifact" class="artifact-detail-column artifact-opened">
     <header class="artifact-detail-heading">
      <button type="button" class="artifact-icon" aria-label="返回产物列表" :title="artifactWide?'收起产物详情':'返回产物列表'" @click="returnToArtifactDirectory"><Icon :name="artifactWide?'close':'back'" :size="20"/></button>
-     <div class="artifact-detail-heading-copy"><h2>{{detail?.card.title||selectedArtifact.title}}</h2>
-      <div class="artifact-meta"><button type="button" class="artifact-matter" @click="emit('open-matter',selectedArtifact.matter)">{{selectedArtifact.matter.title}}</button>
-       <span v-if="selectedArtifact.tag" class="item-tag">#{{selectedArtifact.tag}}</span><span>{{shortTime(detail?.card.at||selectedArtifact.at)}}</span></div></div>
+     <div class="artifact-detail-heading-main">
+      <div class="artifact-detail-heading-copy"><h2>{{detail?.card.title||selectedArtifact.title}}</h2>
+       <div class="artifact-meta"><button type="button" class="artifact-matter" @click="emit('open-matter',selectedArtifact.matter)">{{selectedArtifact.matter.title}}</button>
+        <span v-if="selectedArtifact.tag" class="item-tag">#{{selectedArtifact.tag}}</span><span>{{shortTime(detail?.card.at||selectedArtifact.at)}}</span></div></div>
+      <PublicationActions v-if="detail&&(detail.report||detail.card.stepSource)" :key="detail.card.key" :employee-id="employeeId" :api="api"
+       :card="detail.card" :report="detail.report" :read-only="readOnly" :exact-path="query(detail.card.key)"/>
+     </div>
      <button v-if="sidePanel&&!artifactWide" type="button" class="artifact-icon" aria-label="关闭右侧工作区" title="收起右侧工作区" @click="emit('close')"><Icon name="close" :size="18"/></button>
     </header>
-       <div v-if="selectedArtifact" class="artifact-opened">
+       <div class="artifact-reading">
         <p v-if="reading" role="status" class="artifact-notice">正在读取这一版…</p>
         <template v-if="detail">
          <RevisionButtons class="artifact-pager" :older="detail.card.older" :newer="detail.card.newer" :busy="reading" :label="label+'版本'" :caption="(detail.card.key===selectedArtifact.key?'当前':'历史')+' · '+shortTime(detail.card.at)" @select="key=>open(selectedArtifact,key)"/>
-         <PublicationActions v-if="detail.report||detail.card.stepSource" :key="detail.card.key" :employee-id="employeeId" :api="api"
-          :card="detail.card" :report="detail.report" :read-only="readOnly" :exact-path="query(detail.card.key)"/>
          <ReportReading v-if="detail.report" :key="detail.card.key" :text="detail.report.body||detail.report.text" :detail="detail.report" :version-id="detail.card.version" :employee-id="employeeId" :task-id="detail.card.task" :archive-base="filesArchiveBase(employeeId,detail.card.task)" :api="api"/>
          <MessageText v-else-if="detail.card.detail||detail.card.text" :text="detail.card.detail||detail.card.text" :archive-base="filesArchiveBase(employeeId,detail.card.task)" report/>
          <p v-if="detail.card.previewUnavailable" class="artifact-notice">此版原网页预览已无法读取。<button type="button" class="ghost" @click="emit('open-task',detail.card.task)">查看原记录</button></p>
@@ -436,11 +438,17 @@ const fileURL=(card,i)=>"/api/employees/"+E(props.employeeId)+"/tasks/"+E(card.t
 .artifact-detail-panel{flex:1;min-width:0;min-height:0;overflow:auto;scrollbar-width:thin;overscroll-behavior:contain}
 .artifact-detail-column{max-width:920px;margin:auto;padding:0 20px 28px;min-width:0}
 .artifact-detail-heading{display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--border);padding:12px 0 9px}
-.artifact-detail-heading-copy{flex:1;min-width:0}
+/* Use the detail pane's available width, rather than the viewport width.
+   On compact/side-panel layouts the whole action group wraps under the title. */
+.artifact-detail-heading-main{display:flex;flex:1;min-width:0;align-items:center;flex-wrap:wrap;gap:4px 12px}
+/* Let the full title size the first flex line; metadata must wrap inside
+   that title column rather than force even a short title's actions away. */
+.artifact-detail-heading-copy{flex:1 1 auto;min-width:min(10rem,100%);max-width:100%}
+.artifact-detail-heading-copy .artifact-meta{contain:inline-size}
 .artifact-detail-heading h2{font-size:18px;font-weight:600;line-height:1.35;margin:0;overflow-wrap:anywhere}
 .artifact-detail-heading .artifact-meta{margin:4px 0 0;gap:8px}
-.artifact-detail-heading>.artifact-icon{width:40px;min-height:40px;flex:none}
-.artifact-detail-column>.artifact-opened{margin:12px 0 0;padding:0;border:0}
+.artifact-detail-heading>.artifact-icon{width:40px;min-height:40px;flex:none;align-self:flex-start;margin-top:4px}
+.artifact-detail-column>.artifact-reading{margin:12px 0 0;min-width:0;overflow-wrap:anywhere;line-height:1.55}
 @media(max-width:767px){.artifact-detail-column{padding:0 14px 24px}}
 .intent-correction{margin:8px 0 2px;min-width:0}.intent-correct-button{min-height:44px;font-size:13px;color:var(--accent-text);padding:0 8px}.intent-correct-form{display:grid;gap:6px}.intent-correct-form textarea{width:100%;box-sizing:border-box;min-height:64px;border:1px solid var(--border);border-radius:12px;background:var(--bg);color:var(--text);font:inherit;font-size:14px;padding:10px;resize:vertical}.intent-correct-actions{display:flex;justify-content:flex-end;gap:8px}.intent-correct-actions button{min-height:44px;padding:0 12px}.intent-correct-send{border:0;background:var(--text);color:var(--surface);border-radius:12px;font-size:13px}.intent-correct-actions button:disabled{opacity:.45}
 </style>
