@@ -31,8 +31,6 @@ import { renderModelText, usesModelText as sessionUsesModelText } from "./model-
 import { TaskAdvisors, MissingAdviserConfiguration, adviserModels, type AdvisorRole } from "./task-advisors";
 import { CodingAdviserGate, codingAdviserScope, isIndependentShellProbe, hasCodingDesign, savedCodingDesign } from "./coding-adviser-gate";
 import { MAIN_OWNS_CODING, AsyncCoordinator, COORDINATOR_RULES, HOST_COORDINATOR_RULES } from "./async-coordinator";
-import { completionAssociationFrame, completionCitationCandidate, COMPLETION_SOURCE_HINT, EXPLICIT_REPORT_SOURCE_HINT } from "./completion-association-hint";
-import { COMPLETION_ASSOCIATION_GUIDE } from "./coverage-submission";
 import { AbortableSlotQueue } from "./slot-queue";
 import { cloudFor, cloudEnabled } from "./cloud";
 import { NEW_SESSION_NOTICE, NEW_TASK_NOTICE } from "./new-session";
@@ -3479,7 +3477,6 @@ export class Engine {
         }
       };
       let cachedAssigned: Task | undefined;
-      let pendingCitationBoundary: {frame:string;receiptSeq:number}|undefined, lastCitationFrame: string|undefined;
       let alignmentState: number | "off" | undefined;
       let queryState = "", queryBatches = 0, queryNudged = false;
       let queryEnabledLast = false;
@@ -4007,7 +4004,6 @@ export class Engine {
               if (adaptive) adaptiveScope = fixed?.unavailable ? "unknown" : fixed?.scope ?? "unknown";
               if (fixed) dynamic += "\n[宿主固定验收范围及已登记核查项（仅固定来源是已认证用户要求；登记项不是全集，不是证据或新授权）] " +
                 JSON.stringify(fixed) + "\n更多项仅按需用 task_brief(op=coverage, offset=N) 查看，未确认如实说明。";
-              if(!session.novaChecks)dynamic += "\n" + COMPLETION_ASSOCIATION_GUIDE;
             }
           }
           dynamic += await tools.rules(model, assigned?.text);
@@ -4093,12 +4089,6 @@ export class Engine {
             else adaptiveOpening=[adaptiveOpening,hint].filter(Boolean).join("\n");
           }
         }
-        const citationFrame = completionAssociationFrame(session,assigned,employeeProfile,historyGeneration,codingGate?.isCurrentCodingTask(assigned));
-        const tail = canonicalView.at(-1);
-        const citationHint = pendingCitationBoundary && pendingCitationBoundary.frame===citationFrame &&
-          tail?.role==="tool" && tail.seq===pendingCitationBoundary.receiptSeq
-          ? {...pendingCitationBoundary,text:session.explicitReportBodyV1 ? EXPLICIT_REPORT_SOURCE_HINT : COMPLETION_SOURCE_HINT} : undefined;
-        pendingCitationBoundary=undefined;
         const combinedPhaseNotice = [phaseNotice, alignmentHint, activeBgNotice, queryHint].filter(Boolean).join("\n");
         let initialCanonicalView: Message[] | undefined = canonicalView;
         let nativeFallback = false;
@@ -4168,8 +4158,7 @@ export class Engine {
           const extraAdaptive = !phaseNoticeSent ? adaptiveHint : "";
           const combinedNotice = [extraNotice, notice].filter(Boolean).join("\n");
           const prepared = await prepareView();
-          const rows = await this.providers.dynamicPromptPersisted(this.store, dynamicKey, prepared, dynamic, combinedNotice, tools!.catalogForView(prepared), sections, employeeProfile ? { frozen: session!.frozenPrinciples!, current: effectivePrinciples } : undefined, dispatchPolicy, adaptiveOpening, extraAdaptive, citationHint, extraAlignment);
-          if (citationHint) lastCitationFrame=citationHint.frame;
+          const rows = await this.providers.dynamicPromptPersisted(this.store, dynamicKey, prepared, dynamic, combinedNotice, tools!.catalogForView(prepared), sections, employeeProfile ? { frozen: session!.frozenPrinciples!, current: effectivePrinciples } : undefined, dispatchPolicy, adaptiveOpening, extraAdaptive, extraAlignment);
           if (extraNotice || extraAdaptive || extraAlignment) phaseNoticeSent = true;
           if (session!.employeeId) for (const row of rows) {
             if (row.runtime !== "dynamic") continue;
@@ -5169,9 +5158,8 @@ export class Engine {
         if (codingReview && calls.at(-1)?.name === "task_complete") {
           outcomes[outcomes.length - 1].codingAdvice = codingReview.codingAdvice; // the real task_complete remains subject to the normal audit
         }
-        const {stop, citationBoundarySeq} = await this.appendOutcomes(key, calls, outcomes, emit, redact, settled, phaseMeta, session,
-          { generation: historyGeneration }, !!citationFrame && lastCitationFrame!==citationFrame &&
-            !codingGate?.isCurrentCodingTask(assigned));
+        const {stop} = await this.appendOutcomes(key, calls, outcomes, emit, redact, settled, phaseMeta, session,
+          { generation: historyGeneration });
         for (const [i,c] of calls.entries()) {
           const p=outcomes[i]?.bashPeek;
           if (p && !outcomes[i].error && (c.name==="bash" || c.name==="bash_poll")) acknowledgeBashPeek(key,p);
@@ -5187,8 +5175,6 @@ export class Engine {
           if (await refreshDm()) continue;
           throw Error("任务上下文已清理，保留已发生操作的原始回执；不会重放");
         }
-        if (!stop && citationBoundarySeq && citationFrame)
-          pendingCitationBoundary={frame:citationFrame,receiptSeq:citationBoundarySeq};
         if (!stop && adaptiveFrame) adaptive?.record(adaptiveFrame,outcomes);
         const awaitExpertEvent = !stop && !!coordinator && !outcomes.some(o=>o.error) && outcomes.some(o=>o.awaitCoordinator);
         const waitForPhase = !stop && coordinator?.launch(
@@ -6807,9 +6793,8 @@ export class Engine {
     phaseMeta: Map<number, NonNullable<Message["agentPhase"]>>,
     session: Session,
     historyFence?: { generation?: string },
-    inspectCitation = false,
   ) {
-    if (!outcomes.length) return {stop:false,citationBoundarySeq:undefined};
+    if (!outcomes.length) return {stop:false};
     const defaultPhase = this.active.get(key)?.phase;
     // Archive any oversized outputs outside the DB transaction so file I/O never holds the write lock.
     const rows = await Promise.all(
@@ -6820,10 +6805,11 @@ export class Engine {
     if (rows.length > 1 && session.taskId && session.asyncCoordinator) {
       for (const row of rows) if (isWorkReceipt(row)) row.batchReceiptV1 = session.phaseRole ? "phase" : "main";
     }
-    const committed = await this.store.transaction(async () => {
+    await this.store.transaction(async () => {
       const stale = historyFence && (await retiredContext(this.store, key))?.generation !== historyFence.generation;
       if (stale) for (const row of rows) row.retiredContextReceipt = true;
-      return rows.length === 1 ? [await this.store.append(key, rows[0])] : await this.store.appendMany(key, rows);
+      if (rows.length === 1) await this.store.append(key, rows[0]);
+      else await this.store.appendMany(key, rows);
     });
     const context = this.active.get(key)?.context;
     if (context) this.budget(key, context, emit);
@@ -6835,8 +6821,7 @@ export class Engine {
         emit("tool_end", { call: calls[i], outcome: publicResult });
       }
     }
-    const candidate = inspectCitation && !stop && committed.some((row,i)=>completionCitationCandidate(row,calls[i],outcomes[i]));
-    return {stop,citationBoundarySeq:candidate ? committed.at(-1)?.seq : undefined};
+    return {stop};
   }
   async launch(key: string, input: Message) {
     return await new Promise<void>((yes, no) => {

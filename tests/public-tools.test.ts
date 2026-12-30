@@ -532,23 +532,13 @@ test("optional final coverage reuses precise links; malformed or long diagnostic
   assert.equal(normalizeCompletionCoverage([{id:"R-fixture",claim:"X".repeat(321)}]),undefined);
   assert.deepEqual(map("task_complete",{...args,coverage:[claim]},ctx).args.coverage,[claim]);
 
-  const two={...claim,basedOn:["月付价格为 8 元。","年付价格为 80 元。"]};
-  assert.deepEqual(map("task_complete",{...args,coverage:[two]},ctx).args.coverage,[two]);
-  for(const basedOn of [[],["X".repeat(321)],["a","b","c","d","e"],["a","a"],[false],["api_key: protected-fixture-value"]]){
-    assert.deepEqual(normalizeCompletionCoverage([{...claim,basedOn}]),[claim]);
-    assert.equal(completionInputError({...args,coverage:[{...claim,basedOn}]}),undefined);
-  }
-  assert.deepEqual(normalizeCompletionCoverage([two,{...two,basedOn:["不同前提。"]}]),[claim]);
-  assert.deepEqual(normalizeCompletionCoverage([two],s=>s.replaceAll("年付","xxx")),[claim]);
+  const legacy={...claim,basedOn:["月付价格为 8 元。","年付价格为 80 元。"]};
+  const schema=(schemaOf("task_complete",ctx) as any).properties.coverage;
+  assert.equal(schema.items.properties.basedOn,undefined);
+  assert.equal(completionInputError({...args,coverage:[legacy]}),undefined);
+  assert.deepEqual(normalizeCompletionCoverage([legacy,valid,valid]),[valid]);
+  assert.equal(normalizeCompletionCoverage([valid],s=>s.replaceAll("保留实际原文","xxx")),undefined);
 
-  const premise={id:"rate",claim:two.basedOn[0],ref:"main#1",evidence:"public return"};
-  const hiddenPair={...premise,ref:"main#2",evidence:"hidden return"};
-  assert.deepEqual(normalizeCompletionCoverage([two,premise,hiddenPair],s=>s.replaceAll("hidden return","xxx")),[claim,premise]);
-  const four={...claim,basedOn:["a","b","c","d"]};
-  assert.deepEqual(normalizeCompletionCoverage([four]),[four]);
-  const tooMany=[four,...Array.from({length:64},(_,i)=>({id:"r"+i,claim:"c"+i}))];
-  const ordinary=tooMany.map(({id,claim})=>({id,claim}));
-  assert.deepEqual(normalizeCompletionCoverage(tooMany),normalizeCompletionCoverage(ordinary));
 
   const nova:ToolContext={...ctx,novaVerification:true};
   assert.equal((schemaOf("task_complete",nova) as any).properties.coverage,undefined);

@@ -1,5 +1,5 @@
 import { QUERY_REASONS } from "./progressive-query";
-import { normalizeCompletionCoverage, FINAL_COVERAGE_LIMIT, FINAL_COVERAGE_EXCERPT_LIMIT, FINAL_COVERAGE_CLAIM_LIMIT, FINAL_PREMISE_LIMIT } from "./coverage-submission";
+import { normalizeCompletionCoverage, FINAL_COVERAGE_LIMIT, FINAL_COVERAGE_EXCERPT_LIMIT, FINAL_COVERAGE_CLAIM_LIMIT } from "./coverage-submission";
 import browserTools from "../../shared/browser-tools.json";
 import {
   ASSIST_KINDS,
@@ -443,7 +443,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
         "仅可单独调用或跟在 task_progress / memory_propose 后同拍收尾。计划重写或有 cancelled 时必填 outlineReview；outline_review_incomplete 带 outlineReviewRetry 时只补缺项。evidence 写实际结果与验证证据；summary 是发到聊天的简短结论，详细报告另写正文。" +
         (ctx.novaVerification ? "" : "正文若有实际下一步，在 nextAction 单列最关键的后续行动；没有则省略。需要用户选择才能继续当前任务时调用 task_ask_user，需授权时走 task_request_approval，不能靠交付代替。") +
         "若有交付的代码分支，最终报告正文与 summary 均须明确写明交付分支名（多仓按仓库分别列出）。步骤产物不会自动算作最终正文；deliverableRefs 可省略（自动选用尚未作为步骤产物交出的最新较长正文，含本条正文），或填正文 assistant seq（工具回执取 textRef 值）；确实无单独正文时传 []（若已有未交出正文会退回确认一次）。已有报告改稿先 task_progress.readReport 分页读取，优先 revision.edits 修改局部；如需整体重新写正文则用 deliverableRefs 指向完整新版，检查删减是否符合用户要求。成功后立即结束本轮。",
-        { evidence: str("完整提交必填：实际结果与验证证据，1–8000 字。每个核查结论单列一行，写明对象、范围、实际结果，并在该行标注支持它的本轮原始回执（如 main#42）；区分预演和实做、样本和全量，不重复正文或粘贴日志。补交缺项时省略", { minLength: 1, maxLength: 8000 }),
+        { evidence: str("完整提交必填：实际结果与验证证据，1–8000 字。简述实际结果和关键依据，区分预演和实做、样本和全量。已登记的证据无需重填。补交缺项时省略", { minLength: 1, maxLength: 8000 }),
           outlineReview: { type: "array", minItems: 1, maxItems: 100, description: "计划重写或有 cancelled 步骤时必填：逐项对照原始任务、工作原则和最新要求，并复核 task_progress/回执中的 changedSteps。每项必须二选一填写 changedStep 或 requirement（不可都省、不可同填）；若本拍刚改计划且未知 changedSteps 序号，先等 task_progress 返回或直接填 requirement 原文。带 outlineReviewRetry 补交时只填该回执缺项。", items: obj({
             requirement: str("一项用户要求、工作原则或 changedSteps 原文（与 changedStep 二选一，不可都省、不可同填）", { minLength: 1, maxLength: 500 }),
             changedStep: int("可选：引用最近回执 changedSteps 中的序号（从 1 开始，与 requirement 二选一，不可都省、不可同填），首次交付与补交均可用", { minimum: 1, maximum: 100 }),
@@ -453,9 +453,8 @@ export function employeeTools(ctx: ToolContext): Tool[] {
           outlineReviewRetry: str("仅补交缺项时复制最近一次 outline_review_incomplete 的同名字段；只传此字段及缺项 outlineReview，不传 evidence、summary 或 deliverableRefs", { minLength: 1, maxLength: 100 }),
           summary: str(TASK_SUMMARY_RULE + "不为字数反复改稿，无单独正文时保留完整答案。有交付的代码分支须写明分支名。" + (ctx.novaVerification ? "" : "实际下一步单列 nextAction，不重复过程和正文。"), { minLength: 1, maxLength: DELIVERY_SUMMARY_MAX }),
           ...(ctx.asyncCoordinator && !ctx.novaVerification && {coverage:{type:"array",maxItems:FINAL_COVERAGE_LIMIT,
-            description:"可选：随本次交付关联已登记事项的实际报告结论和本帧已有原始回执；claim 从本次 summary 或正文逐字复制可读结论，ref/evidence 只填实际取得的成对原始编号和原文。尚无可核对来源可只填 claim。无需另开调用、不重复取证、不强制登记；宿主仅核对引用是否真实存在，不判定语义通过。",
-            items:obj({id:str("核查项稳定 ID",{minLength:1,maxLength:120}),claim:str("可选：本次 summary 或正文中实际交付的完整短结论，逐字引用；未验证也可记录，不添写内容",{minLength:1,maxLength:FINAL_COVERAGE_CLAIM_LIMIT}),ref:str("可选：同本项证据原文配对的当前原始回执编号",{minLength:1,maxLength:96}),
-              basedOn:{type:"array",minItems:1,maxItems:FINAL_PREMISE_LIMIT,items:str("本次其他结论的逐字完整 claim",{minLength:1,maxLength:FINAL_COVERAGE_CLAIM_LIMIT}),description:"可选：推导本条结论所用、各有直接来源的其他 claim；仅在已有材料足够时填写。"},
+            description:"可选：仅补充尚未登记的依据，使用本轮真实回执和对应原文。无需逐句标注或额外取证。",
+            items:obj({id:str("核查项稳定 ID",{minLength:1,maxLength:120}),claim:str("仅需标出处时填报告原句",{minLength:1,maxLength:FINAL_COVERAGE_CLAIM_LIMIT}),ref:str("可选：同本项证据原文配对的当前原始回执编号",{minLength:1,maxLength:96}),
               evidence:str("可选：该回执的连续真实原文；与 ref 配对（短引）",{minLength:1,maxLength:FINAL_COVERAGE_EXCERPT_LIMIT}),
               requirementQuote:str("可选：新登记项对应实际派单/用户任务的原文短引；只登记已知范围，不是用户原话证明",{minLength:1,maxLength:1000}),
               outcome:str("可选：如已查仍不能确认或来源明确未披露，给出对应原文；不是判定",{enum:["observed","unconfirmed","not_disclosed"]})},["id"])}}),

@@ -5,10 +5,10 @@ import {reportReadingModel,publishedSummaryItem,readingView,exactSourceExcerpt,s
 import {renderMarkdown} from '../web/src/markdown.js';
 import {body,detail,version,lines,sampleProof} from './report-reading-fixture.js';
 const view=(v:any)=>readingView(reportReadingModel(v,v.id),v.text);
-test('bibliography binds whole unique statements/cells and a recorded two-premise inference, not tool order',()=>{
- const v=view(detail);assert.ok(v);assert.equal(v.items.length,5);const path=v.items.find((i:any)=>i.text===lines[2]);assert.deepEqual(path.bases.map((p:any)=>p.text),lines.slice(0,2));assert.equal(path.note,undefined);
+test('bibliography binds whole unique statements/cells and ignores legacy premise links',()=>{
+ const v=view(detail);assert.ok(v);assert.equal(v.items.length,5);const path=v.items.find((i:any)=>i.text===lines[2]);assert.ok(path.gap);assert.equal(path.note,undefined);
  const html=renderMarkdown(body,{report:true,readingMarks:v.marks}).html;
- assert.match(html,/<td>基础版月付 8 元。<button[^>]+>/);assert.match(html,/省 16 元。<button[^>]+>[^<]*(?:推断|依据)/);assert.ok(!html.includes('browser_eval'));
+ assert.match(html,/<td>基础版月付 8 元。<button[^>]+>/);assert.match(html,/省 16 元。<button[^>]+>[^<]*待核对/);assert.ok(!html.includes('browser_eval'));
  const negative=v.items.find((i:any)=>i.text===lines[4]);assert.equal(negative.note.kind,'条件不符');
  assert.ok(v.items.find((i:any)=>i.text===lines[3]).gap);assert.ok(!renderMarkdown(body,{report:true}).html.includes('data-report-note'));
  assert.equal(exactSourceExcerpt(sampleProof,negative.note),lines[4]);assert.equal(exactSourceExcerpt({result:'raw'},negative.note),'');
@@ -16,8 +16,8 @@ test('bibliography binds whole unique statements/cells and a recorded two-premis
 test('stale/duplicate/hidden/linked/cross-version/grant-missing evidence never gains a link',()=>{
  assert.equal(reportReadingModel(detail,'new'),undefined);assert.equal(reportReadingModel({...detail,hostAcceptance:{...version.hostAcceptance,digest:undefined}},detail.id),undefined);
  for(const suffix of ['\n\n'+lines[0],'\n\n`'+lines[0]+'`','\n\n['+lines[0]+'](https://example.org)']){
- const v=view({...detail,text:body+suffix});assert.ok(v);assert.ok(!v.items.some((x:any)=>x.text===lines[0]&&x.note));assert.ok(!v.items.some((x:any)=>x.text===lines[2]&&x.bases.length));}
- const v=view({...detail,hostRequirementSources:[]});assert.ok(!v?.items.some((i:any)=>i.note||i.bases.length));assert.equal(readingView(reportReadingModel(detail,detail.id),'一个字不同'),undefined);
+ const v=view({...detail,text:body+suffix});assert.ok(v);assert.ok(!v.items.some((x:any)=>x.text===lines[0]&&x.note));assert.ok(!v.items.some((x:any)=>x.text===lines[2]&&x.note));}
+ const v=view({...detail,hostRequirementSources:[]});assert.ok(!v?.items.some((i:any)=>i.note));assert.equal(readingView(reportReadingModel(detail,detail.id),'一个字不同'),undefined);
 });
 test('same raw ref: exact separate assertion/report excerpt, never the first quote of the receipt',()=>{
  const a={factId:'f1',claimId:'a1'},b={factId:'f1',claimId:'a2'};const p={result:'secret',assertionExcerpts:[{...a,text:'甲'},{...b,text:'乙'}],reportCitationExcerpts:[{claimId:'r1',text:'丙'}]};
@@ -28,7 +28,7 @@ test('same raw ref: exact separate assertion/report excerpt, never the first quo
 test('open-scope sidecar grants do not grant requirement verification or raw access to another version',()=>{
  const r='pr-'+'1'.repeat(64),sid='r-'+'1'.repeat(64);
  const d={id:'two',text:lines[0],hostAcceptance:{...version.hostAcceptance,scope:'unknown',requiredCount:0,coverage:{denominator:null},facts:[{id:'e',label:'private-tool',state:'observed',proofRef:r}]},hostReportCitations:[{claimId:sid,proofRef:r,text:lines[0],surface:'line',citationState:'tool_output'}]};
- const good=view(d);assert.ok(good);assert.equal(good.items.length,1);assert.equal(good.items[0].note.kind,'采集返回');assert.deepEqual(good.items[0].bases,[]);
+ const good=view(d);assert.ok(good);assert.equal(good.items.length,1);assert.equal(good.items[0].note.kind,'采集返回');
  assert.equal(view({...d,hostReportCitations:[{...d.hostReportCitations[0],proofRef:'pr-'+'2'.repeat(64)}]}),undefined);
  assert.equal(view({...d,hostReportCitations:[...d.hostReportCitations,...d.hostReportCitations]}),undefined);
 });
@@ -42,17 +42,17 @@ test('complete frozen report in composed static preview has working reference an
 test('stale observation cannot serve as a current premise, invalidated direct evidence cannot be presented as support',()=>{
  const aged={...detail,hostRequirementSources:detail.hostRequirementSources.map((r:any)=>r.factId==='fact1'?{...r,freshness:'current_state_unconfirmed'}:r)};
  const v=view(aged);assert.ok(v);assert.ok(v.items.find((i:any)=>i.text===lines[1]).note.limit.includes('当时'));
- assert.ok(!v.items.find((i:any)=>i.text===lines[2]).bases.length);
+ assert.ok(v.items.find((i:any)=>i.text===lines[2]).gap);
 });
 
-test('one underlying receipt, distinct locators and grades have separate numbers, premise links, and offline limits',()=>{
+test('one underlying receipt, distinct locators and grades have separate numbers and offline limits',()=>{
  const d={...detail,hostAcceptance:{...version.hostAcceptance,facts:version.hostAcceptance.facts.map((f:any)=>f.id==='fact1'?{...f,proofRef:version.hostAcceptance.facts[0].proofRef}:f)},
    hostRequirementSources:detail.hostRequirementSources.map((s:any)=>s.factId==='fact1'?{...s,citationState:'tool_output'}:s),
    hostRequirementClaims:detail.hostRequirementClaims.map((s:any)=>s.factId==='fact1'?{...s,citationState:'tool_output'}:s)};
  const frozen=reportReadingModel(d,d.id);const v=readingView(frozen,d.text);assert.ok(v);const map=(x:any)=>v.items.find((i:any)=>i.text===x);
  const m=map(lines[0]).note,y=map(lines[1]).note;
  assert.equal(m.ref,y.ref);assert.notEqual(m.n,y.n);assert.equal(m.kind,'原始记录');assert.equal(y.kind,'采集返回');
- assert.deepEqual(map(lines[2]).bases.map((p:any)=>p.note.n),[m.n,y.n]);
+ assert.ok(map(lines[2]).gap);
  assert.equal(exactSourceExcerpt(sampleProof,y),lines[1]);
  const staticView=staticReading(frozen,d.text);assert.ok(staticView);
  assert.ok(staticView.sources.find((s:any)=>s.n===y.n&&s.kind==='采集返回'&&s.text===lines[1]&&s.limit.includes('未经独立核实')));
@@ -143,7 +143,7 @@ test('fresh compact-task appendix is exact current accepted scope and explicit c
 test('matter summary only resolves the whole exact statement from the selected immutable publication',()=>{
  const frozen=reportReadingModel(detail,detail.id);
  assert.equal(publishedSummaryItem(frozen,lines[0])?.note.kind,'原始记录');
- assert.deepEqual(publishedSummaryItem(frozen,lines[2])?.bases.map((b:any)=>b.text),lines.slice(0,2));
+ assert.ok(publishedSummaryItem(frozen,lines[2])?.gap);
  assert.ok(publishedSummaryItem(frozen,lines[3])?.gap);
  for(const t of [lines[0].slice(1),lines[0]+' '+lines[1],lines[0]+'…',''])assert.equal(publishedSummaryItem(frozen,t),undefined);
  assert.equal(publishedSummaryItem(reportReadingModel(detail,'other-version'),lines[0]),undefined);

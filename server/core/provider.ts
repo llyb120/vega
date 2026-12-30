@@ -4,7 +4,7 @@ import type { Message, Call, Store, EmptyKind } from "./store";
 import { historyImages, type HistoryProjectionOptions } from "./history";
 import type { Model } from "./config";
 import { wireOptions } from "./config";
-import { SYSTEM_TAIL, attachDynamic, clampPromptCacheKey, dynamicBoundaryAnchor, type DynamicSections, type DynamicPromptMeta, type CompletionAssociationHint } from "./prompt";
+import { SYSTEM_TAIL, attachDynamic, clampPromptCacheKey, dynamicBoundaryAnchor, type DynamicSections, type DynamicPromptMeta } from "./prompt";
 import {
   assert,
   clip,
@@ -1225,7 +1225,6 @@ export class Providers {
           current.meta.latest = persisted.latest;
         }
         current.meta.sections = persisted?.sections;
-        if (typeof persisted?.completionHintFrame === "string") current.meta.completionHintFrame = persisted.completionHintFrame;
         if ((typeof persisted?.progressiveQueryDispatch === "boolean" || persisted?.progressiveQueryDispatch === 2)) current.meta.progressiveQueryDispatch = persisted.progressiveQueryDispatch;
         current.hydrated = true;
         current.savedJson = JSON.stringify({
@@ -1245,9 +1244,9 @@ export class Providers {
     const { anchor } = dynamicBoundaryAnchor(messages);
     return current.snapshots.has(anchor);
   }
-  async dynamicPromptPersisted(store: Store, session: string, messages: Message[], text: string, notice = "", mcpCatalog?: string, sections?: DynamicSections, principles?: { frozen: string; current: string }, progressiveQueryDispatch?: boolean | 2, adaptiveOpening = "", adaptiveHint = "", completionHint?:CompletionAssociationHint, alignmentGuidance?: { text: string; reusable: boolean }) {
+  async dynamicPromptPersisted(store: Store, session: string, messages: Message[], text: string, notice = "", mcpCatalog?: string, sections?: DynamicSections, principles?: { frozen: string; current: string }, progressiveQueryDispatch?: boolean | 2, adaptiveOpening = "", adaptiveHint = "", alignmentGuidance?: { text: string; reusable: boolean }) {
     const current = await this.hydrateDynamicEntry(store, session);
-    const result = attachDynamic(messages, text, current.snapshots, notice, mcpCatalog, current.meta, sections, principles, progressiveQueryDispatch, adaptiveOpening, adaptiveHint, completionHint, alignmentGuidance);
+    const result = attachDynamic(messages, text, current.snapshots, notice, mcpCatalog, current.meta, sections, principles, progressiveQueryDispatch, adaptiveOpening, adaptiveHint, alignmentGuidance);
     const updated = current;
     const record = {
       snapshots: Object.fromEntries(updated.snapshots),
