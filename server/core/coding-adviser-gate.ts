@@ -209,7 +209,9 @@ function hasCodeContext(text: string): boolean {
   return hasCodeAnchor(text) || CODE_CONTEXT_TERM_RE.test(text);
 }
 
-function readsCode(c: Call, sourcePath: (path: string) => boolean) {
+function readsCode(c: Call, editPath: (path: string) => boolean) {
+  // Editing project config can affect code, but reading data or settings alone is not source research.
+  const sourcePath = (path: string) => !/\.(?:json|ya?ml|toml|ini|cfg|conf|xml)$/i.test(path.trim()) && editPath(path);
   if (c.name === "polaris") return true;
   if (c.name === "code_agent" || c.name === "delegate" && c.arguments.scene === "coding") return !!c.arguments.readOnly;
   if (c.name === "read") return typeof c.arguments.path === "string" && sourcePath(c.arguments.path);
@@ -914,6 +916,7 @@ export class CodingAdviserGate {
         [badSummary && ("summary 须为非空字符串，安全上限 " + DELIVERY_SUMMARY_MAX + " 字。"), invalid && this.redact.text(invalid), hint,
           "本批未执行。保留正文和已有回执，一次修正上述问题后再提交，无需重做任务。"].filter(Boolean).join("\n"));
     }
+    if (final && workPending) return blocked("coding_verify_pending", "还有未交回的专家、问题或后台命令；先等待实际回执，再提交当前版本。");
     const live = () => this.isLive(task, scope, signal);
     if (!hasPlan) {
       if (!writesCode && !publishesCodeWork && !research) return;
@@ -949,7 +952,6 @@ export class CodingAdviserGate {
     }
     if (!await live()) return blocked("coding_scope_changed", "任务范围已变化，本批未执行；请按最新任务继续。");
     if (!final) return;
-    if (workPending) return blocked("coding_verify_pending", "还有未交回的专家、问题或后台命令；先等待实际回执，再提交当前版本。");
     const prefix = calls.slice(0, -1);
     if (calls.at(-1) !== final || prefix.some(c => !["task_progress","memory_propose"].includes(c.name) || c.arguments.stepOutput))
       return blocked("coding_verify_after_work", "task_complete must be called alone or after bookkeeping only; 工作或新产物必须先执行并返回实际回执，本批未执行。");

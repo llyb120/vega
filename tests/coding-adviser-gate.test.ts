@@ -668,6 +668,8 @@ test("code reads and writes wait for pending planner context", async () => {
     });
     assert.equal(await pending([env,dirs]),undefined);
     assert.equal(await pending([env,dirs,build]),undefined);
+    assert.equal(await pending([call("read",{path:"src/records.json"}),bash("cat src/settings.yaml")]),undefined);
+    assert.equal((await pending([call("edit",{path:"src/settings.yaml"})]))?.value.code,"coding_plan_pending");
     assert.equal((await pending([call("read",{path:"src/a.ts"})]))?.value.code,"coding_plan_pending");
     assert.equal((await pending([env,dirs,call("edit",{path:"src/a.ts"})]))?.value.code,"coding_recon_first");
     assert.deepEqual([...independentRecon([env,dirs,build],false,{})],[env,dirs]);
