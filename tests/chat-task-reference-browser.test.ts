@@ -149,7 +149,7 @@ test("private chat reopens a real RSI scan after it leaves the task list without
   ownerId=owner.id;let inspect=false;
   instance.engine.providers.chat=async(_model,_system,_history,_tools,_signal,_emit,thread)=>{
     const session=thread?await instance.store.session(thread):undefined;
-    if(session?.taskId){entered();await holding;return {role:"assistant",calls:[{id:"scan-checkpoint",name:"rsi_checkpoint",arguments:{state:"idle",focus:"查可见记录",observation:"没有新事项",next:"等下一轮"}}]};}
+    if(session?.taskId){entered();await holding;return {role:"assistant",calls:[{id:"scan-observation",name:"observe",arguments:{decision:"unavailable",reason:"未取得可核对的日志"}}]};}
     if(scanId&&!inspect){inspect=true;return {role:"assistant",calls:[{id:"inspect-current-run",name:"employee_task_inspect",arguments:{taskId:scanId,section:"overview"}}]};}
     return {role:"assistant",text:"用户问状态的原回复"};
   };

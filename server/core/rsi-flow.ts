@@ -33,7 +33,9 @@ export const workPriority=(task:Task)=>task.rsi?.objective?.priority ?? 2;
 const started=(t:Task)=>!!t.workSession || t.status==="running";
 const terminal=(t:Task)=>["done","stopped","failed","cancelled","sealed","deleted"].includes(t.status);
 export function accepted(t:Task) {
-  return t.status==="done" && t.deliveryQuality!=="partial" && !!t.deliveryVersions?.at(-1)?.hostAcceptance;
+  const version=t.deliveryVersions?.at(-1);
+  return t.status==="done" && !t.hadApprovedPartial && t.deliveryQuality!=="partial" &&
+    version?.hostAcceptance?.kind==="host_checked" && ["host_checked","final","accepted"].includes(version.status);
 }
 
 // The hot scheduler snapshot omits completed rows. Fetch only referenced IDs,

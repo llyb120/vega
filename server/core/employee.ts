@@ -1,3 +1,4 @@
+import {observationHistory,observationContext,observationScope,resolveObservation,rememberLegacyRows,snapshotOf,type Observation,type ObservationFrame} from "./rsi-observation";
 import {taskNoticeId} from "./task-notice-id";
 import {rsiScopeTurn,scopeMode,cleanScopeHuman,validRsiContext,scopeDecisionKey,RSI_SCOPE_TURN,type ScopeProposal} from "./rsi-scope";
 import { CONTINUE_DRAFT, legacyDraftContinuation } from "./legacy-draft-continuation";
@@ -11,7 +12,7 @@ import {TabStageLease,type TabTaskSeat} from "./tab-stage-lease";
 import {resolveCompletionReport,type CompletionReportSource} from "./completion-report-source";
 import {rsiTurnDecision,rsiNaturalDigest,rsiNaturalSource,rsiNaturalTurnKey,RSI_NATURAL_TURN,RSI_NATURAL_DECISION,type RsiNaturalAction,type RsiNaturalChoice,type RsiNaturalReceipt,type RsiNaturalStoredDecision,type RsiNaturalTarget,type RsiNaturalPreview} from "./rsi-natural-control";
 import { rsiControlToken, ownerRsiPresentation, recordRsiLastCheck, rsiPausedWorkOffer } from "./rsi-status";
-import { registerRsiMatterGrant, bindRsiMatterWork, readRsiMatterGrant, bindStoppedRsiRegrant, currentStoppedRsiRegrant, freezeRsiOwnerStop, validRsiCadenceRevision, rsiCadenceTurnKey, RSI_MATTER_GRANT, type RsiMatterGrant, type RsiCadenceTurn } from "./rsi-matter";
+import { registerRsiMatterGrant, bindRsiMatterWork, readRsiMatterGrant, bindStoppedRsiRegrant, currentStoppedRsiRegrant, freezeRsiOwnerStop, validRsiCadenceRevision, rsiCadenceTurnKey, RSI_MATTER_WORK, RSI_MATTER_GRANT, type RsiMatterGrant, type RsiCadenceTurn } from "./rsi-matter";
 import { markHostDeliveryTail, modelDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { progressiveQueryEnabled, progressiveQueryProfile, activeQueryAssignment, type AdaptiveObservation, queryFrame, setQueryEffort, type QueryExecution, type QuerySource } from "./progressive-query";
 import type { PhaseReceiptAlias } from "./phase-receipt-aliases";
@@ -295,6 +296,8 @@ export type ScheduleAuditActor = {
   matterReply?: MatterReplyBinding;
   /** Host route guard, never an HTTP/model argument or action grant. */
   liveAmendment?: true;
+  /** Owner menu, bound to the displayed grant and matter. */
+  rsiSupplement?: {matter:string;token:string};
   /** Exact human correction from the authenticated active-intent surface. */
   intentCorrection?: ActiveIntentCorrectionRef & {clientMessageId:string;annotations?:IntentNote[]};
   expectedWorkSession?: string;
@@ -2000,6 +2003,8 @@ export type EmployeeTaskTriggerEvent = {
 };
 
 export type EmployeeRuntime = {
+  /** Persist the model protocol at creation. Older runtime adapters keep draining v0. */
+  observationV1?:true;
   run: (session: string, text: string, signal?: AbortSignal, input?: Message["taskInput"], attach?: Pick<Message, "images" | "files">) => Promise<void | TaskSuspension>;
   cancel: (session: string, reason?: string) => void;
   isRunning: (session: string) => boolean;
@@ -2671,7 +2676,8 @@ export class Employee {
     if(!profile.rsiEnabled||!task.rsi)return false;
     const plan=task.rsi.kind==="plan"?task:await this.findTask(task.rsi.planId);
     return !!plan&&!rsiPaused(plan)&&currentRsiPlan(plan,task,profile.ownerId,profile.instruction)&&
-      await this.rsiOriginAllowed(plan,profile.ownerId);
+      await this.rsiOriginAllowed(plan,profile.ownerId)&&(!task.rsi.observationV1||
+        !!profile.ownerId&&!!await ownerRsiPresentation(this.store,this.employeeId,profile.ownerId,plan));
   }
   /** A worker restarted in the middle of authorized work may mistake an
    * interrupted transcript for a report. Give it one bounded reconciliation
@@ -3240,10 +3246,122 @@ export class Employee {
     }
     return stopped;
   }
+  // The initial claim is durable across waits, user answers and restarts.
+  // The snapshot is never an extra permission or a per-tool precondition.
+  async startObservedWork(taskId:string,frame:ObservationFrame) {
+    const checkedAt=performance.now();
+    return this.update(async s=>{
+      const work=this.task(s,taskId),plan=this.task(s,frame.plan);
+      const check=work.rsi?.discovery;
+      assert(check?.state==="queued"&&work.rsi?.kind==="work"&&work.rsi.planId===plan.id&&
+        work.workSession===frame.session&&work.status==="running"&&this.busy.has(taskId),"当前工作已变化");
+      await this.assertRsiDispatch(taskId,frame.session,s.ownerId,plan.id);
+      if(check.digest===frame.content&&performance.now()-checkedAt<=2000&&
+          frame.revision===(work.revision||0)&&frame.scope===observationScope(plan,work,s.tasks)){
+        check.state="started";
+        return true;
+      }
+      // Preserve the audit record. No model or effect ran, so this selection
+      // is not a handled object. The normal work transition wakes its plan.
+      check.state="stale";
+      work.status="cancelled";
+      work.finishedAt=Date.now();
+      work.nextCheckAt=0;
+      work.silent=true;
+      work.delivered=false;
+      work.result="启动前来源或委托已变化，未执行，将按原委托重新核对。";
+      return false;
+    });
+  }
+  /** Commit the observation, work edge and schedule in the existing writer.
+   * Losing the provider response after commit must never dispatch it again. */
+  async commitObservation(taskId:string,frame:ObservationFrame,input:Observation,refresh:()=>Promise<ObservationFrame>) {
+    // External reads must complete outside Store.transaction. Never resolve a
+    // positional ref against new data the observer did not see.
+    const verified=await refresh(),verifiedAt=performance.now();
+    const matches=verified.session===frame.session&&verified.revision===frame.revision&&
+      snapshotOf(verified)===snapshotOf(frame);
+    return this.update(async s=>{
+      const scan=this.task(s,taskId),plan=this.task(s,frame.plan),owner=s.ownerId,now=Date.now();
+      const session=await this.store.session(frame.session);
+      assert(owner&&scan.rsi?.kind==="scan"&&scan.rsi.observationV1&&scan.rsi.planId===plan.id&&
+        scan.workSession===frame.session&&scan.scheduleTemplateId===plan.id&&session.taskId===taskId&&
+        session.employeeId===this.employeeId&&session.ownerId===owner&&session.rsiGrant===plan.id&&
+        !session.phaseRole&&!session.readOnly&&!session.relayComputer&&!session.groupId&&
+        currentRsiPlan(plan,scan,owner,s.instruction)&&s.rsiEnabled&&!s.sleeping&&!rsiPaused(plan)&&
+        await ownerRsiPresentation(this.store,this.employeeId,owner,plan),"持续委托归属已变化");
+      if(scan._statsCounted&&scan.status==="done")return {value:{recorded:true},stop:true};
+      await this.assertRsiDispatch(taskId,frame.session,owner,plan.id);
+      assert(this.busy.has(taskId)&&plan.scheduleStats?.activeRunId===taskId,"当前核查已结束");
+      if(scan.supplementPending||frame.revision!==(scan.revision||0)||frame.amendment!==(plan.rsi?.amendment||0)){
+        // The old frame cannot authorize work for the new priority. Keep
+        // the same scan, refresh its sources and never retry the stale tool.
+        scan.status="queued";
+        scan.nextCheckAt=0;
+        return {value:{recorded:false},stop:true};
+      }
+      // If the writer itself was busy, discard the now-old read instead of
+      // widening the external check/use window by the entire queue delay.
+      const changed=!matches||performance.now()-verifiedAt>2000||verified.scope!==observationScope(plan,scan,s.tasks);
+      if(changed&&!scan.rsi.refreshed){
+        scan.rsi.refreshed=true;
+        scan.status="queued";scan.nextCheckAt=0;
+        delete plan.rsi!.quietSource;
+        return {value:{recorded:false},stop:true};
+      }
+      const work=observationHistory(plan,s.tasks);
+      const result=resolveObservation(changed?{decision:"unavailable",reason:"来源连续变化，稍后重新核对"}:input,verified,work);
+      if(!changed)rememberLegacyRows(plan,work,verified);
+      if(result.basis){
+        if(rsiWorkPending(s.tasks,plan)||rsiFull(s.tasks)||s.tasks.filter(t=>!ended(t.status)).length>=100){
+          result.note={state:"review",observation:"已有工作在处理或暂时无可用名额",next:"等可用名额后核查"};
+        }else{
+          const {row,...basis}=result.basis,taskId=id("t"),execution=clone(scan.execution!);
+          const identity=[basis.resource,basis.object,basis.version];
+          if(row)identity.push(row);
+          const goal=input.goal?.trim()||plan.text;
+          const project=basis.project||projectFor(plan,goal,true);
+          const workspace=this.resolveTaskWorkspace(s,{taskId:project?projectWorkspace(plan.id,project):taskId,execution});
+          const task:Task={
+            id:taskId,employeeId:this.employeeId,creatorId:owner,owner:clone(scan.owner),tag:scan.tag,
+            status:"queued",createdAt:now,nextCheckAt:0,proactive:true,plan:[],progress:[],
+            origin:scan.id,chatSource:scan.chatSource,spawnedFromScheduleTemplateId:plan.id,spawnDepth:1,
+            profile:"lightweight",...(project&&{workKind:"coding" as const}),execution,deviceOnly:scan.deviceOnly,
+            cwd:workspace.cwd,workspaceId:workspace.workspaceId,text:goal,answer:scan.answer,
+            key:"rsi:"+plan.id+":"+createHash("sha256").update(JSON.stringify(identity)).digest("hex"),
+            rsi:{kind:"work",source:scan.rsi.source,planId:plan.id,observationV1:true,basis,project,
+              ...(verified.content&&{discovery:{digest:verified.content,row,state:"queued" as const}}),
+              amendment:frame.amendment,pendingQuestion:result.question,
+              objective:{reason:input.reason.trim(),acceptance:input.acceptance?.trim()||"按用户的明确选择核实并交付"}}
+          };
+          await matterForNewTask(this.store,this.employeeId,owner,task,undefined,undefined);
+          await bindRsiMatterWork(this.store,this.employeeId,owner,task,plan,scan,s.instruction);
+          assert(await this.store.object(RSI_MATTER_WORK,taskId),"无法核对工作归属");
+          s.tasks.push(task);
+          scan.rsi.basis=basis;
+        }
+      }
+      scan.status="done";scan.silent=true;scan.delivered=false;scan.finishedAt=now;
+      scan.result=scan.summary=result.note.observation;
+      scan.rsi.checkpoint=result.note;
+      const state=result.note.state;
+      if(verified.complete&&!verified.missing&&!verified.omitted&&(state==="idle"||state==="waiting"))
+        plan.rsi!.quietSource={snapshot:snapshotOf(verified),decision:state==="idle"?"idle":"wait",source:input.source};
+      else delete plan.rsi!.quietSource;
+      const {pruneSessions}=this.syncTemplateFromChild(s,scan,now);
+      this.store.afterCommit(()=>{
+        for(const sid of pruneSessions){
+          void this.store.deleteSession(sid).catch(()=>{});
+          void this.store.remove(TASK_BRIEF_KIND,sid).catch(()=>{});
+        }
+      });
+      return {value:{recorded:true},stop:true};
+    });
+  }
   async recordRsiCheckpoint(taskId:string, sessionId:string, note:RsiCheckpoint) {
     return this.updateTask(taskId, async task => {
       const session = await this.store.session(sessionId);
-      assert(task.rsi?.kind === "scan" && task.workSession === sessionId && session.taskId === taskId &&
+      assert(task.rsi?.kind === "scan" && !task.rsi.observationV1 && task.workSession === sessionId && session.taskId === taskId &&
         session.employeeId === this.employeeId && session.rsiGrant === task.rsi.planId &&
         !session.readOnly && !session.phaseRole && !session.relayComputer, "仅当前巡查主会话可记录下一步");
       await this.assertRsiDispatch(taskId, sessionId, session.ownerId, session.rsiGrant);
@@ -5964,7 +6082,7 @@ export class Employee {
       "Task is no longer running",
     );
     if (t.rsi?.kind === "scan")
-      assert(["list", "add", "help"].includes(action), "RSI 巡查只核对来源和派单，执行、验证与交付由独立工作项完成");
+      assert(!t.rsi.observationV1 && ["list", "add", "help"].includes(action), "RSI 巡查只核对来源和派单，执行、验证与交付由独立工作项完成");
     if (MEMORY_ACTIONS.has(action) && t.group && !t.group.byOwner) {
       assert(false, "该群任务由非归属用户发起，长期记忆仅归属用户可用");
     }
@@ -8282,6 +8400,7 @@ export class Employee {
                   waitingText = `${resolvedText.trimEnd()}\n\n${unfinishedText(numbered).trimEnd()}`;
                 }
                 if (a.alignment) await recordUnderstanding(t, waitingText);
+                if(t.rsi?.pendingQuestion)delete t.rsi.pendingQuestion;
                 t.waiting = waitingText;
                 if (assist) t.waitingAssist = assist;
                 else delete t.waitingAssist;
@@ -8339,6 +8458,9 @@ export class Employee {
                 };
                 const isRecurringRun = Boolean(t.scheduleTemplateId || t.schedule?.repeat);
                 const isRecurringSpawn = Boolean(t.spawnedFromScheduleTemplateId);
+                // The work has its own durable session. Keep the evidence and
+                // cadence guards but never hand a running job off to a new scan.
+                const ordinaryWork=t.rsi?.kind==="work"&&t.rsi.observationV1;
                 const guardedWait = isRecurringRun || isRecurringSpawn;
                 if (guardedWait) {
                   // 1. Session-gated zero-work guard (preserves direct employee.execute unit tests with no session)
@@ -8364,7 +8486,7 @@ export class Employee {
                   }
                   // 3. Monotonic per-run wait budget (NEVER reset by task_progress)
                   const usedWaits = t.waitCount || 0;
-                  if (usedWaits >= RECURRING_CHILD_MAX_WAITS) {
+                  if (!ordinaryWork && usedWaits >= RECURRING_CHILD_MAX_WAITS) {
                     return {
                       ok: false,
                       code: "recurring_wait_budget_exhausted",
@@ -8392,7 +8514,7 @@ export class Employee {
                 }
                 assert(at, "task_wait requires a future resume time");
                 let handedOffAtCycleBoundary = false;
-                if (isRecurringSpawn) {
+                if (isRecurringSpawn && !ordinaryWork) {
                   const spawnDeadlineAt = (t.createdAt || now) + RECURRING_CHILD_MAX_WAIT_SPAN_MS;
                   if (at >= spawnDeadlineAt) {
                     return {
@@ -9285,6 +9407,14 @@ export class Employee {
           if (a.action === "fire") assert(false, "职责配置已移除");
           if(audit?.intentCorrection&&!s.tasks.some(item=>item.id===a.id))return {ok:false,code:"intent_changed"};
           let t = this.task(s, a.id);
+          if(audit?.rsiSupplement){
+            const actor=audit.actorId,ref=audit.rsiSupplement;
+            if(!actor||actor!==s.ownerId||audit.source!=="ui_control"||a.action!=="resume"||t.rsi?.kind!=="plan"||
+              !s.rsiEnabled||s.sleeping||rsiPaused(t)||!currentRsiPlan(t,t,actor,s.instruction)||
+              !await this.activeSchedulerOwner(actor)||!await this.rsiOriginAllowed(t,actor))return {ok:false};
+            const release=await ownerRsiPresentation(this.store,this.employeeId,actor,t);
+            if(!release||release.matter.id!==ref.matter||rsiControlToken(t,release.grant)!==ref.token)return {ok:false};
+          }
           if(a.matterDecision) {assert(audit?.authorizeMatterDecision,"事项操作已失效");await audit.authorizeMatterDecision(t);}
           const approvalNotice=a.action==="approve"&&t.status==="approval"&&audit?.actorId&&audit.source==="ui_control"
             ?{id:t.id,noticeId:taskNoticeId(this.employeeId,t,"approval")}:undefined;
@@ -9725,7 +9855,7 @@ export class Employee {
             }
             if (this.busy.has(target.id) || (duplicate && ["queued", "running", "recovering", "deferred"].includes(target.status))) {
               const session = this.busy.get(target.id)?.session;
-              if (!duplicate && session && this.runtime.isRunning(session))
+              if (!duplicate && session && this.runtime.isRunning(session) && !(target.rsi?.kind==="scan"&&target.rsi.observationV1))
                 pendingSteer.current = { session, text, answer: target.answer || "" };
               return { ok: true, duplicate, next: duplicate ? "Supplement already recorded; continue the same task without repeating it or creating a new task" : "Supplement saved on this task; after the current tool or model output finishes, this same run follows it. Do not create a new task." };
             }
@@ -9814,14 +9944,23 @@ export class Employee {
                 after: scheduleAuditSnapshot(t),
                 note: clip(a.text.trim(), 200),
               });
-              const activeChild = this.activeChildOf(s, t.id);
+              const pending=t.rsi?.kind==="plan"?s.tasks.filter(w=>w.rsi?.kind==="work"&&w.rsi.planId===t.id&&!ended(w.status)):[];
+              const current=pending.length===1&&pending[0].rsi?.observationV1?pending[0]:undefined;
+              const activeChild = current || this.activeChildOf(s, t.id);
+              if(t.rsi?.kind==="plan"&&!duplicate){
+                t.rsi.amendment=(t.rsi.amendment||0)+1;
+                if(!activeChild&&!pending.length&&!contextRsiInterval(t))rsiDeadline(t,now);
+              }
               let forwardedChild = false;
               let childApprovalHeld = false;
               if (activeChild) {
-                if (activeChild.status === "approval" && !activeChild.partialDelivery) {
+                if (current && (["approval","waiting","review_paused"].includes(current.status)||current.pendingActionApproval||current.partialOfferVersion) ||
+                    activeChild.status === "approval" && !activeChild.partialDelivery) {
                   childApprovalHeld = true;
+                  if(current?.rsi&&t.rsi)current.rsi.amendment=t.rsi.amendment;
                 } else if (!duplicate) {
                   await applySupplementToTask(activeChild, text, { before, after: active });
+                  if(current?.rsi&&t.rsi)current.rsi.amendment=t.rsi.amendment;
                   forwardedChild = true;
                 }
               }
@@ -11876,7 +12015,7 @@ export class Employee {
     const standingSupplements = standingAnswer(normalizeScheduleRules(template).active);
     const child: Task = {
       id: childId,
-      ...(template.rsi && { rsi: { kind: "scan" as const, planId: template.id, source: template.rsi.source } }),
+      ...(template.rsi && { rsi: { kind: "scan" as const, observationV1:this.runtime.observationV1, planId: template.id, source: template.rsi.source } }),
       creatorId: taskCreator(template, s.ownerId), tag: template.tag,
       ...(template.title ? { title: template.title } : {}),
       text: template.text,
@@ -12821,7 +12960,7 @@ export class Employee {
       let replacement: Partial<Session> | undefined;
       if (!session) {
         const model = requireSceneModel(cfg as Config, !computer && cfg.scenes?.scheduler_main?.length ? "scheduler_main" : scene);
-        const cli = !computer && externalCoding(cfg as Config);
+        const cli = !computer && planned.rsi?.kind!=="scan" && externalCoding(cfg as Config);
         const input: Partial<Session> = {
           title: initial.name + " · " + (planned.scheduleTemplateId && planned.runSeq ? `#${planned.runSeq} ` : "") + [...planned.text.split("\n")[0]].slice(0, 30).join(""),
           cwd: legacyExecution?.localAgent ? legacy!.cwd : planned.cwd || legacy?.cwd,
@@ -13042,7 +13181,7 @@ export class Employee {
           "仅当缺少必要文件、遇到合并冲突、下一步将执行未授权或超出授权范围的对外发送/提交/不可逆操作时，停下来问用户，不要自行扩大授权。"
         : "";
       let scheduleHandoff = "";
-      if (!continuing && !computer && isRecurringChild && task.scheduleTemplateId) {
+      if (!continuing && !computer && isRecurringChild && task.scheduleTemplateId && !task.rsi?.observationV1) {
         const template = await this.findTask(task.scheduleTemplateId);
         const stats = template?.scheduleStats;
         const request = task.scheduleRequest || template?.schedule?.request;
@@ -13105,9 +13244,13 @@ export class Employee {
           const recent=await this.store.employeeTasksByIds(records[0].rsi.recentWork);
           for(const [id,row] of recent)if(row.employee===this.employeeId && !records.some(t=>t.id===id))records.push(row.task);
         }
-        context += rsiPrompt(task, records);
+        if(task.rsi.kind==="scan" && task.rsi.observationV1){
+          const plan=records.find(t=>t.id===task.rsi?.planId);
+          assert(plan,"持续委托已失效");
+          context=observationContext(plan,records);
+        }else context += rsiPrompt(task, records);
         if(task.rsi.reconcileAfterPause)context += "\n本项曾由主人暂停后恢复。必须先核对原会话、已启动命令和外部操作的实际回执；不自动重放之前提交、发送、上传或写入。无法确认是否发生时，停在需要核实处。";
-        if (task.rsi.kind === "work") context += rsiBatchPrompt(task);
+        if (task.rsi.kind === "work" && !task.rsi.observationV1) context += rsiBatchPrompt(task);
       }
       const groupNote = task.group && !computer ? await this.groupTaskNote(task.group) : "";
       let chainContext = "";
@@ -13315,7 +13458,7 @@ export class Employee {
           prompt += task.rsi?.project ? "\n当前目录由本持续委托的同仓库工作项复用。先核对原工作和真实仓库状态，不假定空目录；临时文件使用 $TMPDIR。" : "\n工作区隔离：当前任务链独占默认工作目录（可用 pwd 查看绝对路径，同链的后续/重做任务共用此目录，临时文件写入 $TMPDIR 也会自动隔离）；如需跨任务长期复用大型代码仓库，可放到同 bot 下的 shared/ 目录并用 git worktree 挂载到当前链目录。";
         }
       } else if (task.checkpoint) {
-        const isRecurringWait = Boolean(task.scheduleTemplateId || task.schedule?.repeat || task.spawnedFromScheduleTemplateId);
+        const isRecurringWait = Boolean(task.scheduleTemplateId || task.schedule?.repeat || task.spawnedFromScheduleTemplateId && !task.rsi?.observationV1);
         const recurringBudgetExhausted = isRecurringWait && (task.waitCount || 0) >= RECURRING_CHILD_MAX_WAITS;
         const isTaskWaitWake = (task.waitStreak || 0) > 0 && !recurringBudgetExhausted;
         const waitContinuation = isTaskWaitWake
@@ -13323,6 +13466,7 @@ export class Employee {
           : "";
         prompt += `\n提交过的作业和同一轮澄清只检查原结果、不重复发送；${waitContinuation}有新疑点可发新一轮澄清并保存新回执。`;
       }
+      if(task.rsi?.kind==="scan"&&task.rsi.observationV1)prompt=context+supplementBlock;
       const after = rowsBefore.at(-1)?.seq || 0;
       // Attachments the work session has not been given yet.
       const given = new Set(rowsBefore.flatMap((m) => [...(m.images || []), ...(m.files || [])].map((x) => fileRefKey(x))).filter(Boolean));
@@ -13354,7 +13498,12 @@ export class Employee {
       // Silent Wake: background result, quantum yield, or silent backoff resume avoids pasting another 1800-char resume header.
       const silentWake = (!!(job as Obj)._resumingBackground || !!(job as Obj)._silentWake) && continuing && !chainContext && !supplement && !lockWakeNotice && !task.recovery?.attempts && !handoff && !quotation && !attach.images.length && !attach.files.length;
       turnStart = after;
-      suspension = await this.runtime.run(session, silentWake ? "" : prompt, undefined, input, attach);
+      if(live.rsi?.kind==="work"&&live.rsi.pendingQuestion){
+        // Surface the exact decision via the normal work/attention path.
+        // No model round-trip and no extra grant or separate scan question.
+        await this.assertRsiDispatch(live.id,session,live.creatorId,live.rsi.planId);
+        await this.execute(live.id,{action:"help",text:live.rsi.pendingQuestion});
+      }else suspension = await this.runtime.run(session, silentWake ? "" : prompt, undefined, input, attach);
       const last = await this.store.lastMessage(session);
       if (last?.role === "assistant" && !last.calls?.length && last.seq! > after) {
         lastReply = last;
@@ -13473,7 +13622,7 @@ export class Employee {
                       t.queueReason = "收到用户新指令，跳过挂起立即续做（后台作业保持运行）。";
                       willPark = true;
                     } else {
-                      const isBgCappedScope = Boolean(t.scheduleTemplateId || t.schedule?.repeat || t.spawnedFromScheduleTemplateId);
+                      const isBgCappedScope = Boolean(t.scheduleTemplateId || t.schedule?.repeat || t.spawnedFromScheduleTemplateId && !t.rsi?.observationV1);
                       if (isBgCappedScope && (t.bgParkCount || 0) >= RECURRING_CHILD_MAX_BG_PARKS) {
                         this.clearRecovery(t);
                         delete t.backgroundWait;
@@ -13590,6 +13739,15 @@ export class Employee {
                     }
                     // armSchedule clears the current cycle's quality, evidence and caveats.
                     if (t.schedule?.repeat) repeatDelivery = { ...t };
+                  } else if(t.rsi?.kind==="scan"&&t.rsi.observationV1){
+                    // No committed observation. Never turn free text into a
+                    // delivery, a decision, or a claim that nothing changed.
+                    if(t.supplementPending){
+                      t.status="queued";t.nextCheckAt=0;
+                    }else{
+                      t.status="done";t.silent=true;t.delivered=false;
+                      t.result=t.summary="未收到有效的核查结论，本轮未派单。";
+                    }
                   } else if (reviewsDelivery && !computer && !suspension && session && t.workSession === session &&
                       lastReply?.seq && authored(lastReply) && await this.holdTurnDecision(s, t, lastReply.seq, result)) {
                     result = t.waiting!;
@@ -13751,7 +13909,7 @@ export class Employee {
                   }
                 }
                 if (terminalNow) delete t.memoryFeedback;
-                const templateSync = t.scheduleTemplateId ? this.syncTemplateFromChild(s, t, Date.now()) : { pruneSessions: [] as string[], triggerCatchup: false };
+                const templateSync = t.scheduleTemplateId && !(t.rsi?.observationV1&&t._statsCounted) ? this.syncTemplateFromChild(s, t, Date.now()) : { pruneSessions: [] as string[], triggerCatchup: false };
                 // Register suspension BEFORE deleting busy in the same afterCommit so tick() zombie self-heal has zero race window.
                 this.store.afterCommit(() => {
                   if (liveToRegister) {
