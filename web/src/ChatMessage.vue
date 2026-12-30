@@ -22,7 +22,7 @@ import DraftReportActions from "./DraftReportActions.vue";
 import StepOutput from "./StepOutput.vue";
 import ArtifactAnnotations from "./ArtifactAnnotations.vue";
 import TaskAssistCard from "./TaskAssistCard.vue";
-import { inlineTaskAssist,LEGACY_SETTLE_CHOICE,RECOVERY_WAIT_SUFFIX } from "../../shared/task-assist";
+import { inlineTaskAssist } from "../../shared/task-assist";
 import { DELIVERY } from "../../shared/artifact-annotations";
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { deliveryReviewLabel, deliveryReviewReasonText, isPendingDeliveryReview } from "../../shared/delivery-review-mode";
@@ -169,15 +169,12 @@ const groupChoice = computed(() => {
       m.groupEvent === "reply" && m.role === "assistant" && choice?.requesterId === props.viewerId &&
       choice.options?.length) return choice;
 });
-// A current, server-bound recovery decision supersedes only its exact
-// legacy instruction; the archived message and any other question stay intact.
+// The live exact notice (not the formatting of the archived message)
+// identifies the recovery decision. The old question is still available
+// in the card's collapsed original record and the unchanged chat history.
 function currentRecoveryQuestion(text) {
-  if (!text?.endsWith(LEGACY_SETTLE_CHOICE)) return text;
-  const task = choiceTask.value, waiting = task?.waiting;
-  if (!waiting?.endsWith(RECOVERY_WAIT_SUFFIX) ||
-      !task.waitingAssist?.options?.some(o => o.id?.startsWith("recovery-continue:"))) return text;
-  const oldQuestion = waiting.slice(0,-RECOVERY_WAIT_SUFFIX.length) + LEGACY_SETTLE_CHOICE;
-  return text.endsWith(oldQuestion) ? text.slice(0,-oldQuestion.length)+waiting : text;
+  const task=liveChoiceTask.value;
+  return task?.waitingAssist?.recoveryDisplay && task.waiting ? task.waiting : text;
 }
 const bodyText = computed(() => {
   if (legacyOutput.value) return "步骤产物已保存。";
@@ -267,7 +264,7 @@ const activeVersionOriginalStatus = computed(() => (activeVersion.value ? delive
 const activeVersionBody = computed(() => {
   const v=activeVersion.value;
   if(!v)return "";
-  if(requirementCard.value)return String(v.text||"").replace(/^\*\*需求理解 · V\d+\*\*\s*/, "");
+  if(requirementCard.value)return currentRecoveryQuestion(String(v.text||"").replace(/^\*\*需求理解 · V\d+\*\*\s*/, ""));
   if(v.manifestOnly)return "此版正文保存在交付历史中，可查看对应版本。";
   if(versionCard.value && isFinalDeliveryVersionStatus(v.status)) {
     // The version-card header already labels this receipt. Do not remove a
@@ -297,7 +294,7 @@ const replyMode = computed(() => {
       (isHistoryVersionCard.value && !requirementCard.value)) return {};
   const resolved = !currentVersionVisible.value || isEnded(statusOf(snapshot));
   if (snapshot.status === "approval" && !resolved) return {};
-  return { waiting: true, resolved, hasChoices: !!choiceTask.value };
+  return { waiting: true, resolved, hasChoices: !!choiceTask.value, preserveRecoveryQuestion: !!liveChoiceTask.value?.waitingAssist?.recoveryDisplay };
 });
 function selectVersionFromJump(event) {
   const seq=event.detail?.seq;
@@ -633,10 +630,10 @@ const canReviewReport = computed(() => {
 // Use the live task for the labels and the bound reply. Earlier messages
 // for the same task must never pick up a later question's buttons.
 const answering = ref(false), answeredNotice = ref(""), choiceError = ref("");
-const choiceTask = computed(() => {
+const liveChoiceTask = computed(() => {
   const m = props.message;
   if (!currentVersionVisible.value || archiveRow.value || (isHistoryVersionCard.value && !requirementCard.value && (activeVersionSettled.value || activeVersion.value?.seq !== m.seq)) || !m.taskNoticeId || !props.reportApi || !props.employeeId || m.role !== "assistant" ||
-      answeredNotice.value === m.taskNoticeId || linkedTaskSnapshot.value?.status !== "waiting") return;
+      linkedTaskSnapshot.value?.status !== "waiting") return;
   const t = taskInfoOf(linkedTaskId.value);
   if (!inlineTaskAssist(t) || !(props.groupId ? t.canApprove : props.canAnswer) ||
       t.canApprove === false || t.canControl === false ||
@@ -644,6 +641,7 @@ const choiceTask = computed(() => {
       t.waitingNoticeId !== m.taskNoticeId) return;
   return t;
 });
+const choiceTask = computed(() => answeredNotice.value===props.message.taskNoticeId ? undefined : liveChoiceTask.value);
 async function answerChoice(payload) {
   const task = choiceTask.value, notice = props.message.taskNoticeId;
   if (answering.value || !task) return;

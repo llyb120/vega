@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, writeFile, rm, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11,7 +11,7 @@ import vue from "@vitejs/plugin-vue";
 
 // Exercise both production click paths; the SQLite test separately verifies the control endpoint.
 test("task details and work panel post readable choices with stable keys on narrow and wide screens", {
-  skip: process.env.VEGA_TEST_CHROME !== "1", timeout: 90000,
+  skip: process.env.VEGA_TEST_CHROME !== "1", timeout: process.env.VEGA_RECOVERY_SCREENSHOTS ? 180000 : 90000,
 }, async () => {
   const temp=await mkdtemp(join(tmpdir(),"vega-option-")),entry=resolve("tests/__assist_option_fixture__.js");
   try {
@@ -139,41 +139,71 @@ test("task details and work panel post readable choices with stable keys on narr
           await mount(WorkPanel,{attention:[oldSettle],act:()=>{throw Error("unsafe inline settle");}});
           check(!document.querySelector(".assist-option")&&!document.querySelector(".attention-card .answer")&&getButton("查看详情并决定部分交付"),
             "legacy settle must use dedicated task detail");
-          // Host recovery: no saved body means only continuation; verified
-          // body availability permits a recheck, never direct partial acceptance.
+          // A current exact recovery notice may have a decorated/trimmed
+          // archived message. Its live host projection is still authoritative.
           const recoveryKey="recovery-continue:"+"a".repeat(64), reviewKey="recovery-review:"+"b".repeat(64);
-          const reason="自动恢复已达上限（恢复次数用尽）：ENOSPC mkdir chains/synthetic\\n";
-          const legacyRecoveryText=reason+oldSettle.waiting;
-          const recoveryTask={...task,waiting:reason+RECOVERY_WAIT_SUFFIX,waitingAssist:{kind:"choice",capturedAt:123,allowCustom:true,
-            options:[{label:"说明仍需继续的具体步骤",needsDetail:true,id:recoveryKey}]}};
-          const reviewTask={...recoveryTask,waitingAssist:{...recoveryTask.waitingAssist,options:[
-            {label:"核对现有结果并交付",id:reviewKey,value:"核对现有结果并交付",recommended:true},...recoveryTask.waitingAssist.options]}};
+          const reason="自动恢复已达上限（恢复次数用尽）：ENOSPC: no space left on device, mkdir '/device/workspace/synthetic/chains/recovery/repeated-interruption'\\n未完成步骤：\\n2. 继续剩余步骤";
+          const originalQuestion=reason+"\\n"+oldSettle.waiting;
+          const legacyRecoveryText="**需要你处理**\\n\\n"+originalQuestion+"\\n\\n原始通知记录（历史格式）";
+          const recoveryTask={...task,waiting:"暂无可核对的报告，不能直接交付。请说明仍需继续的具体步骤；收到回复前不会自动恢复执行。\\n\\n"+reason,
+            recoveryOriginalQuestion:originalQuestion,waitingAssist:{kind:"choice",capturedAt:123,allowCustom:true,recoveryDisplay:"continue_only",
+            title:"恢复原任务",options:[{label:"说明仍需继续的具体步骤",needsDetail:true,id:recoveryKey}]}};
+          const reviewTask={...recoveryTask,
+            waiting:"已有可核对的报告。可选择核对现有结果并交付（通过校验后才交付），或说明仍需继续的具体步骤。回复前不会自动恢复执行。\\n\\n"+reason,
+            waitingAssist:{...recoveryTask.waitingAssist,recoveryDisplay:"review_available",options:[
+            {label:"核对现有结果并交付",id:reviewKey,value:"核对现有结果并交付",recommended:true,description:"复用原会话中的已有正文，先核查证据。"},...recoveryTask.waitingAssist.options]}};
           const recCalls=[],notice={...props.message,text:legacyRecoveryText};
           const recChat={...props,message:notice,reportApi:async(path,method,payload)=>recCalls.push({path,method,payload})};
-          const recCard={key:"card",text:recoveryTask.waiting,task:task.id,decision:{binding:"proof",mode:"answer",task:recoveryTask}};
+          // Even a stale card.text must not override the live exact offer.
+          const recCard={key:"card",text:legacyRecoveryText,task:task.id,decision:{binding:"proof",mode:"answer",task:recoveryTask}};
           const recMatter=c=>({card:c,showQuestion:true,onDecide:(card,mode,payload)=>recCalls.push({card,mode,payload})});
+          const recoveryPreviewMode=new URL(location.href).searchParams.get("recoveryPreview");
+          if(recoveryPreviewMode){
+            const current=recoveryPreviewMode.includes("review")?reviewTask:recoveryTask;
+            const root=document.querySelector("#app");root.style.cssText="max-width:720px;margin:0 auto;padding:16px;box-sizing:border-box;";
+            out.style.display="none";
+            if(recoveryPreviewMode.startsWith("matter"))await mount(MatterDecisionActions,recMatter({...recCard,decision:{...recCard.decision,task:current}}));
+            else await mount(ChatMessage,{...recChat,tasks:[current]});
+            out.textContent="PREVIEW";return;
+          }
           const selectOption=async label=>{const b=[...document.querySelectorAll(".assist-option")].find(b=>b.querySelector("strong")?.textContent===label);
             check(b,"missing recovery option "+label);check(b.getBoundingClientRect().right<=innerWidth+1,"recovery option overflow");b.click();await nextTick();};
+          const recoveryVisible=()=>document.querySelector("#app").innerText;
           for(const [view,input] of [[ChatMessage,{...recChat,tasks:[recoveryTask]}],[MatterDecisionActions,recMatter(recCard)]]){
             await mount(view,input);
-            check(document.querySelectorAll(".assist-option").length===1&&!document.querySelector("#app").textContent.includes("接受当前已有结论作为最终交付"),
-              "no-draft recovery displayed old unsafe choice");
-            await selectOption("说明仍需继续的具体步骤");await tap("确认选择并继续");
-            check(document.querySelector(".assist-submit-form .error"),"missing continuation detail check");
-            await note("空间恢复后继续原步骤");await tap("确认选择并继续");
+            check(document.querySelectorAll(".assist-option").length===0&&!document.querySelector(".assist-options")&&!recoveryVisible().includes("单选"),
+              "a single recovery action must not ask the user to choose a radio option");
+            check(recoveryVisible().includes("暂无可核对的报告")&&recoveryVisible().includes("ENOSPC")&&recoveryVisible().includes("继续剩余步骤")&&!recoveryVisible().includes("接受当前已有结论作为最终交付"),
+              "the current recovery question must be derived from the actual no-report offer");
+            const original=document.querySelector(".assist-original-question");
+            check(original&&!original.open,"original question is available but initially collapsed");
+            original.open=true;await nextTick();check(recoveryVisible().includes("接受当前已有结论作为最终交付"),"original question was discarded");original.open=false;await nextTick();
+            const area=document.querySelector(".assist-submit-form textarea"),button=getButton("继续原任务"),prior=recCalls.length;
+            check(area?.getAttribute("aria-required")==="true"&&document.querySelector(".assist-recovery-label").innerText.includes("必填")&&button?.disabled,
+              "the single continuation form is not clearly required or allows an empty confirmation");
+            check(area.getBoundingClientRect().right<=innerWidth+1&&button.getBoundingClientRect().right<=innerWidth+1,"recovery form overflow");
+            await note("   ");check(button.disabled,"whitespace cannot continue");
+            area.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",ctrlKey:true,bubbles:true}));await nextTick();check(recCalls.length===prior,"keyboard bypassed required detail");
+            await note("空间恢复后继续原步骤");check(!button.disabled,"valid detail cannot continue");await tap("继续原任务");
             const reply=recCalls.at(-1)?.payload;
-            check(reply?.expectedPrompt==="attention:3:123"&&reply.assistChoice.refs[0].key===recoveryKey&&reply.text.includes("空间恢复后继续原步骤"),"lost recovery binding");
+            check(recCalls.length===prior+1&&reply?.expectedPrompt==="attention:3:123"&&reply.assistChoice.refs[0].key===recoveryKey&&reply.text.includes("空间恢复后继续原步骤"),"lost recovery binding");
           }
           await mount(ChatMessage,{...recChat,tasks:[reviewTask]});
-          check(document.querySelectorAll(".assist-option").length===2,"review option absent");
-          await selectOption("核对现有结果并交付");await tap("确认选择并继续");
+          check(document.querySelectorAll(".assist-option").length===2&&recoveryVisible().includes("通过校验后才交付")&&recoveryVisible().includes("ENOSPC")&&!recoveryVisible().includes("接受当前已有结论作为最终交付"),"review choice or accurate review caveat absent");
+          check(getButton("确认选择并继续").disabled,"empty review decision can submit");
+          await selectOption("说明仍需继续的具体步骤");
+          check(getButton("确认选择并继续").disabled&&document.querySelector(".assist-recovery-label").innerText.includes("必填"),"continued work needs detail");
+          await selectOption("核对现有结果并交付");
+          check(!getButton("确认选择并继续").disabled&&document.querySelector(".assist-recovery-label").innerText.includes("选填"),"review has optional detail");
+          await tap("确认选择并继续");
           await mount(MatterDecisionActions,recMatter({...recCard,decision:{...recCard.decision,task:reviewTask}}));
+          check(recoveryVisible().includes("通过校验后才交付"),"matter review wording differs");
           await selectOption("核对现有结果并交付");
           check(recCalls.length===4&&recCalls.slice(-2).every(c=>c.payload.assistChoice.refs[0].key===reviewKey),"wrong recovery review key");
           await mount(ChatMessage,{...recChat,tasks:[recoveryTask],canAnswer:false});
-          check(!document.querySelector(".assist-option"),"unauthorized recovery controls");
+          check(!document.querySelector(".assist-option")&&!getButton("继续原任务"),"unauthorized recovery controls");
           await mount(ChatMessage,{...recChat,tasks:[recoveryTask],message:{...notice,taskNoticeId:"old"}});
-          check(!document.querySelector(".assist-option")&&document.querySelector("#app").textContent.includes("接受当前已有结论作为最终交付"),"older archived recovery changed");
+          check(!getButton("继续原任务")&&recoveryVisible().includes("接受当前已有结论作为最终交付"),"older archived recovery changed");
           const picks=[];
           const beforeTask={groupId:"g",viewerId:"user",quotable:true,pendingGroupChoice:true,name:"成员",
             message:{role:"assistant",author:{kind:"employee",id:"e",name:"成员"},seq:23,groupEvent:"reply",historicalRead:true,
@@ -329,6 +359,18 @@ test("task details and work panel post readable choices with stable keys on narr
         "--disable-background-networking","--window-size="+size,"--virtual-time-budget=5000","--user-data-dir="+join(temp,"chrome-"+size),
         "--dump-dom",pathToFileURL(page).href],{maxBuffer:4*1024*1024,timeout:40000});
       assert.match(stdout,/<output id="result">PASS<\/output>/,size+": "+stdout.match(/<output id="result">([^<]+)/)?.[1]);
+    }
+    const shots=process.env.VEGA_RECOVERY_SCREENSHOTS;
+    if(shots){
+      await mkdir(shots,{recursive:true});
+      for(const size of ["390,844","1280,900"]){
+        for(const view of ["chat","matter",...(size==="390,844"?["chat-review","matter-review"]:[])]){
+          await promisify(execFile)(process.env.VEGA_CHROME_PATH||"chromium",["--headless=new","--no-sandbox","--disable-gpu","--disable-dev-shm-usage",
+            "--disable-background-networking","--window-size="+size,"--virtual-time-budget=5000",
+            "--user-data-dir="+join(temp,"shot-"+view+size),"--screenshot="+join(shots,view+"-"+size.split(",")[0]+".png"),
+            pathToFileURL(page).href+"?recoveryPreview="+view],{maxBuffer:1024*1024,timeout:40000});
+        }
+      }
     }
   }finally{await rm(temp,{recursive:true,force:true,maxRetries:3});}
 });

@@ -723,6 +723,9 @@ export function sharedTask(task: Record<string, any>, writable: boolean, browser
     }] : []) : [];
   return {
     ...Object.fromEntries(fields.filter(k => k in task && !(privateDraft&&["unverifiedDraftVersion","waiting","waitingAssist","hasReviewDraft","deliveryReviewStatus","deliveryReviewReason","hostAcceptance"].includes(k))).map(k => [k, k==="deliveryVersions" ? (task[k]||[]).filter((v:any)=>!v.ownerOnly) : task[k]])),
+    ...(!privateDraft&&writable&&task.waitingAssist?.recoveryDisplay&&typeof task.recoveryOriginalQuestion==="string"&&{
+      recoveryOriginalQuestion:task.recoveryOriginalQuestion,
+    }),
     ...(!privateDraft && requirementHistory.length > 0 && {
       requirementHistory,
       revision: Number.isSafeInteger(task.revision) ? task.revision : 0,

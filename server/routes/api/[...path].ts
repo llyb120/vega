@@ -1355,7 +1355,7 @@ export default defineEventHandler(async (event) => {
           const raw=await employee.findTask(task.id);
           const choice=raw&&raw.status===task.status&&raw.attentionSeq===task.attentionSeq
             ?await recoveryDecision(store,employee.employeeId,base.ownerId,raw):undefined;
-          recoveryView=choice?.actor===user.id?{...task,waiting:choice.waiting,waitingAssist:choice.assist,partialReviewRequired:false}:{...task,waitingAssist:undefined};
+          recoveryView=choice?.actor===user.id?{...task,waiting:choice.waiting,waitingAssist:choice.assist,recoveryOriginalQuestion:choice.originalQuestion,partialReviewRequired:false}:{...task,waitingAssist:undefined};
         }
         const view = { ...(recoveryView||task), ...(task.status === "waiting" && { waitingNoticeId: taskNoticeId(employee.employeeId, task, "waiting") }), creatorId, creatorName: names?.get(creatorId) || task.group?.requester.name || creatorId, tag,
           tagOrder: tagEntry?.order, tagCreatedAt: tagEntry?.createdAt };

@@ -28,8 +28,13 @@ export function recoveryDecisionTask(t:Task){
 export function recoveryAssistBase():TaskAssist{
  return {kind:"choice",title:"恢复原任务",options:[{label:RECOVERY_CONTINUE,needsDetail:true,id:"recovery-continue"}],allowCustom:true};
 }
-export function recoveryQuestion(waiting:string){
- return waiting.endsWith(LEGACY_SETTLE_CHOICE)?waiting.slice(0,-LEGACY_SETTLE_CHOICE.length)+RECOVERY_WAIT_SUFFIX:waiting;
+export function recoveryQuestion(waiting:string,hasReport:boolean){
+ const suffix=waiting.endsWith(LEGACY_SETTLE_CHOICE)?LEGACY_SETTLE_CHOICE:RECOVERY_WAIT_SUFFIX;
+ const facts=waiting.endsWith(suffix)?waiting.slice(0,-suffix.length).trimEnd():waiting;
+ const instruction=hasReport
+   ?"已有可核对的报告。可选择核对现有结果并交付（通过校验后才交付），或说明仍需继续的具体步骤。回复前不会自动恢复执行。"
+   :"暂无可核对的报告，不能直接交付。请说明仍需继续的具体步骤；收到回复前不会自动恢复执行。";
+ return instruction+"\n\n"+facts;
 }
 
 /** Read only this exact persisted task's current work frame; the offer is
@@ -79,12 +84,15 @@ export async function recoveryDecision(store:Store,employee:string,owner:string,
  const assist=recoveryAssistBase();
  assist.capturedAt=task.waitingAssist?.capturedAt;
  assist.options![0].id="recovery-continue:"+boundary;
- if(refs?.length&&bodyDigest){
+ const hasReport=!!(refs?.length&&bodyDigest);
+ assist.recoveryDisplay=hasReport?"review_available":"continue_only";
+ if(hasReport){
   assist.options!.unshift({id:"recovery-review:"+digest([boundary,refs,bodyDigest]),label:RECOVERY_REVIEW,
     value:RECOVERY_REVIEW,recommended:true,description:"复用原会话中的已有正文。首先核查材料和证据，不直接接受或跳过检查。"});
  }
  // Only the current recovery prompt is replaced for display. Its original
  // notice/attention identity and the raw archived question stay unchanged.
- return {actor,refs,bodyDigest,waiting:recoveryQuestion(task.waiting!),assist,task:{...task,
-   waiting:recoveryQuestion(task.waiting!),waitingAssist:assist,partialReviewRequired:false}};
+ const originalQuestion=task.waiting!,waiting=recoveryQuestion(originalQuestion,hasReport);
+ return {actor,refs,bodyDigest,waiting,originalQuestion,assist,task:{...task,
+   waiting,waitingAssist:assist,recoveryOriginalQuestion:originalQuestion,partialReviewRequired:false}};
 }
