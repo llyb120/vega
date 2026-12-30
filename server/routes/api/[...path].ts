@@ -1803,7 +1803,14 @@ export default defineEventHandler(async (event) => {
       }
       if(path[2]==="rsi-control"&&path.length===3&&method==="POST"){
         check(access.mine&&access.writable&&user.id===base.ownerId,403,"只有当前 BOT 归属者可以控制持续委托");
-        check(typeof a.plan==="string"&&a.plan.length<=128&&typeof a.matter==="string"&&/^mt[0-9a-f]{32}$/.test(a.matter)&&typeof a.token==="string"&&/^[a-f0-9]{64}$/.test(a.token)&&["pause","resume","stop"].includes(a.action),400,"无效的持续委托控制");
+        check(typeof a.plan==="string"&&a.plan.length<=128&&typeof a.matter==="string"&&/^mt[0-9a-f]{32}$/.test(a.matter)&&typeof a.token==="string"&&/^[a-f0-9]{64}$/.test(a.token)&&["pause","resume","stop","supplement"].includes(a.action),400,"无效的持续委托控制");
+        if(a.action==="supplement"){
+          check(typeof a.text==="string"&&!!a.text.trim()&&a.text.length<=8000,400,"请填写本事项的补充要求");
+          const result=await employee.control({action:"resume",id:a.plan,text:a.text.trim()},undefined,false,undefined,
+            {source:"ui_control",actorId:user.id,actorName:user.username,rsiSupplement:{matter:a.matter,token:a.token}});
+          check(result?.ok,409,"原委托或要求已变化，请刷新");
+          return {ok:true,duplicate:result.duplicate};
+        }
         const result=await employee.controlRsiMatter(user.id,a.plan,a.matter,a.token,a.action);
         check(result,409,"持续委托已变化或授权已失效，请刷新");
         return result;

@@ -47,8 +47,7 @@ async function fixture(t:TestContext, interrupt=true, decision=false, revokeBefo
   const provider:Engine["providers"]["chat"]=async(_m,_sys,history,_defs,signal,_emit,key)=>{
     const session=await store.session(key!);const task=session.taskId?await employee.findTask(session.taskId):undefined;assert(task?.rsi);
     if(task.rsi.kind==="scan") {
-      if(!history.some(x=>x.role==="tool"&&x.callId==="fixture-dispatch"))return call("fixture-dispatch","employee_task_create",{instructions:"核查本机合成交付统计诊断，报告实际记录值及验证状态，不发远端。",dedupeKey:"fixture-statistics",objective:{reason:"统计需核实",acceptance:"报告本机诊断记录值和验证状态，不虚报"}});
-      return call("fixture-checkpoint","rsi_checkpoint",{state:"review",focus:"交付统计",observation:"发现需核实的诊断",next:"核对工作结果"});
+      return call("fixture-dispatch","observe",{decision:"work",source:"owner",goal:"核查本机合成交付统计诊断，报告实际记录值及验证状态，不发远端。",reason:"统计需核实",acceptance:"报告本机诊断记录值和验证状态，不虚报"});
     }
     assert.equal(task.rsi.kind,"work");assert.equal(task.id,workId);
     if(!firstRead){firstRead=true;return call("initial-read","read",{path:file});}

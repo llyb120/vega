@@ -5,7 +5,8 @@ import {shortTime} from "./task-status.js";
 const props=defineProps({status:Object,employeeId:String,api:Function,readOnly:Boolean,showDirection:Boolean,labelOnly:Boolean,menuOnly:Boolean});
 const emit=defineEmits(["refresh"]);
 const menu=ref(false),stopping=ref(false),busy=ref(false),problem=ref("");
-const labels={waiting_origin:"等待原事项交付",checking:"正在检查",working:"本批正在处理",waiting_scan:"等待复扫",paused:"已暂停",needs_owner:"需要你处理",stopped:"已停止",authority_invalid:"授权已失效",waiting_capacity:"等待调度资源",global_off:"自动运行已关闭或休眠"};
+const editing=ref(false),supplement=ref(""),submitted=ref("");
+const labels={waiting_origin:"等待原事项交付",checking:"正在检查",working:"处理中",waiting_scan:"等待复扫",paused:"已暂停",needs_owner:"需要你处理",stopped:"已停止",authority_invalid:"授权已失效",waiting_capacity:"等待调度资源",global_off:"自动运行已关闭或休眠"};
 const state=computed(()=>labels[props.status?.state]||"状态待确定");
 const cadence=computed(()=>props.status?.cadence?.kind==="fixed"?"每批完成后等待 "+props.status.cadence.minutes+" 分钟":"自动调整复扫周期");
 const time=n=>Number.isFinite(n)&&n>0?shortTime(n):"";
@@ -13,20 +14,27 @@ const last=computed(()=>{const c=props.status?.lastCheck;if(!c||!time(c.at))retu
 const next=computed(()=>props.status?.state==="waiting_scan"&&time(props.status.nextCheckAt)?"下次检查 "+time(props.status.nextCheckAt):"");
 const controls=computed(()=>{
  const c=props.status?.controls;
- return !props.readOnly&&c&&(c.pause||c.resume||c.stop)?c:null;
+ return !props.readOnly&&c&&c.token!==submitted.value&&(c.pause||c.resume||c.stop)?c:null;
 });
 // A refreshed projection object alone is not a new authorization. Keep
 // the pending confirmation across unchanged receipts, but discard it on
 // a real plan/token/authority change.
-watch([()=>props.status?.plan,()=>props.status?.matter,()=>props.status?.controls?.token,()=>props.employeeId,()=>props.readOnly],()=>{menu.value=false;stopping.value=false;problem.value="";});
+watch([()=>props.status?.plan,()=>props.status?.matter,()=>props.status?.controls?.token,()=>props.employeeId,()=>props.readOnly],()=>{menu.value=false;stopping.value=false;editing.value=false;supplement.value="";problem.value="";});
 async function act(action){
  const s=props.status,bot=props.employeeId,control=controls.value;if(busy.value||!control?.[action])return;
  if(action==="stop"&&!stopping.value){stopping.value=true;return;}
- busy.value=true;menu.value=false;stopping.value=false;
+ const text=action==="supplement"?supplement.value.trim():"";
+ if(action==="supplement"&&!text)return;
+ busy.value=true;stopping.value=false;
  let succeeded=false;
- try{await props.api("/employees/"+encodeURIComponent(bot)+"/rsi-control","POST",{plan:s.plan,matter:s.matter,token:control.token,action});succeeded=true;}
+ try{
+  const result=await props.api("/employees/"+encodeURIComponent(bot)+"/rsi-control","POST",{plan:s.plan,matter:s.matter,token:control.token,action,...(text&&{text})});
+  if(props.employeeId!==bot||props.status?.plan!==s.plan)return;
+  if(!result?.duplicate)submitted.value=control.token;
+  succeeded=true;menu.value=false;editing.value=false;supplement.value="";
+ }
  catch{if(props.employeeId===bot&&props.status?.plan===s.plan)problem.value="委托状态已变化，已刷新。";}
- finally{busy.value=false;if(props.employeeId===bot&&props.status?.plan===s.plan)emit("refresh",succeeded);}
+ finally{busy.value=false;if(props.employeeId===bot&&props.status?.plan===s.plan)emit("refresh",succeeded,submitted.value);}
 }
 </script>
 <template>
@@ -36,11 +44,19 @@ async function act(action){
     <button v-if="!menuOnly" type="button" class="rsi-more" aria-label="持续委托操作" :aria-expanded="menu" :disabled="busy" @click="menu=!menu;stopping=false"><Icon name="more" :size="18"/></button>
     <div v-if="menuOnly||menu" class="rsi-actions" :class="{'rsi-inline-actions':menuOnly}">
      <small v-if="menuOnly&&showDirection&&status.direction" class="rsi-control-title" :title="status.direction">{{status.direction}}</small>
+     <template v-if="editing">
+      <textarea v-model="supplement" rows="3" maxlength="8000" aria-label="补充要求" placeholder="这件事接下来优先做什么？"></textarea>
+      <button type="button" :disabled="busy||!supplement.trim()" @click="act('supplement')">保存补充</button>
+      <button type="button" :disabled="busy" @click="editing=false">取消</button>
+     </template>
+     <template v-else>
+     <button v-if="controls.supplement&&!stopping" type="button" :disabled="busy" @click="editing=true">补充要求</button>
      <button v-if="controls.pause" type="button" :disabled="busy" @click="act('pause')">暂停</button>
      <button v-if="controls.resume" type="button" :disabled="busy" @click="act('resume')">继续</button>
      <button v-if="controls.stop" type="button" :disabled="busy" @click="act('stop')">{{stopping?"确认停止":"停止…"}}</button>
      <small v-if="stopping">停止后需要新的明确委托才能重新开始。</small>
      <button v-if="stopping" type="button" @click="stopping=false">取消</button>
+     </template>
     </div>
    </div>
   </div>
@@ -76,6 +92,7 @@ async function act(action){
 .rsi-more{display:grid;place-items:center;width:36px;height:32px;background:transparent;border:0;color:var(--text-2);border-radius:7px;cursor:pointer}
 .rsi-more:hover{background:var(--surface-2)}
 .rsi-actions{position:absolute;right:0;top:100%;z-index:6;width:155px;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:4px;box-shadow:0 6px 20px #0002;display:grid}
+.rsi-actions textarea{min-width:0;width:100%;box-sizing:border-box;padding:6px;font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:6px;resize:vertical}
 .rsi-actions button{background:transparent;text-align:left;border:0;color:var(--text);min-height:38px;padding:5px 10px;cursor:pointer;border-radius:5px}
 .rsi-actions button:hover{background:var(--surface-2)}.rsi-actions small{padding:5px 10px;color:var(--muted);font-size:12px}
 /* Only the matter title and its own existing menu use these compact modes.

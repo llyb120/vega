@@ -60,7 +60,7 @@ test("selected stopped native RSI receives new owner grant without reviving old 
    assert(task?.rsi&&task.rsi.planId===grant,"only current grant can dispatch in this turn");
    assert.equal(session?.rsiGrant,grant);
    if(task.rsi.kind==="scan"){
-    if(!history.some(m=>m.role==="tool"&&m.callId==="scan-"+marker)){dispatch.add(task.id);return {role:"assistant",calls:[{id:"scan-"+marker,name:"employee_task_create",arguments:{instructions:"合成记录核查 "+marker,dedupeKey:"synthetic-"+marker}}]};}
+    if(!history.some(m=>m.role==="tool"&&m.callId==="scan-"+marker)){dispatch.add(task.id);return {role:"assistant",calls:[{id:"scan-"+marker,name:"observe",arguments:{decision:"work",source:"owner",goal:"合成记录核查 "+marker,reason:"缺记录",acceptance:"可核实"}}]};}
     return {role:"assistant",text:"没有更多本地合成记录。"};
    }
    assert.equal(task.rsi.kind,"work");results.set(grant,task.id);

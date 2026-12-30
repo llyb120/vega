@@ -68,7 +68,7 @@ async function run(){
  const planId=params.get("plan");
  const feed=await (await fetch('/api/employees/'+location.pathname.split('/')[2]+'/tasks/'+planId+'/matter-feed?lane=timeline&unified=1')).json();
  const grant=feed.rsiStatuses?.find(s=>s.plan===planId);
- check(grant?.lastCheck?.outcome==='found'&&grant?.focus?.next==='核对'&&grant?.progress?.some(p=>p.acceptance==='核对实际记录值及核实状态'),'real RSI internal data preserved at host, not removed from execution');
+ check(grant?.lastCheck?.outcome==='found'&&grant?.focus?.next==='核对实际记录值及核实状态'&&grant?.progress?.some(p=>p.acceptance==='核对实际记录值及核实状态'),'real RSI internal data preserved at host, not removed from execution');
  check(!header.closest('.detail-header').querySelector('.rsi-direction,.rsi-focus,.rsi-checks,.rsi-cadence')&&!/自动调整复扫周期|目标与验收进展|上次查到什么|上次检查/.test(header.closest('.detail-header').innerText),'no internal details inside header');
  if(decision){
   const timeline=()=>document.querySelector(".matter-workspace .unified-timeline");
@@ -158,8 +158,7 @@ export async function fixture(t:TestContext){
    const task=session?.taskId?await employee.findTask(session.taskId):undefined;
    if(!task)return {role:"assistant",text:"已收到。"};
    if(task.rsi?.kind==="scan"){
-    if(!history.some(m=>m.callId==="dispatch"))return call("dispatch","employee_task_create",{instructions:"核查本地合成统计，不修改、不发布。",dedupeKey:"local-gap-"+id,objective:{acceptance:"核对实际记录值及核实状态",reason:"仍需核查"}});
-    return call("checkpoint","rsi_checkpoint",{state:"review",focus:"统计",observation:"待查",next:"核对"});
+    return call("dispatch","observe",{decision:"work",source:"owner",goal:"核查本地合成统计，不修改、不发布。",acceptance:"核对实际记录值及核实状态",reason:"仍需核查"});
    }
    if(!history.some(m=>m.callId==="original-read"))return call("original-read","read",{path:file});
    if(mode==="decision")return call("real-user-question","task_ask_user",{question:"请选择统计口径。",options:[{label:"已交付"},{label:"全部"}]});

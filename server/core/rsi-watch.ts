@@ -49,7 +49,7 @@ export function watchRequest(req:WatchRequest,scope:string,rows:readonly Readonl
 async function github(path:string,signal:AbortSignal){
   const res=await fetch("https://api.github.com/repos/"+path,{redirect:"error",credentials:"omit",signal,
     headers:{"User-Agent":"Vega-RSI","Accept":"application/vnd.github+json"}});
-  if(!res.ok || !res.body || res.headers.get("link")?.includes('rel="next"'))throw Error("incomplete");
+  if(!res.ok || !res.body || /\brel\s*=\s*"?next\b/i.test(res.headers.get("link")||""))throw Error("incomplete");
   const reader=res.body.getReader(),chunks:Uint8Array[]=[];
   let length=0;
   try{
@@ -117,3 +117,40 @@ export async function pollWatch(old:RsiWatch,read=github):Promise<RsiWatch>{
   }
 }
 export const watchDelay=(w:RsiWatch)=>Math.min(600000,60000*2**Math.min(w.polls,4));
+
+// Discovery shares the anonymous, bounded reader used by existing watches.
+// A branch tip is context only. Work is identified by an issue/PR or check
+// object, so two failures on one commit are not collapsed into one job.
+export async function publicProjectSources(repo:string,signal:AbortSignal,read=github,record?:(value:unknown)=>void) {
+  assert(/^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_-][a-z0-9_.-]{0,99}$/.test(repo),"仓库名无效");
+  const deadline=AbortSignal.any([signal,AbortSignal.timeout(8000)]);
+  const get=(path:string)=>read(repo+"/"+path,deadline);
+  const [tip,items]=await Promise.all([get("commits/HEAD"),get("issues?state=open&per_page=100")]);
+  // A full first page without an independently verified end is ambiguous,
+  // even if a proxy stripped Link. Do not infer closure from missing rows.
+  assert(sha.test(tip.sha)&&Array.isArray(items)&&items.length<100,"来源不完整");
+  const checks=await get("commits/"+tip.sha+"/check-runs?per_page=100");
+  assert(Array.isArray(checks.check_runs)&&checks.total_count===checks.check_runs.length,"检查不完整");
+  const sources:import("./rsi-observation").ObservationSource[]=[];
+  const resource="https://github.com/"+repo;
+  sources.push({resource,project:repo,object:"HEAD",version:tip.sha,state:"context"});
+  const seen=new Set<number>();
+  for(const item of items){
+    assert(item.state==="open"&&Number.isSafeInteger(item.number)&&item.number>0&&
+      item.repository_url?.toLowerCase()==="https://api.github.com/repos/"+repo&&
+      Number.isFinite(Date.parse(item.updated_at))&&!seen.has(item.number),"来源不匹配");
+    seen.add(item.number);
+    sources.push({project:repo,resource,object:(item.pull_request?"pull/":"issues/")+item.number,
+      version:item.updated_at,state:"open",title:String(item.title||"").slice(0,160)});
+  }
+  const ids=new Set<number>();
+  for(const run of checks.check_runs){
+    assert(run.head_sha===tip.sha&&Number.isSafeInteger(run.id)&&run.id>0&&!ids.has(run.id),"检查版本不匹配");
+    ids.add(run.id);
+    if(run.status==="completed"&&["success","neutral","skipped"].includes(run.conclusion))continue;
+    sources.push({project:repo,resource,object:"check/"+run.id,version:tip.sha,
+      state:run.status==="completed"?"open":"pending",title:String(run.name||"").slice(0,160)});
+  }
+  record?.([tip,items,checks]);
+  return sources;
+}
