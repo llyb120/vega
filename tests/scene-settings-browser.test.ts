@@ -77,7 +77,7 @@ test("scene model search and authoritative task-card status work in the rendered
         check(!JSON.stringify(saved).includes('no matches'), 'search text is not saved in configuration');
         check(saved.codingExecutor === 'antigravity' && !('coding' in saved.scenes),'saving CLI does not write a legacy model list');
         check(roles.every(role => saved.scenes[role][0] === 'a/text'), 'scheduler roles persist independently');
-        const legacyPersonalConfig = { reuseAdmin: false, adminSceneReady: { scheduler_main: true, planner: false, verifier: false, audit: true }, scenes: { lightweight: { mode: 'inherit', models: [] }, coding: { mode: 'override', models: ['user:old/code'] }, audit: {mode:'override',models:['user:retired/first']}, audit_backup:{mode:'override',models:['user:retired/second']}, computer: { mode: 'inherit', models: [] }, ui_polish: { mode: 'inherit', models: [] } } };
+        const legacyPersonalConfig = { reuseAdmin: false, adminSceneReady: { scheduler_main: true, planner: false, verifier: false, audit: true, ui_polish: false }, scenes: { lightweight: { mode: 'inherit', models: [] }, coding: { mode: 'override', models: ['user:old/code'] }, audit: {mode:'override',models:['user:retired/first']}, audit_backup:{mode:'override',models:['user:retired/second']}, computer: { mode: 'inherit', models: [] }, ui_polish: { mode: 'inherit', models: [] } } };
         const personalModels = [
           { id: 'user:my/sched', name: 'My Sched', supportsImages: false },
           { id: 'user:my/plan', name: 'My Plan', supportsImages: false },
@@ -92,6 +92,13 @@ test("scene model search and authoritative task-card status work in the rendered
         const personalItems = () => [...document.querySelectorAll('#personal .scene-item')];
         const cliPolicy = document.querySelector('#personal .cli-option input[type=checkbox]');
         check(cliPolicy && !cliPolicy.checked, 'old personal override opts out of external CLI');
+        const personalUi = () => personalItems().find(r => r.querySelector('h4').textContent === 'UI 视觉精调');
+        check(personalUi()?.textContent.includes('静态配置尚未确认图片能力') && personalUi()?.textContent.includes('执行时会按当前已配置模型的目录能力判断') && !personalUi()?.textContent.includes('管理员暂未配置此场景'), 'a conservative static flag must not misreport dynamic visual capability');
+        personalState.config = {...personalState.config, adminSceneReady:{...legacyPersonalConfig.adminSceneReady,ui_polish:true}};
+        await nextTick();
+        check(personalUi()?.textContent.includes('执行时仍核验图片能力') && personalUi()?.textContent.includes('模型与密钥不可见'), 'configured visual scene remains opaque and runtime-verified');
+        personalState.config = legacyPersonalConfig;
+        await nextTick();
         const personalText = document.querySelector('#personal').textContent;
         check(personalItems().length === 6 && personalText.includes('主执行模型') && personalText.includes('规划器') && personalText.includes('验证器') && !personalText.includes('交付审计'), 'personal model settings omit retired roles');
         check(personalText.includes('自动回退') && !personalText.includes('未启用') && !personalText.includes('a/text') && !personalText.includes('b/vision'), 'personal scheduler roles show fallback hints without leaking system models');

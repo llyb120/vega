@@ -510,7 +510,7 @@ test("Cache-prefix invariance: A2.1 pure tool rounds skip dynamic rebuild; legac
   assert.equal(dynCount, 1, "code_agent return must NOT duplicate dynamic prompt");
   // A3.5: Fresh session froze [热心市民任务] in frozenSystem with FROZEN_SYSTEM_VERSION and did NOT repeat it in dynamic.
   const persistedFresh = await store.session(taskSession.id);
-  assert.equal(persistedFresh.frozenSystemVersion, FROZEN_SYSTEM_VERSION, "fresh task session stamps frozenSystemVersion");
+  assert.equal(persistedFresh.frozenSystemVersion, 10, "fresh modern task stamps its own frozenSystemVersion");
   assert.match(persistedFresh.frozenSystem || "", /\[热心市民任务\]/, "fresh task session freezes EMPLOYEE_TASK_RULES in frozenSystem");
   assert.doesNotMatch(
     parentRequests[0].messages.find((m) => m.runtime === "dynamic")?.text || "",
@@ -561,7 +561,7 @@ test("Cache-prefix invariance: A2.1 pure tool rounds skip dynamic rebuild; legac
   };
   await engine.run(legacyTask.id, { role: "user", text: "老任务第1次发送" });
   const upgradedTask = await store.session(legacyTask.id);
-  assert.equal(upgradedTask.frozenSystemVersion, FROZEN_SYSTEM_VERSION, "legacy task stamps frozenSystemVersion on upgrade");
+  assert.equal(upgradedTask.frozenSystemVersion, 10, "modern legacy task stamps its own frozenSystemVersion on upgrade");
   assert.notEqual(upgradedTask.frozenSystem, "OLD_LEGACY_TASK_PREFIX_WITHOUT_FROZEN_TOOLS", "legacy task upgrades frozenSystem once");
   assert.match(upgradedTask.frozenSystem || "", /\[热心市民任务\]/, "upgraded legacy task freezes EMPLOYEE_TASK_RULES");
   assert.match(upgradedTask.frozenSystem || "", /\[工作区\]/, "upgraded legacy task freezes WORKSPACE_RULE");
