@@ -53,6 +53,10 @@ const open=(el,label)=>{const b=[...el.querySelectorAll("button")].find(b=>b.get
   check(!card(1)&&!card(2)&&!card(4)&&card(3)&&card(5)&&card(8),"incorrect latest-slot anchors");
   check(card(5).querySelector(".chat-version-card").dataset.versionId==="req:2","not latest requirement");
   check(card(5).querySelectorAll(".assist-option").length===2,"new valid choices hidden");
+  const initialRows=rows.value;
+  rows.value=[{...current,text:"**需要你处理**\n\n请选择处理方式。"}];await turn();
+  check(!card(5).querySelector(".chat-vh-bar")&&!card(5).innerText.includes("需要你处理")&&card(5).innerText.includes("请选择处理方式。")&&card(5).querySelectorAll(".assist-option").length===2,"single decision repeats metadata or loses its controls");
+  rows.value=initialRows;await turn();
   check(card(8).querySelector(".chat-version-card").dataset.versionId==="report3"&&card(8).textContent.includes("复核未完成"),"failed latest mislabeled");
   open(card(5),"上一版");await turn();
   check(card(5).querySelector(".chat-version-card").dataset.versionId==="req:1"&&!card(5).querySelector(".assist-option"),"stale choice active");
