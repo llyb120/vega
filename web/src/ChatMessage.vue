@@ -22,7 +22,7 @@ import DraftReportActions from "./DraftReportActions.vue";
 import StepOutput from "./StepOutput.vue";
 import ArtifactAnnotations from "./ArtifactAnnotations.vue";
 import TaskAssistCard from "./TaskAssistCard.vue";
-import { inlineTaskAssist } from "../../shared/task-assist";
+import { inlineTaskAssist,LEGACY_SETTLE_CHOICE,RECOVERY_WAIT_SUFFIX } from "../../shared/task-assist";
 import { DELIVERY } from "../../shared/artifact-annotations";
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { deliveryReviewLabel, deliveryReviewReasonText, isPendingDeliveryReview } from "../../shared/delivery-review-mode";
@@ -169,6 +169,16 @@ const groupChoice = computed(() => {
       m.groupEvent === "reply" && m.role === "assistant" && choice?.requesterId === props.viewerId &&
       choice.options?.length) return choice;
 });
+// A current, server-bound recovery decision supersedes only its exact
+// legacy instruction; the archived message and any other question stay intact.
+function currentRecoveryQuestion(text) {
+  if (!text?.endsWith(LEGACY_SETTLE_CHOICE)) return text;
+  const task = choiceTask.value, waiting = task?.waiting;
+  if (!waiting?.endsWith(RECOVERY_WAIT_SUFFIX) ||
+      !task.waitingAssist?.options?.some(o => o.id?.startsWith("recovery-continue:"))) return text;
+  const oldQuestion = waiting.slice(0,-RECOVERY_WAIT_SUFFIX.length) + LEGACY_SETTLE_CHOICE;
+  return text.endsWith(oldQuestion) ? text.slice(0,-oldQuestion.length)+waiting : text;
+}
 const bodyText = computed(() => {
   if (legacyOutput.value) return "步骤产物已保存。";
   const m = props.message;
@@ -191,7 +201,7 @@ const bodyText = computed(() => {
     if (text === marker.trim()) text = "";
     else if (text?.endsWith(marker)) text = text.slice(0, -marker.length);
   }
-  return ordinaryDeliveryBody(m,text);
+  return currentRecoveryQuestion(ordinaryDeliveryBody(m,text));
 });
 const ordinaryTailHidden = computed(() => ordinaryDeliveryBody(props.message, chatReceiptText(props.message)) !== chatReceiptText(props.message));
 const ordinaryReply = computed(() => {
@@ -264,7 +274,7 @@ const activeVersionBody = computed(() => {
     // similarly named title from the actual report or double-strip history.
     return currentVersionVisible.value ? finalChatNoticeBody(bodyText.value,props.message.deliveryVersion) : v.text;
   }
-  return displayDeliveryVersionBody(v.text, activeVersionSettled.value);
+  return currentRecoveryQuestion(displayDeliveryVersionBody(v.text, activeVersionSettled.value));
 });
 // Terminal notices now live inside the latest-position card. Preserve the
 // ordinary receipt's long-summary/next-action UI on the selected exact version.

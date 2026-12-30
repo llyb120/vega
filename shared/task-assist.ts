@@ -358,6 +358,7 @@ export const assistPromptKey = (task: AssistQuestion) => task.attentionSeq ? `at
 type AssistTask = AssistQuestion & { status?: string; partialDelivery?: unknown; partialReviewRequired?: unknown };
 /** Exact host-generated legacy prompt. Do not confuse a user's or model's
  * quotation of its ordinary words with this special delivery decision. */
+export const RECOVERY_WAIT_SUFFIX = "回复前不会自动恢复执行。请选择处理方式：可补充继续处理的具体步骤；若已有可核验的报告，可选择核对后交付。";
 export const LEGACY_SETTLE_CHOICE = "请选择：1) 接受当前已有结论作为最终交付；2) 说明仍需继续的具体步骤。回复前不会自动恢复执行。";
 /** Legacy "1/2" settle questions predate the explicit partialDelivery option flag. */
 export function partialTaskAssist(task: AssistTask | undefined) {

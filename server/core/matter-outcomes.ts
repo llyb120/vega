@@ -5,6 +5,7 @@ import {decisionAttentionStamp,type AttentionScope} from "./matter-attention";
 import { createHash } from "node:crypto";
 import { RSI_MATTER_GRANT, RSI_MATTER_WORK, hasRsiMatterEdge, readRsiMatterGrant, rsiPresentationOrigin, rsiMatterPublication, validRsiGrant, validRsiMatterWork, type RsiMatterGrant, type RsiMatterWork } from "./rsi-matter";
 import {legacyDraftContinuation} from "./legacy-draft-continuation";
+import {recoveryQuestionText,recoveryDecision} from "./recovery-decision";
 import {partialTaskAssist, type TaskAssist} from "../../shared/task-assist";
 import type { Store } from "./store";
 import type { Task } from "./employee";
@@ -57,7 +58,17 @@ function decision(t:Task) {
 type InlineDecision={binding:string;mode:"answer"|"approval";task:{id:string;status:string;attentionSeq?:number;waiting?:string;waitingAssist?:TaskAssist}};
 /** Only presentation fields for this actor's current ordinary question. Credentials,
  * explicit partial acceptance and special file/browser flows stay at their native controls. */
-async function inlineDecision(store:Store,employee:string,owner:string,t:Task, q:NonNullable<ReturnType<typeof decision>>, edge:unknown[], grant:string):Promise<InlineDecision|undefined>{
+async function inlineDecision(store:Store,employee:string,owner:string,t:Task, q:NonNullable<ReturnType<typeof decision>>, edge:unknown[], grant:string, actor:string):Promise<InlineDecision|undefined>{
+ let projectedQuestion=q.question;
+ // Only the exact rare host recovery prompt needs the full task and its
+ // current draft source. The ordinary compact feed remains unchanged.
+ if(t.status==="waiting"&&recoveryQuestionText(t.waiting)){
+  const entry=(await store.employeeTasksByIds([t.id])).get(t.id),full=entry?.task as Task|undefined;
+  const offer=entry?.employee===employee&&full&&full.matterId===t.matterId&&decision(full)?.src===q.src
+    ?await recoveryDecision(store,employee,owner,full):undefined;
+  if(!offer||offer.actor!==actor)return;
+  t=offer.task;projectedQuestion=offer.waiting;
+ }
  const a=t.waitingAssist;
  if(t.unverifiedDraftVersion||t.partialOfferVersion||partialTaskAssist(t)||t.pendingGitDivergence&&t.status!=="approval")return;
  if(t.status==="waiting"&&(t.pendingActionApproval || a&&(
@@ -65,7 +76,7 @@ async function inlineDecision(store:Store,employee:string,owner:string,t:Task, q
    a.fields?.some(f=>f.type==="code") || containsSensitiveEnvelope(JSON.stringify(a)))))return;
  const task:InlineDecision["task"]={id:t.id,status:t.status,attentionSeq:t.attentionSeq};
  if(t.status==="waiting"){
-  task.waiting=q.question;
+  task.waiting=projectedQuestion;
   if(a)task.waitingAssist={kind:a.kind,title:a.title,hint:a.hint,multiSelect:a.multiSelect,allowCustom:a.allowCustom,capturedAt:a.capturedAt,reviewDraft:a.reviewDraft,
     ...(a.options&&{options:a.options.map(({id,label,value,description,recommended,tone,needsDetail})=>({id,label,value,description,recommended,tone,needsDetail}))}),
     ...(a.fields&&{fields:a.fields.map(({key,label,type,placeholder,description,required,options,defaultValue})=>({key,label,type,placeholder,description,required,options,defaultValue}))}),
@@ -381,8 +392,8 @@ async function project(store:Store,employee:string,record:MatterRecord,view:Read
     if(!scoped||scopeKey(scoped)!==scopeKey(record.scope))continue;
     const currentGrant=await historyPublicationGrant(store,employee,record.scope.ownerId,view.user,record.scope.kind==="dm"?record.scope.dialogId:undefined);
     const q=decision(t);if(!currentGrant||!q||q.src!==r.src)continue;
-    const action=timeline?await inlineDecision(store,employee,record.scope.ownerId,t,q,[employee,record.id,id,r.member,r.binding??null,scopeKey(record.scope),view.user],currentGrant):undefined;
-    out.push({...base,older:undefined,title:"需要你决定",text:q.question,task:t.id,
+    const action=timeline?await inlineDecision(store,employee,record.scope.ownerId,t,q,[employee,record.id,id,r.member,r.binding??null,scopeKey(record.scope),view.user],currentGrant,view.user):undefined;
+    out.push({...base,older:undefined,title:"需要你决定",text:action?.task.waiting||q.question,task:t.id,
      requestStamp:decisionAttentionStamp(record.id,t.id,t.status==="approval"?"approval":"input",t.attentionSeq,t.revision,t.pendingActionApproval?.actionId),...(action&&{decision:action})});
    }
   }
@@ -1239,7 +1250,8 @@ export async function readMatterConversationDecisions(store:Store,e:string,owner
     if(native&&"card" in native&&native.card?.kind==="decision"&&"task" in native.card&&native.card.task===t.id)
      card={...card,key:native.card.key,decision:currentQuestion&&"decision" in native.card?native.card.decision:undefined};
    }else if(q&&currentQuestion){
-    card.decision=await inlineDecision(store,e,owner,t,q,[e,entry.id,anchor.id,t.id,reference,view.attention.id,source.request.request!.stamp],view.grant);
+    card.decision=await inlineDecision(store,e,owner,t,q,[e,entry.id,anchor.id,t.id,reference,view.attention.id,source.request.request!.stamp],view.grant,view.user);
+    if(card.decision?.task.waiting)card.text=card.decision.task.waiting;
    }
   }
   notices.set(message.seq,{card,message});

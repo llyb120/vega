@@ -19,6 +19,8 @@ test("task details and work panel post readable choices with stable keys on narr
       name:"assist-option",resolveId(id){if(id===entry)return entry;},load(id){if(id!==entry)return;return `
         import {createApp,h,nextTick,vaporInteropPlugin} from "vue";
         import TaskDetail from "../web/src/TaskDetail.vue";
+        import MatterDecisionActions from "../web/src/MatterDecisionActions.vue";
+        import {RECOVERY_WAIT_SUFFIX} from "../shared/task-assist.ts";
         import ChatMessage from "../web/src/ChatMessage.vue";
         import TaskAssistCard from "../web/src/TaskAssistCard.vue";
         import WorkPanel from "../web/src/WorkPanel.vue";
@@ -137,6 +139,41 @@ test("task details and work panel post readable choices with stable keys on narr
           await mount(WorkPanel,{attention:[oldSettle],act:()=>{throw Error("unsafe inline settle");}});
           check(!document.querySelector(".assist-option")&&!document.querySelector(".attention-card .answer")&&getButton("查看详情并决定部分交付"),
             "legacy settle must use dedicated task detail");
+          // Host recovery: no saved body means only continuation; verified
+          // body availability permits a recheck, never direct partial acceptance.
+          const recoveryKey="recovery-continue:"+"a".repeat(64), reviewKey="recovery-review:"+"b".repeat(64);
+          const reason="自动恢复已达上限（恢复次数用尽）：ENOSPC mkdir chains/synthetic\\n";
+          const legacyRecoveryText=reason+oldSettle.waiting;
+          const recoveryTask={...task,waiting:reason+RECOVERY_WAIT_SUFFIX,waitingAssist:{kind:"choice",capturedAt:123,allowCustom:true,
+            options:[{label:"说明仍需继续的具体步骤",needsDetail:true,id:recoveryKey}]}};
+          const reviewTask={...recoveryTask,waitingAssist:{...recoveryTask.waitingAssist,options:[
+            {label:"核对现有结果并交付",id:reviewKey,value:"核对现有结果并交付",recommended:true},...recoveryTask.waitingAssist.options]}};
+          const recCalls=[],notice={...props.message,text:legacyRecoveryText};
+          const recChat={...props,message:notice,reportApi:async(path,method,payload)=>recCalls.push({path,method,payload})};
+          const recCard={key:"card",text:recoveryTask.waiting,task:task.id,decision:{binding:"proof",mode:"answer",task:recoveryTask}};
+          const recMatter=c=>({card:c,showQuestion:true,onDecide:(card,mode,payload)=>recCalls.push({card,mode,payload})});
+          const selectOption=async label=>{const b=[...document.querySelectorAll(".assist-option")].find(b=>b.querySelector("strong")?.textContent===label);
+            check(b,"missing recovery option "+label);check(b.getBoundingClientRect().right<=innerWidth+1,"recovery option overflow");b.click();await nextTick();};
+          for(const [view,input] of [[ChatMessage,{...recChat,tasks:[recoveryTask]}],[MatterDecisionActions,recMatter(recCard)]]){
+            await mount(view,input);
+            check(document.querySelectorAll(".assist-option").length===1&&!document.querySelector("#app").textContent.includes("接受当前已有结论作为最终交付"),
+              "no-draft recovery displayed old unsafe choice");
+            await selectOption("说明仍需继续的具体步骤");await tap("确认选择并继续");
+            check(document.querySelector(".assist-submit-form .error"),"missing continuation detail check");
+            await note("空间恢复后继续原步骤");await tap("确认选择并继续");
+            const reply=recCalls.at(-1)?.payload;
+            check(reply?.expectedPrompt==="attention:3:123"&&reply.assistChoice.refs[0].key===recoveryKey&&reply.text.includes("空间恢复后继续原步骤"),"lost recovery binding");
+          }
+          await mount(ChatMessage,{...recChat,tasks:[reviewTask]});
+          check(document.querySelectorAll(".assist-option").length===2,"review option absent");
+          await selectOption("核对现有结果并交付");await tap("确认选择并继续");
+          await mount(MatterDecisionActions,recMatter({...recCard,decision:{...recCard.decision,task:reviewTask}}));
+          await selectOption("核对现有结果并交付");
+          check(recCalls.length===4&&recCalls.slice(-2).every(c=>c.payload.assistChoice.refs[0].key===reviewKey),"wrong recovery review key");
+          await mount(ChatMessage,{...recChat,tasks:[recoveryTask],canAnswer:false});
+          check(!document.querySelector(".assist-option"),"unauthorized recovery controls");
+          await mount(ChatMessage,{...recChat,tasks:[recoveryTask],message:{...notice,taskNoticeId:"old"}});
+          check(!document.querySelector(".assist-option")&&document.querySelector("#app").textContent.includes("接受当前已有结论作为最终交付"),"older archived recovery changed");
           const picks=[];
           const beforeTask={groupId:"g",viewerId:"user",quotable:true,pendingGroupChoice:true,name:"成员",
             message:{role:"assistant",author:{kind:"employee",id:"e",name:"成员"},seq:23,groupEvent:"reply",historicalRead:true,

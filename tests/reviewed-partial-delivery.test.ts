@@ -490,6 +490,13 @@ test("recovery: accepting current results preserves coding scope without grantin
   const f=await fixture(false);
   t.after(f.cleanup);
   f.emp.busy.delete(f.id);
+  // The saved concise report is explicitly cited by a real closeout call;
+  // a bare status narration is not an available report for recovery.
+  await f.store.append(f.session.id,{role:"assistant",model:"p/t",calls:[
+    {name:"task_complete",id:"recovery-report-attempt",arguments:{deliverableRefs:[f.ref]}}
+  ]});
+  await f.store.append(f.session.id,{role:"tool",name:"task_complete",callId:"recovery-report-attempt",
+    error:true,text:"本次尚未通过宿主校验"});
   await f.emp.update(s=>{
     const task=f.emp.task(s,f.id);
     task.revision=3;
@@ -503,7 +510,11 @@ test("recovery: accepting current results preserves coding scope without grantin
   assert.equal(retry.status,"queued");
   assert.equal(retry.recovery,undefined);
   assert.equal(retry.approvedPartial,undefined);
+  assert.equal(retry.revision,before.revision);
+  assert.equal(retry.workSession,before.workSession);
+  assert(!retry.delivered);
   assert.match(retry.answer!,/沿用既有方案/);
+  assert(retry.answer!.includes(JSON.stringify([f.ref])));
   assert.equal(f.asks.length,0);
 });
 

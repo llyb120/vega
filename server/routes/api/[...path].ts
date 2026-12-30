@@ -1,3 +1,4 @@
+import {recoveryDecision,recoveryDecisionTask} from "../../core/recovery-decision";
 import {rsiScopeTurn} from "../../core/rsi-scope";
 import {parseIntentNotes,intentCorrectionSummary} from "../../../shared/intent-annotations";
 import {readMatterRsiStatuses} from "../../core/rsi-status";
@@ -1342,9 +1343,21 @@ export default defineEventHandler(async (event) => {
         engine.emit({ type: "employee_changed", data: { employeeId: base.id } });
         return { ok: true, tag };
       }
-      const displayTask = (task: Task, names?: Map<string, string>, tags?: Awaited<ReturnType<typeof botTagCatalog>>) => {
+      const displayTask = async (task: Task, names?: Map<string, string>, tags?: Awaited<ReturnType<typeof botTagCatalog>>) => {
         const creatorId = taskCreator(task, base.ownerId), tag = taskTag(task, share), tagEntry = tags?.get(tag);
-        const view = { ...task, ...(task.status === "waiting" && { waitingNoticeId: taskNoticeId(employee.employeeId, task, "waiting") }), creatorId, creatorName: names?.get(creatorId) || task.group?.requester.name || creatorId, tag,
+        // Fetch a current source offer only for this actor's exhausted host
+        // recovery. The ordinary task-list path does not read transcripts.
+        let recoveryView:Task|undefined;
+        if(recoveryDecisionTask(task)&&(!access.writable||user.id!==creatorId)){
+          // A shared status view is not the original actor's input card.
+          recoveryView={...task,waitingAssist:undefined};
+        }else if(access.writable&&user.id===creatorId&&recoveryDecisionTask(task)){
+          const raw=await employee.findTask(task.id);
+          const choice=raw&&raw.status===task.status&&raw.attentionSeq===task.attentionSeq
+            ?await recoveryDecision(store,employee.employeeId,base.ownerId,raw):undefined;
+          recoveryView=choice?.actor===user.id?{...task,waiting:choice.waiting,waitingAssist:choice.assist,partialReviewRequired:false}:{...task,waitingAssist:undefined};
+        }
+        const view = { ...(recoveryView||task), ...(task.status === "waiting" && { waitingNoticeId: taskNoticeId(employee.employeeId, task, "waiting") }), creatorId, creatorName: names?.get(creatorId) || task.group?.requester.name || creatorId, tag,
           tagOrder: tagEntry?.order, tagCreatedAt: tagEntry?.createdAt };
         if (view.group && share?.sources.includes(view.group.groupId)) delete view.group;
         return access.mine ? view : sharedTask(view, access.writable, access.browser);
@@ -1925,7 +1938,7 @@ export default defineEventHandler(async (event) => {
           ["goal","acceptance","counterexample"].every(k=>typeof v[k]==="string"&&v[k].trim());
         for(let i=0;i<page.tasks.length;i+=6){
           const batch=await Promise.all(page.tasks.slice(i,i+6).map(async task=>{
-            const view=displayTask(requirementView(task,alignment));
+            const view=await displayTask(requirementView(task,alignment));
             const privateDraft=!access.mine&&task.deliveryVersions?.at(-1)?.ownerOnly;
             // Inspect the actual last slot before sharedTask omits invalid records.
             // Only its identity may be matched against the authorized projection.
@@ -2419,6 +2432,8 @@ export default defineEventHandler(async (event) => {
         const tasks = (query.get("stepSummaries") === "1" ? scoped.map(query.get("chatSummaries") === "1" ? chatTaskSummary : withoutStepOutputs) : scoped).map(sanitizeTaskForDisplay);
         const names = new Map((await auth.users()).map(u => [u.id, u.username]));
         const tags = await botTagCatalog(store, base, share, tasks.map(t => taskTag(t as Task, share)));
+        const displayRows:Awaited<ReturnType<typeof displayTask>>[]=[];
+        for(let i=0;i<tasks.length;i+=8)displayRows.push(...await Promise.all(tasks.slice(i,i+8).map(t=>displayTask(t as Task,names,tags))));
         return {
           ...(access.mine ? visible : {
             id: base.id, name: base.name, avatar: base.avatar, ownerId: base.ownerId, chatSession: profile.chatSession,
@@ -2443,7 +2458,7 @@ export default defineEventHandler(async (event) => {
           ...(state.sleepSchedule ? { sleepSchedule: state.sleepSchedule } : {}),
           ...(state.sleepSource ? { sleepSource: state.sleepSource } : {}),
           ...(state.sleepWakeUntil ? { sleepWakeUntil: state.sleepWakeUntil } : {}),
-          tasks: tasks.map(t => displayTask(t as Task, names, tags)),
+          tasks: displayRows,
           totalFinishedTasks,
           hasMoreFinishedTasks,
           canManage,
