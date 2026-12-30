@@ -89,5 +89,9 @@ function submitted(result){annotation.value=null;emit("submitted",result);}
  </div>
 </template>
 <style scoped>
-.publication-actions{min-width:0;border-bottom:1px solid var(--border);padding:0 0 8px}.publication-action-row,.publication-export{display:flex;flex-wrap:wrap;gap:6px}.publication-action-row button{min-height:44px;display:inline-flex;align-items:center;gap:5px}.publication-export button{min-height:40px}.publication-error{font-size:13px;color:var(--danger);margin:4px 0;overflow-wrap:anywhere}
+.publication-actions{min-width:0;max-width:100%;flex:0 1 auto;margin-inline-start:auto}
+.publication-action-row,.publication-export{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:4px}
+.publication-action-row button{min-height:44px;max-width:100%;padding-inline:8px;display:inline-flex;align-items:center;gap:5px}
+.publication-export button{min-height:40px}
+.publication-error{font-size:13px;color:var(--danger);margin:4px 0;overflow-wrap:anywhere}
 </style>

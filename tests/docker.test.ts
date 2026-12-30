@@ -10,7 +10,6 @@ import { isolatedBrowserPresence } from "../server/core/presence";
 import { Store } from "../server/core/store";
 import { Vault } from "../server/core/vault";
 import { Employee } from "../server/core/employee";
-import { sleep } from "../server/core/util";
 
 test("container Chromium automatically loads the fixed extension in its private persistent profile without opening CDP", () => {
   const args = chromiumArguments("/data/chromium", "/app/extension", "0");
@@ -118,12 +117,18 @@ test("isolated-browser presence applies to any platform with a private headless 
 
 test("dedicated container browser tasks start without claiming a physical desktop and retain normal task isolation", async () => {
   const store = await Store.open(":memory:");
-  let runs = 0,
-    takeovers = 0;
+  const sessions: string[] = [];
+  let takeovers = 0;
   const employee = new Employee(store, new Vault(store), {
-    run: async () => {
-      runs++;
-      await employee.update((s) => (s.enabled = false));
+    run: async (session) => {
+      sessions.push(session);
+      // This fixture observes the computer turn's startup, not a successful delivery.
+      // Stop further turns with the current scheduler gate; legacy enabled=false is ignored
+      // and an empty mock run would otherwise trigger an immediate recovery turn.
+      await employee.updateProfile((s) => {
+        s.sleeping = true;
+        s.sleepSource = "manual";
+      });
     },
     cancel: () => {},
     isRunning: () => false,
@@ -141,19 +146,26 @@ test("dedicated container browser tasks start without claiming a physical deskto
       text: "only control the private browser",
     });
     await employee.update((s) => {
-            s.enabled = true;
-            s.workStart = s.workEnd = "00:00";
-            s.tasks[0].side = "computer";
-          });
+      s.tasks[0].side = "computer";
+    });
     employee.lastActivity = Date.now();
     employee.closed = false;
-    await employee.tick();
-    for (let i = 0; i < 30 && employee.busy.size; i++) await sleep(5);
-    assert.equal(runs, 1);
+    assert.equal((await employee.tick()).claimed, 1);
+    assert(await employee.waitIdle(5000), "computer turn must fully settle");
+    const state = await employee.state(), task = state.tasks[0];
+    assert(state.sleeping);
+    // A further real scheduler tick must not execute our deliberately unfinished mock again.
+    assert.equal((await employee.tick()).claimed, 0);
+    assert.equal(sessions.length, 1);
     assert.equal(takeovers, 0);
-    assert((await employee.state()).tasks[0].computerSession);
+    assert.equal(task.computerSession, sessions[0]);
+    const session = await store.session(sessions[0]);
+    assert.equal(session.taskId, task.id);
+    assert.equal(session.relayComputer, true);
+    assert.equal(task.workSession || "", "");
   } finally {
     employee.close();
+    await employee.waitIdle(5000);
     await store.close();
   }
 });
