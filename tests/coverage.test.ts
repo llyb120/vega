@@ -411,7 +411,7 @@ test("actual async specialist handoff links an exact long browser value in one m
       if(++main===1){
         const completion=defs.find(d=>d.name==="task_complete")?.parameters.properties?.coverage as any;
         assert.ok(completion?.items?.properties?.claim);
-        assert.match(system+" "+JSON.stringify(rows),/<本版 summary 或正文逐字完整短句>/,"claim example must reach the actual main task before dispatch");
+        assert.doesNotMatch(system+" "+JSON.stringify(rows),/task_complete\.coverage|逐字完整短句/);
         return call("delegate","delegate",{scene:"computer",scope:"prices",task:"查两个已知主题：套餐价格、模型倍率",coverage:true});
       }
       assert.equal(main,2);
@@ -425,7 +425,7 @@ test("actual async specialist handoff links an exact long browser value in one m
       const stageRows=await store.messages(stage);
       nativeRef=stage+"#"+stageRows.find(r=>r.name==="browser_view"&&r.role==="tool")!.seq;
       toolRef=stage+"#"+stageRows.find(r=>r.name==="browser_eval"&&r.role==="tool")!.seq;
-      for(const marker of [nativeRef,toolRef,"native_page_candidate","tool_output","queryLimits","scope: all","scanLimited: true","outputLimited: true","实际返回的完整短句仍可引用",nativeQuote,"task_complete.coverage","<本版 summary 或正文逐字完整短句>","不为此新增调用"])assert(projection.includes(marker),marker+" absent from actual main context");
+      for(const marker of [nativeRef,toolRef,"native_page_candidate","tool_output","queryLimits","scope: all","scanLimited: true","outputLimited: true","实际返回的完整短句仍可引用",nativeQuote])assert(projection.includes(marker),marker+" absent from actual main context");
       return call("done","task_complete",{summary:claim1+claim2,deliverableRefs:[],
         evidence:"套餐："+nativeRef+"；倍率（仅工具输出）："+toolRef,
         coverage:[{id:"套餐价格",claim:claim1,ref:nativeRef,evidence:nativeQuote},
@@ -493,7 +493,7 @@ test("frozen matched delivery diagnostics recognize repeated literals without up
       if(++main===1){
         const completion=defs.find(d=>d.name==="task_complete")?.parameters.properties?.coverage as any;
         assert.ok(completion?.items?.properties?.claim);
-        assert.match(system+" "+JSON.stringify(rows),/<本版 summary 或正文逐字完整短句>/,"claim example must reach the actual main task before dispatch");
+        assert.doesNotMatch(system+" "+JSON.stringify(rows),/task_complete\.coverage|逐字完整短句/);
         return call("delegate","delegate",{scene:"computer",scope:"prices",task:"查两个已知主题：套餐价格、模型倍率",coverage:true});
       }
       assert.equal(main,2);
@@ -507,7 +507,7 @@ test("frozen matched delivery diagnostics recognize repeated literals without up
       const stageRows=await store.messages(stage);
       nativeRef=stage+"#"+stageRows.find(r=>r.name==="browser_view"&&r.role==="tool")!.seq;
       toolRef=stage+"#"+stageRows.find(r=>r.name==="browser_eval"&&r.role==="tool")!.seq;
-      for(const marker of [nativeRef,toolRef,"native_page_candidate","tool_output","queryLimits","scope: all","scanLimited: true","outputLimited: true","实际返回的完整短句仍可引用",nativeQuote,"task_complete.coverage","<本版 summary 或正文逐字完整短句>","不为此新增调用"])assert(projection.includes(marker),marker+" absent from actual main context");
+      for(const marker of [nativeRef,toolRef,"native_page_candidate","tool_output","queryLimits","scope: all","scanLimited: true","outputLimited: true","实际返回的完整短句仍可引用",nativeQuote])assert(projection.includes(marker),marker+" absent from actual main context");
       return call("done","task_complete",{summary:claim1+claim2,deliverableRefs:[],
         evidence:"套餐："+nativeRef+"；倍率（仅工具输出）："+toolRef,
         coverage:[{id:"套餐价格",claim:claim1,ref:nativeRef,evidence:nativeQuote},

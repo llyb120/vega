@@ -7,7 +7,7 @@ import {Store,type Session,type Message,adaptiveReviewPendingValue} from "../ser
 import type {Task} from "../server/core/employee";
 import type {Proof} from "../server/core/delivery-review";
 import {Redactor} from "../server/core/util";
-import {buildHostProofSummary,hostProofCurrent,validHostProofSummary,projectHostCausalIndex,projectHostRequirementClaims,projectHostRequirementSources,type HostProofSummaryV1} from "../server/core/host-proof";
+import {buildHostProofSummary,hostProofCurrent,validHostProofSummary,projectHostRequirementClaims,projectHostRequirementSources,type HostProofSummaryV1} from "../server/core/host-proof";
 import {saveDeliveryVersion,readDeliveryVersion,readHostProofSummary,deliveryProofSlice,versionNotice} from "../server/core/delivery-versions";
 import {saveReviewEvidence,openReviewEvidence,openCounterEvidence,evidenceChunkKind,evidenceSourceKind} from "../server/core/review-evidence-store";
 import {partialDigest} from "../server/core/partial-delivery";
@@ -287,20 +287,7 @@ test("requirement capture fences late/retired writes but preserves actual pre-cr
 // Simulate the exact pre-restoration #174 schema, without inventing current
 // evidence for sources that the old writer omitted. Digest order follows the
 // actual frozen proof signature as in the persisted historical object.
-function legacyCausalSnapshot(proof:HostProofSummaryV1){
-  const old=structuredClone(proof);
-  delete old.causalTotal;
-  old.sources=old.sources.filter(b=>!b.causalOnly).map(b=>{
-    if(b.causal)delete b.causal.tool;
-    return b;
-  });
-  const {digest:_digest,...acceptance}=old.acceptance;
-  old.acceptance.digest=partialDigest({...old,acceptance});
-  assert.ok(validHostProofSummary(old));
-  return old;
-}
-
-test("causal index stays with selected frozen version; legacy omitted edges stay absent and new negative-only rows survive",async()=>{
+test("old signed reports remain readable, graph-only fields never become public grants",async()=>{
   const dir=await mkdtemp(join(tmpdir(),"vega-causal-version-"));let store=await Store.open(join(dir,"state.sqlite"));
   try{
     const {root,task}=await fixture(store),path=join(dir,"private-path-synthetic.txt"),secret="PRIVATE_RESULT_CANNOT_APPEAR";
@@ -314,72 +301,38 @@ test("causal index stays with selected frozen version; legacy omitted edges stay
     const read=await add("read","r",{path},"1|"+secret);
     const failed=await add("mcp_private_fixture","failure",{private:secret},"failed "+secret,true);
     const original=await build(store,root,task,[write,read,failed]);assert.ok(original);
-    const legacy=legacyCausalSnapshot(original),v1=await publish(store,task,legacy);
-    const get=async(task:Task,id:string)=>{
-      const response=await readDeliveryVersion(store,"e",task,id);
-      assert.ok(response&&"text" in response&&response.hostCausalIndex);
-      return response.hostCausalIndex;
-    };
-    const old=await get(task,v1.id);
-    assert.equal(old.completeness,"recorded_subset");assert.equal(old.total,null);assert.equal(old.omitted,null);
-    assert.equal(old.events.length,2);
-    const priorRead=old.events.find(e=>e.kind==="observation")!;
-    assert.equal(priorRead.state,"invalidated");assert.equal(priorRead.relation,"read_after_write");
-    assert.deepEqual(priorRead.after,{id:old.events.find(e=>e.kind==="action")!.id});
-    assert.deepEqual(priorRead.invalidatedBy,{unavailable:true});
-    const retry=await add("mcp_private_fixture","retry",{private:secret},"success "+secret);
-    const later=await add("read","later",{path},"1|new "+secret);
-    const current=await build(store,root,task,[write,read,failed,retry,later]);assert.ok(current);
-    const negativeBinding=current.sources.find(b=>b.canonical===failed.ref)!;
-    assert.ok(negativeBinding.causalOnly&&!negativeBinding.rawReadable&&negativeBinding.archiveManifestHash);
-    // Losing raw diagnostic archive availability is not an acceptance gate.
-    // Its exact host-observed row remains and no raw grant was issued.
-    const failureRow=(await store.message(root.id,negativeBinding.seq))!;
-    await store.remove(evidenceSourceKind(root.id),failureRow.reviewEvidence!.id);
-    assert.ok(await hostProofCurrent(store,current,task,new Redactor(),signal));
-    // A diagnostic row captured exactly earlier may later disappear. Unlike
-    // original raw/required proof, it must not prevent the accepted delivery.
-    await store.run("DELETE FROM messages WHERE session=? AND seq=?",root.id,negativeBinding.seq);
-    assert.equal(await store.message(root.id,negativeBinding.seq),undefined);
-    assert.ok(await hostProofCurrent(store,current,task,new Redactor(),signal));
-    const v2=await publish(store,task,current),graph=await get(task,v2.id);
-    assert.equal(graph.total,5);assert.equal(graph.omitted,0);assert.equal(graph.completeness,"bounded");
-    const eventWrite=graph.events.find(e=>e.label==="写入文件")!,eventRead=graph.events.find(e=>e.relation==="read_after_write")!,negative=graph.events.find(e=>e.state==="failure")!;
-    assert.deepEqual(eventRead.after,{id:eventWrite.id});assert.deepEqual(eventRead.invalidatedBy,{id:negative.id});
-    assert.equal(eventRead.state,"invalidated");assert.equal(negative.proofRef,undefined);
-    assert.ok(!graph.events.at(-1)!.after,"a later successful observation is not contiguous through arbitrary tools");
-    assert.equal(graph.events.filter(e=>e.state==="failure").length,1,"retry cannot erase the earlier failure");
-    assert.equal(graph.events.filter(e=>e.state==="unknown").length,1);
-    assert.ok(graph.events.every((e,i)=>e.source==="main"&&e.order===i+1&&e.sourceGroup===eventRead.sourceGroup));
-    assert.ok(!JSON.stringify(graph).includes(secret)&&!JSON.stringify(graph).includes(path)&&!JSON.stringify(graph).includes(root.id)&&!JSON.stringify(graph).includes("mcp_private_fixture")&&!JSON.stringify(graph).includes("main#"));
-    assert.equal(await deliveryProofSlice(store,"e",task,v2.id,negativeBinding.proofRef,0,"alice",async()=>true),undefined);
-    assert.deepEqual(await get(task,v1.id),old,"V1 / V2 / V1 must not join later observations to an old endpoint");
-    assert.notEqual(eventRead.id,priorRead.id);
-    await store.close();store=await Store.open(join(dir,"state.sqlite"));
-    const live=(await store.employeeTask(task.id))!.task;
-    assert.deepEqual(await get(live,v1.id),old);assert.deepEqual(await get(live,v2.id),graph);
-    assert.equal((await readHostProofSummary(store,"e",live,v1.id,"alice"))?.acceptance.digest,legacy.acceptance.digest);
-    await store.save("employee","e",{id:"e",ownerId:"different"});
-    assert.equal(await readHostProofSummary(store,"e",live,v2.id,"alice"),undefined);
-    const unauthorized=await readDeliveryVersion(store,"e",live,v2.id);
-    assert.ok(!unauthorized||!("hostCausalIndex" in unauthorized)||unauthorized.hostCausalIndex===undefined);
+    const legacy=Object.assign(structuredClone(original),{causalTotal:3,requirementPremises:[]});
+    const extra={...legacy.sources[0],causalOnly:true as const,rawReadable:false,proofRef:"pr-"+"a".repeat(64)};
+    legacy.sources.push(extra);
+    const {digest:_,...acceptance}=legacy.acceptance;
+    legacy.acceptance.digest=partialDigest({...legacy,acceptance});
+    assert.ok(validHostProofSummary(legacy));
+    const v1=await publish(store,task,legacy);
+    const detail=await readDeliveryVersion(store,"e",task,v1.id);
+    assert.ok(detail&&"hostAcceptance" in detail&&detail.hostAcceptance);
+    assert.equal(detail.hostAcceptance.digest,legacy.acceptance.digest);
+    assert.ok(!Object.hasOwn(detail,"hostCausalIndex"));
+    assert.ok(!JSON.stringify(detail).includes(secret));
+    assert.equal(await deliveryProofSlice(store,"e",task,v1.id,extra.proofRef,0,"alice",async()=>true),undefined);
+    assert.equal(original.sources.some(s=>s.causalOnly),false);
+    assert.ok(original.acceptance.facts.some(f=>f.state==="failed"));
+    assert.equal(await hostProofCurrent(store,original,task,new Redactor(),signal),true);
+    legacy.causalTotal++;
+    assert.equal(validHostProofSummary(legacy),false);
   }finally{await store.close();await rm(dir,{recursive:true,force:true});}
 });
 
-test("causal graph reports its true bounded denominator and cannot fabricate omitted endpoints",async()=>{
+test("observation facts and source grants are bounded without a second index",async()=>{
   const store=await Store.open(":memory:");
   try{
     const {root,task}=await fixture(store),proofs:Proof[]=[];
     for(let i=0;i<55;i++)proofs.push((await record(store,root,"1|sample "+i,"r"+i)).proof);
     const snapshot=await build(store,root,task,proofs);assert.ok(snapshot);
-    const bounded=projectHostCausalIndex(snapshot);assert.ok(bounded);
-    assert.equal(bounded.total,55);assert.equal(bounded.events.length,48);assert.equal(bounded.omitted,7);
-    assert.equal(bounded.events.filter(e=>e.after||e.invalidatedBy).length,0);
-    assert.equal(bounded.events.length,new Set(bounded.events.map(e=>e.id)).size);
-    // A graph is derived only after checking the signed snapshot. No fallback
-    // to a current task row if a persisted version/graph is tampered with.
-    const tampered=structuredClone(snapshot);tampered.causalTotal=0;
-    assert.equal(projectHostCausalIndex(tampered),undefined);
+    assert.equal(snapshot.acceptance.facts.length,48);
+    assert.equal(snapshot.acceptance.omittedCount,7);
+    assert.equal(snapshot.sources.length,48);
+    assert.ok(!Object.hasOwn(snapshot,"causalTotal"));
+    assert.ok(snapshot.sources.every(s=>!s.causalOnly&&!Object.hasOwn(s.causal||{},"rowHash")));
   }finally{await store.close();}
 });
 
@@ -435,20 +388,15 @@ test("typed process result is a human-readable frozen fact, never inferred from 
     const failure=await add("bash","fail",{command:"node synthetic-failure"},"failed",{scope,exit:3},true);
     const fake=await add("bash","fake",{command:"echo exit=0"},"exit=0");
     const proof=await build(store,root,task,[launch,result,failure,fake]);assert.ok(proof);
-    const current=projectHostCausalIndex(proof)!;
-    const running=current.events.find(e=>e.processResult?.kind==="running");
-    const completed=current.events.find(e=>e.relation==="job_completed");
-    assert.ok(running&&completed);assert.deepEqual(completed.after,{id:running.id});assert.deepEqual(completed.processResult,{kind:"exit",code:0});
-    assert.ok(current.events.some(e=>e.state==="failure"&&e.processResult?.kind==="exit"&&e.processResult.code===3));
-    assert.equal(current.events.at(-1)!.processResult,undefined);
-    const old=structuredClone(proof);for(const b of old.sources)if(b.causal)delete b.causal.processResult;
-    const {digest:_,...acceptance}=old.acceptance;old.acceptance.digest=partialDigest({...old,acceptance});
-    const v1=await publish(store,task,old),v2=await publish(store,task,proof);
-    const selected1=await readDeliveryVersion(store,"e",task,v1.id),selected2=await readDeliveryVersion(store,"e",task,v2.id);
-    assert.ok(selected1&&"hostCausalIndex" in selected1&&selected1.hostCausalIndex?.events.every(e=>e.processResult===undefined));
-    assert.ok(selected2&&"hostCausalIndex" in selected2);assert.deepEqual(selected2.hostCausalIndex,current);
-    assert.deepEqual((await readDeliveryVersion(store,"e",task,v1.id) as any).hostCausalIndex,selected1.hostCausalIndex);
-    assert.ok(!JSON.stringify(current).includes("fixture-job")&&!JSON.stringify(current).includes("fixture-scope"));
+    const v=await publish(store,task,proof);
+    const selected=await readDeliveryVersion(store,"e",task,v.id);
+    assert.ok(selected&&"hostAcceptance" in selected&&selected.hostAcceptance);
+    const facts=selected.hostAcceptance.facts;
+    assert.ok(facts.some(f=>f.state==="pending"&&f.label.includes("仍在运行")));
+    assert.ok(facts.some(f=>f.label.includes("进程退出码 0")));
+    assert.ok(facts.some(f=>f.state==="failed"&&f.label.includes("退出码 3")));
+    assert.ok(facts.some(f=>f.label.includes("结果尚未确定")));
+    assert.ok(!JSON.stringify(facts).includes("fixture-job")&&!JSON.stringify(facts).includes("fixture-scope"));
   }finally{await store.close();}
 });
 

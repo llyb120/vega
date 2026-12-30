@@ -14,7 +14,7 @@ import { assignmentClosureCurrent, coverageCycle, loadTaskBrief } from "./phase-
 import { replyBody, replyLengthIssue, replyTarget } from "./review-input";
 import { versionText } from "./delivery-versions";
 import { partialDigest } from "./partial-delivery";
-import { buildCausalLedger } from "./task-causal-chain";
+import { receiptStates } from "./receipt-states";
 import { checkTaskRequirements } from "./task-requirements";
 import { normalizeCompletionCoverage } from "./coverage-submission";
 import { buildHostProofSummary, hostProofCurrent, type HostProofSource, type HostProofSummaryV1 } from "./host-proof";
@@ -268,7 +268,7 @@ export class HostDeliveryGate {
       const assignmentSettled = !!coverage && !waived &&
         await assignmentClosureCurrent(this.store,this.session,task,stage,phase,coverage,mainInventory);
       if(assignmentSettled&&coverage)assignmentClosures.push({stage,phase,coverage});
-      const summary = coverage && checkInventory(coverage, stage.id, clip(phase.taskSummary, 80), stageProofs, waived ? [] : issues,
+      if (coverage) checkInventory(coverage, stage.id, clip(phase.taskSummary, 80), stageProofs, waived ? [] : issues,
         entry.stageRows,undefined,assignmentSettled?true:undefined);
       if (!waived && issues.length && !inventories.has(stage.id)) gapFor(stage.id, issues.join("；"), coverage);
       proofs.push(...stageProofs);
@@ -278,18 +278,8 @@ export class HostDeliveryGate {
       const ref="main#"+row.seq;
       if(imported.has(ref) && indexedReceipt(row)) shared.set(ref,row);
     }
-    const mainCoverage = mainInventory && checkInventory(mainInventory, "main", "主会话", proofs, mainIssues, rows, shared);
+    if (mainInventory) checkInventory(mainInventory, "main", "主会话", proofs, mainIssues, rows, shared);
     if (mainIssues.length) gapFor("main", mainIssues.join("；"), mainInventory);
-    // An inconclusive search never becomes a positive fact. Its source, scope,
-    // optionality and disclosure need independent review against the actual goal.
-    const limits = (source: string, coverage?: Coverage) => (coverage?.items || []).flatMap(i =>
-      i.status === "unconfirmed" ? [{ id: i.id, ref: i.ref || source + "#" + i.seq, quote: i.evidence, reason: i.reason }] : []);
-    const unresolved = [...limits("main", mainInventory), ...entries.flatMap(e =>
-      e && e.phase.role !== "ui_polish_agent" && !delivery.waivedStages?.includes(e.stage.id) ? limits(e.stage.id, e.coverage) : [])]
-      .map((item, i) => ({ ...item, key: "U" + (i + 1) }));
-    if (unresolved.length && (design || task.workKind === "coding" || !this.session.asyncCoordinator))
-      gaps.push("编码和完整验收不能以扩展调查未确认代替");
-    const limitRefs = new Set(unresolved.map(u => u.ref));
     for (const [id, workId] of inventories) {
       const work = rows.find(m => m.phaseWork?.stage === id)?.phaseWork;
       gapFor(id, workId + " " + (work?.scope || "") + " 中断或缺少本轮核查清单，需核对原始回执");
@@ -381,13 +371,12 @@ export class HostDeliveryGate {
       sources.push({session:entry.stage,rows:entry.stageRows,after:Math.max((first?.startMsgSeq||1)-1,entry.stage.checkpointSeq||0),retirement:entry.sourceCut,coverage:entry.coverage});
     }
     const eligibleRefs = new Set(allowedProofs.filter(p=>isSource(p)&&!p.navigationError).map(p=>p.ref));
-    const causal=buildCausalLedger(this.session,task,boundary,partialDigest(delivery.body),retirement,sources,allowedProofs,
-      {canQuery:p=>allowedProofs.includes(p),describe:()=>({completeness:"inline"})},checkResults);
-    const invalidatedRefs=new Set(causal.events.filter(event=>event.state==="invalidated").map(event=>event.ref));
-    // A read of an explicitly linked self-written file is an actual local
-    // observation, not an independent source for a research-topic result.
-    // Use the already computed exact relation; never infer from a path name.
-    const selfProducedRefs=new Set(causal.events.filter(event=>event.relation==="read_after_write"||event.selfProduced===true).map(event=>event.ref));
+    const states=receiptStates(this.session,task,boundary,sources,allowedProofs,checkResults);
+    const invalidatedRefs=new Set<string>(),selfProducedRefs=new Set<string>();
+    for(const [ref,observation] of states){
+      if(observation.state==="invalidated")invalidatedRefs.add(ref);
+      if(observation.selfProduced)selfProducedRefs.add(ref);
+    }
     // Successful model-authored JS/shell/tool outputs are real execution
     // records, but cannot be promoted into native source truth or typed proof.
     const outputRefs=new Set(allowedProofs.filter(p=>eligibleRefs.has(p.ref)&&["browser_eval","bash","bash_poll","mcp"].includes(p.tool)).map(p=>p.ref));
@@ -434,9 +423,20 @@ export class HostDeliveryGate {
     const legacyMainGaps=invalidMain.slice(0,12).map(n=>"无效或不属于本帧原始证据的回执：main#"+n+"（m"+String(n).padStart(5,"0")+"）");
     if(invalidMain.length>12)legacyMainGaps.push("另有 "+(invalidMain.length-12)+" 个无效主会话引用。");
     if(citationCandidates.length)legacyMainGaps.push("可查核原始回执候选："+citationCandidates.join("、")+"。先核对内容，不能直接当作替代证据；勿重跑已有操作。");
-    // Incomplete scope, unresolved observations and bad citations cannot be
-    // converted to acceptance by report prose or a disabled legacy setting.
-    gaps.push(...scope.map(g=>g.reason),...unresolved.map(u=>u.id+"："+u.reason));
+    gaps.push(...scope.map(g=>g.reason));
+    // Only an explicitly optional research lead with a checked receipt may
+    // remain unresolved. Never waive a fixed item, a closed list or coding.
+    const fixed=requirement.requirements;
+    const strict=coding||(!task.workKind&&task.profile==="coding")||!this.session.asyncCoordinator||fixed?.scope==="closed";
+    for(const source of sources){
+      if(source.session.phaseRole==="ui_polish_agent")continue;
+      for(const item of source.coverage?.items||[]){
+        if(item.status!=="unconfirmed")continue;
+        if(strict||!item.optional||fixed?.items.some(r=>r.id===item.id||
+            r.kind==="clause"&&(r.object.value.value===item.id||r.object.value.value===item.lookup)))
+          gaps.push(item.id+"："+item.reason);
+      }
+    }
     if(needsProof&&!allowedProofs.some(p=>p.ok)&&!delivery.prospectivePartial&&!delivery.waived.length)
       gaps.push("当前任务帧没有成功执行的回执。");
     const nonCitationGaps=gaps.length;
@@ -504,7 +504,7 @@ export class HostDeliveryGate {
     const noSnapshot=task.novaVerify||task.silent||task.schedule?.repeat;
     if(!noSnapshot){
       hostProof=await buildHostProofSummary(this.store,this.session,task,{disposition,bodyDigest:partialDigest(delivery.body),
-        reportSubmission:submission,reportCitations:requirement.reportCitations,reportCitationGaps:requirement.reportCitationGaps,requirements:requirement.summary,requirementEvidence:requirement.requirementEvidence,reportEvidence:requirement.reportEvidence,reportExcerpts:requirement.reportExcerpts,reportClaims:requirement.reportClaims,reportAssertions:requirement.reportAssertions,reportClaimRefs:requirement.reportClaimRefs,reportEvidenceKinds:requirement.reportEvidenceKinds,reportIssueReasons:requirement.reportIssueReasons,reportNotDisclosedRefs:requirement.reportNotDisclosedRefs,reportBody:delivery.body,reportSummary:delivery.summary,sources,proofs:allowedProofs,checks:checkResults},this.redact,this.signal);
+        reportCitations:requirement.reportCitations,reportCitationGaps:requirement.reportCitationGaps,requirements:requirement.summary,requirementEvidence:requirement.requirementEvidence,reportEvidence:requirement.reportEvidence,reportExcerpts:requirement.reportExcerpts,reportClaims:requirement.reportClaims,reportAssertions:requirement.reportAssertions,reportClaimRefs:requirement.reportClaimRefs,reportEvidenceKinds:requirement.reportEvidenceKinds,reportIssueReasons:requirement.reportIssueReasons,reportNotDisclosedRefs:requirement.reportNotDisclosedRefs,reportBody:delivery.body,reportSummary:delivery.summary,sources,proofs:allowedProofs,states},this.redact,this.signal);
       if(!hostProof)return changedContext();
     }
     if(!await currentSources()) return changedContext();

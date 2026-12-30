@@ -531,53 +531,52 @@ function loadReading(recheck=false,includeEmpty=false){
   return req.promise;
 }
 watch([()=>currentReportVersion.value?.id,activeView,readingBody],()=>{if(readingBody.value?.open)void loadReading();},{flush:"post"});
-const reportCausalPanelId=useId(), reportCausalEl=ref(null), reportCausalView=ref("");
-const reportCausalOpen=computed(()=>!!reportCausalView.value);
-const reportCausalLoading=ref(false), reportCausalUnavailable=ref(""), reportCausal=shallowRef(null);
-let reportCausalRequest;
-function closeReportCausal() {
-  reportCausalRequest?.abort();reportCausalRequest=undefined;
-  reportCausalView.value="";reportCausalLoading.value=false;
-  reportCausalUnavailable.value="";reportCausal.value=null;
+const reportProofPanelId=useId(), reportProofEl=ref(null), reportProofOpen=ref(false);
+const reportProofLoading=ref(false), reportProofUnavailable=ref(""), reportProof=shallowRef(null);
+let reportProofRequest;
+function closeReportProof() {
+  reportProofRequest?.abort();reportProofRequest=undefined;
+  reportProofOpen.value=false;reportProofLoading.value=false;
+  reportProofUnavailable.value="";reportProof.value=null;
 }
 watch([()=>props.employeeId,()=>props.groupId,()=>props.api,()=>props.task?.id,()=>props.task?.status,
   ()=>props.task?.hostAcceptance?.digest,()=>props.task?.summary,()=>props.task?.deliverable,()=>props.task?.result,
-  ()=>currentReportVersion.value?.id,activeView],closeReportCausal,{flush:"sync"});
-onBeforeUnmount(closeReportCausal);
-async function openReportCausal(view = "graph") {
-  if(reportCausalLoading.value || reportCausal.value)return;
-  reportCausalUnavailable.value="";
-  reportCausalView.value=view;
+  ()=>currentReportVersion.value?.id,activeView],closeReportProof,{flush:"sync"});
+onBeforeUnmount(closeReportProof);
+async function openReportProof() {
+  if(reportProofLoading.value || reportProof.value)return;
+  reportProofUnavailable.value="";
+  reportProofOpen.value=true;
   const version=currentReportVersion.value, digest=props.task?.hostAcceptance?.digest;
   if(!version){
-    reportCausalUnavailable.value=digest
+    reportProofUnavailable.value=digest
       ? "无法确认当前报告对应的冻结版本，未读取其他版本的依据。"
-      : "本版未留存可定位的证据关系，不会从其他版本或执行记录重建。";
+      : "本版未留存可核对的依据。";
   } else if(!props.employeeId||!props.task?.id||!props.api){
-    reportCausalUnavailable.value="当前无法读取本版核对详情。";
+    reportProofUnavailable.value="当前无法读取本版核对详情。";
   } else {
     const controller=new AbortController(),signal=controller.signal;
-    reportCausalRequest=controller;reportCausalLoading.value=true;
+    reportProofRequest=controller;reportProofLoading.value=true;
     try {
       const detail=await loadReading(true,true);
-      if(signal.aborted||reportCausalRequest!==controller)return;
+      if(signal.aborted||reportProofRequest!==controller)return;
       if(detail?.id!==version.id || typeof detail.text!=="string" ||
         detail.hostAcceptance?.digest!==digest || currentReportVersion.value?.id!==version.id){
-        reportCausalUnavailable.value="本版冻结证据不可读取或与当前报告不符，未显示其他版本的记录。";
+        reportProofUnavailable.value="本版冻结证据不可读取或与当前报告不符，未显示其他版本的记录。";
       } else {
         // Keep only the exact authorized presentation fields. The original
         // per-proof ACL is still enforced by HostAcceptancePanel's GET.
-        reportCausal.value={versionId:version.id,acceptance:detail.hostAcceptance,index:detail.hostCausalIndex,issues:detail.hostCoverageIssues,requirementSources:detail.hostRequirementSources,requirementClaims:detail.hostRequirementClaims,requirementAssertions:detail.hostRequirementAssertions,reportCitations:detail.hostReportCitations,reportCitationGaps:detail.hostReportCitationGaps};
+        reportProof.value={versionId:version.id,acceptance:detail.hostAcceptance,issues:detail.hostCoverageIssues,requirementSources:detail.hostRequirementSources,requirementClaims:detail.hostRequirementClaims,requirementAssertions:detail.hostRequirementAssertions,reportCitations:detail.hostReportCitations,reportCitationGaps:detail.hostReportCitationGaps};
       }
     } catch {
-      if(!signal.aborted&&reportCausalRequest===controller)reportCausalUnavailable.value="未能读取本版核对详情。记录可能已不可用，或当前无权查看。";
+      if(!signal.aborted&&reportProofRequest===controller)reportProofUnavailable.value="未能读取本版核对详情。记录可能已不可用，或当前无权查看。";
     } finally {
-      if(reportCausalRequest===controller)reportCausalLoading.value=false;
+      if(reportProofRequest===controller)reportProofLoading.value=false;
     }
   }
-  if(reportCausalOpen.value){
+  if(reportProofOpen.value){
     await nextTick();
-    reportCausalEl.value?.scrollIntoView?.({block:"nearest"});
+    reportProofEl.value?.scrollIntoView?.({block:"nearest"});
   }
 }
 
@@ -1144,7 +1143,7 @@ async function runScheduleAction(action) {
       <div class="result-head">
         <h3 class="delivery-title"><Icon :name="task.status === 'failed' || delivery.partial ? 'alert' : 'file'" :size="16" />{{ task.status === 'failed' ? '失败原因' : task.status === 'done' ? '交付结果' : '任务结果' }}</h3>
         <div ref="exportWrap" class="result-export">
-          <button v-if="task.status === 'done'" type="button" class="ghost sm report-causal-link" :aria-expanded="reportCausalOpen" :aria-controls="reportCausalOpen ? reportCausalPanelId : undefined" @click="reportCausalOpen ? closeReportCausal() : openReportCausal()"><Icon name="layers" :size="14" />{{ reportCausalOpen ? '收起核对详情' : '查看证据推导图' }}</button>
+          <button v-if="task.status === 'done'" type="button" class="ghost sm report-proof-link" :aria-expanded="reportProofOpen" :aria-controls="reportProofOpen ? reportProofPanelId : undefined" @click="reportProofOpen ? closeReportProof() : openReportProof()"><Icon name="layers" :size="14" />{{ reportProofOpen ? '收起核对详情' : '查看核对详情' }}</button>
           <button v-if="(task.status === 'done' && canAnnotate) || deliveryNotes" type="button" class="ghost sm annotate" :disabled="busy" @click="openAnnotations([DELIVERY])"><Icon name="edit" :size="14" />批注{{ deliveryNotes ? ' · ' + deliveryNotes : '' }}</button>
           <template v-if="canExport">
           <button type="button" class="ghost sm" :aria-expanded="exportOpen" :disabled="exporting" @click="exportOpen = !exportOpen"><Icon name="download" :size="14" />导出</button>
@@ -1193,17 +1192,17 @@ async function runScheduleAction(action) {
             <MessageText :text="parsedResult.evidenceContent" report :annotate-image="annotateDeliveryImage" :archive-base="archiveBase" />
           </div>
         </details>
-        <div v-if="task.status === 'done' && (task.hostAcceptance || reportCausalOpen)" ref="reportCausalEl" :id="reportCausalPanelId" class="report-causal-panel">
-          <p v-if="reportCausalLoading" class="detail-note" role="status">正在读取本版核对详情…</p>
-          <p v-else-if="reportCausalUnavailable" class="detail-note" role="status">
-            {{ reportCausalUnavailable }}
-            <button v-if="currentReportVersion && api" type="button" class="sm ghost" @click="openReportCausal(reportCausalView)">重试</button>
+        <div v-if="task.status === 'done' && (task.hostAcceptance || reportProofOpen)" ref="reportProofEl" :id="reportProofPanelId" class="report-proof-panel">
+          <p v-if="reportProofLoading" class="detail-note" role="status">正在读取本版核对详情…</p>
+          <p v-else-if="reportProofUnavailable" class="detail-note" role="status">
+            {{ reportProofUnavailable }}
+            <button v-if="currentReportVersion && api" type="button" class="sm ghost" @click="openReportProof()">重试</button>
           </p>
-          <HostAcceptancePanel v-if="task.hostAcceptance" :compact="!reportCausalOpen" :acceptance="reportCausal?.acceptance || task.hostAcceptance"
-            :causal-index="reportCausal?.index" :coverage-issues="reportCausal?.issues" :requirement-sources="reportCausal?.requirementSources" :requirement-claims="reportCausal?.requirementClaims" :requirement-assertions="reportCausal?.requirementAssertions" :report-citations="reportCausal?.reportCitations" :report-citation-gaps="reportCausal?.reportCitationGaps"
-            :version-detail="!!reportCausal" :open-causal="!!reportCausal && reportCausalView === 'graph'"
-            :load-detail="currentReportVersion && !reportCausalOpen ? openReportCausal : undefined"
-            :version-id="reportCausal?.versionId || currentReportVersion?.id"
+          <HostAcceptancePanel v-if="task.hostAcceptance" :compact="!reportProof" :acceptance="reportProof?.acceptance || task.hostAcceptance"
+            :coverage-issues="reportProof?.issues" :requirement-sources="reportProof?.requirementSources" :requirement-claims="reportProof?.requirementClaims" :requirement-assertions="reportProof?.requirementAssertions" :report-citations="reportProof?.reportCitations" :report-citation-gaps="reportProof?.reportCitationGaps"
+            :version-detail="!!reportProof"
+            :load-detail="currentReportVersion && !reportProofOpen ? openReportProof : undefined"
+            :version-id="reportProof?.versionId || currentReportVersion?.id"
             :employee-id="employeeId" :task-id="task.id" :group-id="groupId" :api="api" />
         </div>
       </div>
@@ -1377,8 +1376,8 @@ async function runScheduleAction(action) {
 .plan li.blocked .step-mark { border-color: var(--warn); background: var(--warn); }
 .result-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .result-export { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
-.report-causal-link { max-width: 100%; white-space: normal; }
-.report-causal-panel { min-width: 0; overflow-wrap: anywhere; }
+.report-proof-link { max-width: 100%; white-space: normal; }
+.report-proof-panel { min-width: 0; overflow-wrap: anywhere; }
 .result-export-menu { display: flex; flex-wrap: wrap; gap: 4px; }
 .result-export-menu button { min-height: 28px; padding: 0 10px; border-color: var(--border); background: var(--surface); font-size: 12px; }
 .export-error { margin: 0; color: var(--danger); font-size: 12px; }

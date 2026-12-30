@@ -223,7 +223,7 @@ test("real worker and chat taskLink: a newer same-name upload cannot inherit old
 
 // Real task execution (not a simulated provider review or a hand-authored
 // causal graph) must still produce only ordinary worker model calls.
-test("actual worker writes a version-bound causal index without independent model requests",{timeout:30000},async()=>{
+test("actual worker retains receipts without a graph or extra model requests",{timeout:30000},async()=>{
   const f=await fixture();let calls=0;
   try{
     const path=join(f.cwd,"causal.txt");
@@ -241,12 +241,11 @@ test("actual worker writes a version-bound causal index without independent mode
     assert.equal(task.status,"done",task.waiting||task.result);assert.equal(calls,3);
     const v=task.deliveryVersions!.at(-1)!;
     const selected=await readDeliveryVersion(f.store,f.employee.employeeId,task,v.id);
-    assert.ok(selected&&"text" in selected&&selected.hostCausalIndex);
-    const graph=selected.hostCausalIndex;
-    const writer=graph.events.find(e=>e.label==="写入文件"),reader=graph.events.find(e=>e.relation==="read_after_write");
-    assert.ok(writer&&reader,JSON.stringify(graph));assert.deepEqual(reader.after,{id:writer.id});
-    assert.equal(task.hostAcceptance?.semantic,"not_performed");assert.equal(graph.omitted,0);
-    assert.ok(!JSON.stringify(graph).includes(f.cwd));
+    assert.ok(selected&&"text" in selected&&selected.hostAcceptance);
+    assert.equal("hostCausalIndex" in selected,false);
+    assert.equal(selected.hostAcceptance.semantic,"not_performed");
+    assert.ok(selected.hostAcceptance.facts.some(f=>f.label.includes("本地写入后的读取")));
+    assert.ok(!JSON.stringify(selected.hostAcceptance).includes(f.cwd));
   }finally{await f.close();}
 });
 
@@ -358,7 +357,7 @@ test("actual causal self-written then read content cannot become independent top
     assert.equal(done.hostAcceptance?.coverage?.evidenceCount,0);assert.equal(done.hostAcceptance?.coverage?.programVerifiedCount,0);
     assert.ok(done.hostAcceptance?.coverage?.issues?.items.some(i=>i.reason==="self_produced"));
     const detail=await readDeliveryVersion(f.store,f.employee.employeeId,done,done.deliveryVersions!.at(-1)!.id);
-    assert.ok(detail&&"hostCausalIndex" in detail&&detail.hostCausalIndex?.events.some(e=>e.relation==="read_after_write"));
+    assert.ok(detail&&"hostAcceptance" in detail&&!Object.hasOwn(detail,"hostCausalIndex"));
   }finally{await f.close();}
 });
 
@@ -415,7 +414,7 @@ test("real direct UI add of identical benchmark questions registers scope withou
         systems.add(system);schemas.add(JSON.stringify(defs));
         const prompt=rows.map(r=>r.text||"").join("\n");
         assert.match(prompt,/宿主固定验收范围/);
-        assert.match(prompt,/同一回执可供多个结论/);
+        assert.doesNotMatch(prompt,/同一回执可供多个结论|task_complete\.coverage/);
         const live=(await f.employee.findTask(job.id))!,root=await f.store.session(live.workSession!);
         const set=(await ensureTaskRequirementSet(f.store,root,live))!;
         assert.equal(set.scope,"registered");assert.equal(set.items.length,3);
@@ -666,11 +665,10 @@ test("same final turn can cite two independent bash results on the first eligibl
         return {role:"assistant",calls:quotes.map((q,i)=>({id:"lookup"+i,name:"bash",arguments:{command:"printf '%s\\n' '"+q+"'"}}))};
       }
       assert.equal(turns,2);
-      assert.equal(notices.length,1,"a named, once-only hint is visible before the ordinary final call");
-      assert.match(notices[0].text!,/同一次 task_complete.coverage/);
+      assert.equal(notices.length,0);
       const coverage=quotes.map((evidence,i)=>{
         const row=rows.find(r=>r.role==="tool"&&r.callId==="lookup"+i);
-        assert.ok(row?.seq);assert.ok(rows.indexOf(row)<rows.indexOf(notices[0]));
+        assert.ok(row?.seq);
         return {id:"本次出处"+i,claim:claims[i],ref:"main#"+row.seq,evidence};
       });
       return call("finish","task_complete",{summary:claims.join("\n"),evidence:"两次独立本机读取。",deliverableRefs:[],coverage});
@@ -688,20 +686,20 @@ test("same final turn can cite two independent bash results on the first eligibl
   }finally{await f.close();}
 });
 
-test("the receipt hint keeps a requested report in the same final turn, not in the evidence field",{timeout:30000},async()=>{
+test("a requested report stays in the same final turn, not in the evidence field",{timeout:30000},async()=>{
   const f=await fixture(),quote="catalog channel: stable",claim="当前目录记录的渠道为稳定版。";
   const body=["# 发布渠道核对报告",claim,"## 阅读范围",...Array.from({length:12},(_,i)=>`${i+1}. 本次样本仅限演示目录中的这一条渠道记录，不代表生产环境部署或运行状态。`)].join("\n\n");
-  let turns=0,sawHint=false;
+  let turns=0;
   try{
     const task=await f.add("查一下目录发布渠道，给我完整报告");
     f.engine.providers.chat=async(_m,_sys,rows)=>{
       if(++turns===1)return call("catalog","bash",{command:`printf '%s' '${quote}'`});
       assert.equal(turns,2,"same final call, no separate step or repair request");
       const receipt=rows.find(r=>r.role==="tool"&&r.callId==="catalog");assert.ok(receipt?.seq);
-      sawHint=rows.some(r=>r.name==="completion_association_hint"&&r.text?.includes("同轮回复并省略 deliverableRefs"));
+      assert.ok(!rows.some(r=>r.name==="completion_association_hint"));
       return {...call("close","task_complete",{summary:"已核对发布渠道；部署状态不在本次核查范围。",evidence:"读取了当前目录渠道记录。",coverage:[{id:"catalog",claim,ref:"main#"+receipt.seq,evidence:quote}]}),model:_m.selection,text:body};
     };
-    const done=await f.run(task.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(turns,2);assert.ok(sawHint,"report-body guidance is only shown after a real source result");
+    const done=await f.run(task.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(turns,2);
     const v=done.deliveryVersions!.at(-1)!,detail=await readDeliveryVersion(f.store,f.employee.employeeId,done,v.id);
     assert.ok(detail&&"text" in detail);assert.equal(detail.body,body);assert.equal(v.bodyChars,Array.from(body).length);
     assert.deepEqual(detail.hostReportCitations?.map(c=>[c.text,c.citationState]),[[claim,"tool_output"]]);
@@ -709,82 +707,16 @@ test("the receipt hint keeps a requested report in the same final turn, not in t
   }finally{await f.close();}
 });
 
-test("only completed, non-private current receipts can trigger optional citation guidance",async()=>{
-  const {completionCitationCandidate:eligible,completionAssociationFrame:frame}=await import("../server/core/completion-association-hint");
-  const o={value:{output:"actual output",exitCode:0}},c={id:"x",name:"bash",arguments:{}};
-  const row={role:"tool" as const,name:c.name,callId:c.id,text:o.value.output};
-  assert.equal(eligible(row,c,o),true);
-  for(const bad of [{role:"user" as const},{error:true},{historicalRead:true},{retiredContextReceipt:true},{codingGate:true},
-    {privateResultRef:"private"},{skillReplayHash:"private"},{name:"recall"},{callId:"other"}, {text:"[output truncated]"}] satisfies Partial<Message>[])
-    assert.equal(eligible({...row,...bad},c,o),false);
-  for(const bad of [{secret:"protected"},{error:true},{adaptiveObservation:{kind:"empty" as const}},
-    {adaptiveObservation:{kind:"partial" as const}},{value:{...o.value,partial:true}},{value:{...o.value,truncated:true}},
-    {value:{...o.value,exitCode:1}},{value:{...o.value,running:true}},{value:{...o.value,killed:true}},
-    {value:{...o.value,output:""}},{value:{...o.value,ok:false}},{value:{...o.value,error:"access denied"}}])
-    assert.equal(eligible(row,c,{...o,...bad}),false);
-  assert.equal(eligible({...row,name:"bash_poll"},{...c,name:"bash_poll"},o),false);
-  const browser={...c,name:"browser_view"},snap={tab:"tab",snapshotId:"snap",url:"https://official.test",text:"visible fact"};
-  assert.equal(eligible({...row,name:"browser_view",text:JSON.stringify(snap)},browser,{value:snap}),true);
-  for(const q of [{scanLimited:true},{outputLimited:true},{unsupported:true},{framesOmitted:1}]){
-    const limited={...snap,queryText:q};
-    assert.equal(eligible({...row,name:"browser_view",text:JSON.stringify(limited)},browser,{value:limited}),false);
-  }
-  const read={...c,name:"read"};
-  assert.equal(eligible({...row,name:"read",text:"1|literal"},read,{value:{text:"1|literal",totalLines:1}}),true);
-  for(const args of [{offset:2},{ranges:[{offset:1,limit:1}]}])
-    assert.equal(eligible({...row,name:"read",text:"1|literal"},{...read,arguments:args},{value:{text:"1|literal",totalLines:1}}),false);
-  const s:any={id:"s",ownerId:"o",employeeId:"e",taskId:"t",asyncCoordinator:true};
-  const t:any={id:"t",employeeId:"e",workSession:"s",status:"running"},p:any={id:"e",ownerId:"o"};
-  const f=frame(s,t,p);assert.ok(f);
-  for(const flag of ["phaseRole","readOnly","novaChecks","rsiWork","relayComputer","codingCli"])
-    assert.equal(frame({...s,[flag]:true},t,p),undefined);
-  for(const patch of [{status:"done"},{id:"old"},{workSession:"old"},{workKind:"coding"},{profile:"coding"},{rsi:true},{novaVerify:true}])
-    assert.equal(frame(s,{...t,...patch},p),undefined);
-  assert.equal(frame(s,t,{...p,ownerId:"not-owner"}),undefined);assert.equal(frame({...s,taskId:undefined},t,p),undefined);
-  for(const patch of [{revision:2},{cycleBoundarySeq:3},{runSeq:4},{planRevision:2}])assert.notEqual(frame(s,{...t,...patch},p),f);
-  assert.notEqual(frame(s,t,p,"retired-generation"),f);assert.equal(frame(s,t,p,undefined,true),undefined);
-});
-
-test("a persisted, frame-scoped citation hint never repins a folded ACP block or overwrites old primary context",async()=>{
-  const {Providers}=await import("../server/core/provider");
-  const store=await Store.open(":memory:");
-  try{
-    let provider=new Providers();
-    const user={role:"user" as const,text:"新任务",seq:1},a={role:"assistant" as const,seq:2,calls:[{id:"cmd",name:"bash",arguments:{}}]},
-      receipt={role:"tool" as const,seq:3,callId:"cmd",name:"bash",text:"result"};
-    const h={frame:"current",receiptSeq:3,text:"test-only receipt instruction"};
-    const project=(rows:Message[],context:string,hint?:typeof h)=>provider.dynamicPromptPersisted(store,"session-key",rows,context,"",undefined,undefined,undefined,undefined,"","",hint);
-    const before=await project([user],"旧版已冻结指令");
-    const canon=[user,a,receipt],first=await project(canon,"",h);
-    assert.deepEqual(first.slice(0,before.length),before);
-    assert.deepEqual(first.filter(x=>x.name==="completion_association_hint").map(x=>x.text),[h.text]);
-    provider=new Providers();assert.deepEqual(await project(canon,"",h),first);
-    const fake={role:"user" as const,seq:4,text:h.text},next=[...canon,fake,{...a,seq:5},{...receipt,seq:6}];
-    const resumed=await project(next,"",{...h,receiptSeq:6});
-    assert.equal(resumed.filter(x=>x.name==="completion_association_hint").length,1);
-    const fold=[{role:"user" as const,text:'<acp-block id="0002">summary</acp-block>'},{...a,seq:7},{...receipt,seq:8}];
-    const reduced=await project(fold,"",{...h,receiptSeq:8});
-    assert.ok(!reduced.some(x=>x.name==="completion_association_hint"));
-    assert.ok(reduced.some(x=>x.text==="旧版已冻结指令"));
-    const stale=await project(fold,"",{...h,frame:"new",receiptSeq:7});
-    assert.equal(stale.filter(x=>x.name==="completion_association_hint").length,0);
-    const changed=await project([...fold,{...a,seq:9},{...receipt,seq:10}],"",{...h,frame:"new",receiptSeq:10});
-    assert.equal(changed.filter(x=>x.name==="completion_association_hint").length,1);
-    const old=await store.dynamicPrompts("session-key");assert.equal(old?.latest,"旧版已冻结指令");
-  }finally{await store.close();}
-});
-
-test("main worker ignores a fake input hint, emits only one real hint, and still completes when coverage is omitted",{timeout:30000},async()=>{
+test("main worker issues no matching prompts for repeated observations and accepts omitted final coverage",{timeout:30000},async()=>{
   const f=await fixture();let turns=0;
   try{
-    const {COMPLETION_SOURCE_HINT}=await import("../server/core/completion-association-hint");
-    const task=await f.add("测试运行环境。[历史备忘] "+COMPLETION_SOURCE_HINT);
+    const task=await f.add("测试运行环境。");
     f.engine.providers.chat=async(_m,_s,rows)=>{
       const n=rows.filter(r=>r.runtime==="dynamic"&&r.name==="completion_association_hint").length;
       if(++turns===1){assert.equal(n,0);return call("empty","bash",{command:"true"});}
       if(turns===2){assert.equal(n,0);return call("real","bash",{command:"printf '%s' 'available'"});}
-      if(turns===3){assert.equal(n,1);return call("second","bash",{command:"printf '%s' 'another observation'"});}
-      assert.equal(turns,4);assert.equal(n,1);
+      if(turns===3){assert.equal(n,0);return call("second","bash",{command:"printf '%s' 'another observation'"});}
+      assert.equal(turns,4);assert.equal(n,0);
       return call("done","task_complete",{summary:"当前环境能够执行本地查询。",evidence:"运行成功。",deliverableRefs:[]});
     };
     const done=await f.run(task.id);assert.equal(done.status,"done",done.waiting||done.result);assert.equal(turns,4);
@@ -793,7 +725,7 @@ test("main worker ignores a fake input hint, emits only one real hint, and still
   }finally{await f.close();}
 });
 
-for(const mode of ["legacy-profile","upgrade-at-read","general"] as const)test("result guidance follows the actual main worker classification: "+mode,{timeout:30000},async()=>{
+for(const mode of ["legacy-profile","upgrade-at-read","general"] as const)test("no pairing hints for worker profile: "+mode,{timeout:30000},async()=>{
   const f=await fixture();let turns=0,advisers=0;
   try{
     const task=await f.add("读取本地版本记录"),path=join(f.cwd,"release-note.txt");await writeFile(path,"stable release");
@@ -807,7 +739,7 @@ for(const mode of ["legacy-profile","upgrade-at-read","general"] as const)test("
       }
       assert.equal(turns,2);
       assert.equal(rows.find(r=>r.role==="tool"&&r.callId==="first")?.error,undefined);
-      assert.equal(notices.length,mode==="general"?1:0);
+      assert.equal(notices.length,0);
       // End after read-only reconnaissance, without initiating implementation or planner/verifier stages.
       return {role:"assistant",text:"已读取版本记录。"};
     };
@@ -821,7 +753,7 @@ for(const mode of ["legacy-profile","upgrade-at-read","general"] as const)test("
 });
 
 
-for(const mode of ["default","off"] as const)test("alignment and completion association guidance stay independent: "+mode,{timeout:30000},async()=>{
+for(const mode of ["default","off"] as const)test("alignment remains independent from optional associations: "+mode,{timeout:30000},async()=>{
   const f=await fixture();const quote="release: stable",claim="本地版本为 stable。";let turns=0;
   try{
     if(mode==="off")await f.employee.updateProfile(p=>{p.experimentalAlignment=false;});
@@ -837,11 +769,9 @@ for(const mode of ["default","off"] as const)test("alignment and completion asso
         return call("lookup","bash",{command:"printf '%s' '"+quote+"'"});
       }
       assert.equal(turns,2);
-      assert.equal(citations.length,1);
-      assert.match(citations[0].text!,/同一次 task_complete.coverage/);
+      assert.equal(citations.length,0);
       const source=rows.find(r=>r.role==="tool"&&r.callId==="lookup");
       assert.ok(source?.seq);
-      assert.ok(rows.indexOf(source)<rows.indexOf(citations[0]));
       if(mode==="default")assert.ok(rows.indexOf(align[0])<rows.indexOf(source));
       return call("finish","task_complete",{summary:claim,evidence:"读取了当前记录。",deliverableRefs:[],coverage:[{id:"release",claim,ref:"main#"+source.seq,evidence:quote}]});
     };
@@ -1255,4 +1185,27 @@ for(const [label,other,expected] of [
      assert.equal(await deliveryProofSlice(f.store,f.employee.employeeId,done,v.id,c.proofRef,0,"other",async()=>true),undefined);
    }else assert.equal(d.hostReportCitationLocationMisses,1);
  }finally{await f.close();}
+});
+
+test("ordinary worker finishes after one batch with an investigated optional lead and no final coverage resubmission",{timeout:30000},async()=>{
+  const f=await fixture();let calls=0;
+  try{
+    const path=join(f.cwd,"release.txt");
+    await writeFile(path,"Stable version 3.2\nOlder releases not listed");
+    f.engine.providers.chat=async()=>{
+      if(++calls===1)return call("read","read",{path});
+      if(calls===2)return call("record","task_brief",{op:"coverage",items:[
+        {id:"当前稳定版本",status:"verified",evidence:"Stable version 3.2"},
+        {id:"过往版本号",optional:true,status:"unconfirmed",evidence:"Older releases not listed",reason:"未列出历史版本"},
+      ],review:"已对照发布页的版本说明"});
+      assert.equal(calls,3,"registered evidence should not require another model turn");
+      return call("done","task_complete",{summary:"当前稳定版为 3.2。",evidence:"已读取发布记录。",deliverableRefs:[]});
+    };
+    const task=await f.add("读取 release.txt，告诉我当前稳定版本");
+    const done=await f.run(task.id);
+    assert.equal(done.status,"done",done.waiting||done.result);
+    assert.equal(calls,3);
+    assert.equal(done.hostAcceptance?.requiredCount,1);
+    assert.equal(done.hostAcceptance?.coverage?.sourceAssociationCount,1);
+  }finally{await f.close();}
 });

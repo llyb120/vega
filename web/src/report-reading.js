@@ -31,18 +31,17 @@ export function reportReadingModel(version,id) {
   const body=version?.text,s=version?.hostAcceptance;
   if(!id||version?.id!==id||typeof body!=="string"||body.length>524288||!s?.digest||s.semantic!=="not_performed"||s.factsVersion!==1)return;
   const display=hostCoverageDisplay(s), issues=hostDeliveryIssues(s,version.hostCoverageIssues);
-  // No operation graph supplied: this model only uses actual published result relations.
-  const results=hostProofDisplay(display,issues,undefined,version.hostRequirementSources,version.hostRequirementClaims,version.hostRequirementAssertions).results;
+  const results=hostProofDisplay(display,issues,version.hostRequirementSources,version.hostRequirementClaims,version.hostRequirementAssertions).results;
   const rows=results.groups.flatMap(g=>g.items).filter(r=>r.claim);
   {
     for(const c of (Array.isArray(version.hostReportCitations)?version.hostReportCitations:[]).slice(0,48)){
       if(!c||!/^r-[a-f0-9]{64}$/.test(c.claimId)||!proofRef(c.proofRef)||!reportCitationSourceAllowed(s,c.proofRef,c.supplementary===true)||!isReportStatementSurface(c.surface)||!["native_observation","tool_output"].includes(c.citationState))continue;
-      rows.push({key:c.claimId,claim:c.text,surface:c.surface,raw:c.raw,linked:true,ref:{...c,reportCitation:true},quote:c.evidenceText,premises:[]});
+      rows.push({key:c.claimId,claim:c.text,surface:c.surface,raw:c.raw,linked:true,ref:{...c,reportCitation:true},quote:c.evidenceText});
     }
   }
   if(reportCitationScopeAllowed(s,true))for(const g of (Array.isArray(version.hostReportCitationGaps)?version.hostReportCitationGaps:[]).slice(0,64)){
     if(!validReportCitationGap(g))continue;
-    rows.push({key:g.claimId,claim:g.text,surface:g.surface,raw:g.raw,linked:false,premises:[],unverified:g.reason});
+    rows.push({key:g.claimId,claim:g.text,surface:g.surface,raw:g.raw,linked:false,unverified:g.reason});
   }
   if(!rows.length)return;
   const units=plainReportStatementUnits(body,{legacyListItems:true}), entries=[],keys=new Map(),places=new Map();
@@ -67,7 +66,7 @@ export function reportReadingModel(version,id) {
   for(const e of clean){
     const r=e.row, ref=r.ref;
     if(ref?.issue?.reason==="invalidated"){e.invalid=true;continue;}
-    if(!r.linked||!proofRef(ref?.proofRef)||!Object.hasOwn(grades,ref.citationState)||r.basedOn?.length)continue;
+    if(!r.linked||!proofRef(ref?.proofRef)||!Object.hasOwn(grades,ref.citationState))continue;
     // A receipt can contain multiple excerpts and even different evidence grades.
     // Number the exact published binding, not the underlying transport record.
     const identity=JSON.stringify([ref.proofRef,ref.reportCitation?"report":ref.claimId?"assertion":"requirement",
@@ -81,16 +80,13 @@ export function reportReadingModel(version,id) {
         "可核对引文出处，不代表整句判断已获独立验证。"};
   }
   for(const e of clean){
-    const row=e.row,prem=row.premises||[];
+    const row=e.row;
     if(row.unverified){
-      items.push({start:e.start,text:e.text,surface:e.surface,...(e.raw&&{raw:e.raw}),bases:[],unverified:row.unverified,claimId:row.key,gap:reportCitationGapLabels[row.unverified]});continue;
+      items.push({start:e.start,text:e.text,surface:e.surface,...(e.raw&&{raw:e.raw}),unverified:row.unverified,claimId:row.key,gap:reportCitationGapLabels[row.unverified]});continue;
     }
-    const bases=prem.map(r=>keys.get(r.key));
-    const derived=!e.note&&bases.length>0&&bases.every(p=>p?.note&&!p.row.stale&&!p.invalid)&&new Set(bases).size===bases.length;
-    const gap=!e.note&&!derived&&(!row.linked||row.basedOn?.length||e.invalid);
-    if(!e.note&&!derived&&!gap)continue;
+    if(!e.note&&row.linked&&!e.invalid)continue;
     items.push({start:e.start,text:e.text,surface:e.surface,...(e.raw&&{raw:e.raw}),note:e.note,
-      bases:derived?bases.map(p=>({text:p.text,note:p.note})):[],gap:gap?(e.invalid?"先前依据已失效，不能证明当前结果。":row.basedOn?.length?"推断所需的前提未全部对应到本版原文。":"本版没有这句话可核对的直接依据。"):undefined});
+      gap:e.note?undefined:e.invalid?"先前依据已失效，不能证明当前结果。":"本版没有这句话可核对的直接依据。"});
   }
   return items.length?{body,items,...(rich&&{richUnits:rich})}:undefined;
 }
@@ -112,13 +108,9 @@ export function readingView(model,text) {
     if(i.unverified){
       unverified.push({claimId:i.claimId,text:i.text,surface:i.surface,...(i.raw&&{raw:i.raw}),reason:i.unverified});continue;
     }
-    // Include a derivation only if all premises are verifiable in this same frozen version;
-    // they need not all be in this particular excerpt.
     const idx=items.length;items.push(i);
-    const numbers=i.note?[i.note.n]:i.bases.map(p=>p.note.n);
-    marks.set(at,{idx,...(isRich&&{surface:i.surface}),numbers:[...new Set(numbers)],kind:i.note?"source":i.bases.length?"inference":"gap"});
+    marks.set(at,{idx,...(isRich&&{surface:i.surface}),numbers:i.note?[i.note.n]:[],kind:i.note?"source":"gap"});
     if(i.note&&!sources.has(i.note.n))sources.set(i.note.n,source(i.note,idx,i.text,i.surface));
-    for(const b of i.bases)if(!sources.has(b.note.n))sources.set(b.note.n,source(b.note,idx,b.text));
   }
   return items.length||unverified.length?{items,marks,sources:[...sources.values()].sort((a,b)=>a.n-b.n),...(unverified.length&&{unverified})}:undefined;
 }
