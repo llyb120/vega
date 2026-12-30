@@ -2666,6 +2666,33 @@ export class Employee {
     return !!plan&&!rsiPaused(plan)&&currentRsiPlan(plan,task,profile.ownerId,profile.instruction)&&
       await this.rsiOriginAllowed(plan,profile.ownerId);
   }
+  /** A worker restarted in the middle of authorized work may mistake an
+   * interrupted transcript for a report. Give it one bounded reconciliation
+   * turn, not an approval, a new grant, a new session, or a reset gap budget. */
+  private async continueInterruptedRsiGap(s:EmployeeState,t:Task) {
+    const rsi=t.rsi,recovery=t.recovery;
+    if(rsi?.kind!=="work"||!t.workSession||recovery?.kind!=="restart"||!recovery.restartAttempts||recovery.exhausted||recovery.waitClient||
+      t.status!=="running"||s.sleeping||!s.rsiEnabled||!s.ownerId||t.group||t.schedule||t.scheduleTemplateId||t.novaVerify||t.side==="computer"||t.profile==="computer"||
+      t.settlePreferred||t.supplementPending||t.pendingActionApproval||t.pendingGitDivergence||t.pendingDeliveryReview||t.reviewHold||t.partialOfferVersion||t.partialDelivery||t.approvedPartial||t.deliveryObjection||
+      t.backgroundWait||Object.keys(t.blockedActions||{}).length||activeBlockingGate(t)||
+      t.plan?.some((step:PlanStep)=>step.status==="failed"||step.status==="blocked"||step.gate&&!PLAN_SETTLED.has(step.status))||
+      (rsi.watch&&rsi.watch.status!=="passed"))return false;
+    const scope=partialDigest([rsi.planId,t.workSession,t.revision||0,t.cycleBoundarySeq||0]);
+    if(rsi.restartGapScope===scope)return false;
+    const plan=s.tasks.find(p=>p.id===rsi.planId);
+    if(!plan||rsiPaused(plan)||!currentRsiPlan(plan,t,s.ownerId,s.instruction)||
+      !await this.activeSchedulerOwner(s.ownerId)||!await this.rsiOriginAllowed(plan,s.ownerId)||
+      this.isStoppingTask(t.id)||this.isStoppingTask(plan.id)||this.stopping||this.root?.stopping)return false;
+    rsi.restartGapScope=scope;
+    t.status="queued";t.nextCheckAt=Date.now();
+    const reason="服务中断后原工作尚未通过核验；保留原稿和真实失败/未确认的回执，在原会话核对实际工作区与历史结果后，只继续原授权内仍可独立完成的工作。不得自动重放结果不明的外部操作，不得覆盖失败或把缺口当作交付；确需用户决定时提问。";
+    t.queueReason="中断后核验尚未完成，已排队续做原事项。";
+    // Preserve the host restart kind/storm counter and the existing gap count.
+    // A repeated identical rejection in that next turn still pauses normally.
+    recovery.reason=clip(`${recovery.reason||"服务中断"}\n${reason}`,2000);
+    this.note(s,t,"progress","系统",t.queueReason);
+    return true;
+  }
   /** Read current persistent authority, including for a phase tool of the original session.
    * Already-dispatched external actions are not replayed or claimed to have been undone. */
   async assertRsiDispatch(taskId: string, rootSession: string, ownerId?: string, grant?: string) {
@@ -6486,12 +6513,14 @@ export class Employee {
                     const count=(previous?.count||0)+1;
                     t.reviewFailures={scope:failureScope,count,repeats:count-1};
                     // Persist the exact draft without a provisional approval.
-                    // Repeated identical host gaps pause; they never trigger a
-                    // model audit, auto-accept, or an external operation replay.
-                    // The original stays available in task detail; automatic repairs never publish it.
+                    // A real interrupted RSI work turn may reconcile once on
+                    // its still-valid original grant; identical gaps otherwise
+                    // pause without a model audit, acceptance or replay.
                     if(count<3&&!lengthIssue)return false;
-                    this.clearRecovery(t);await this.discardUnverifiedDraft(t);delete t.interimDelivery;delete t.replyRepair;
                     const quiet=shareable&&!t.schedule&&!t.scheduleTemplateId&&!t.partialDelivery&&!lengthIssue;
+                    if(quiet&&!proposedPartial&&!verdict.citationRepair&&verdict.receiptScopeCurrent&&verdict.hostProof?.acceptance.kind==="host_gaps"&&
+                      await this.continueInterruptedRsiGap(s,t))return "continue-restart" as const;
+                    this.clearRecovery(t);await this.discardUnverifiedDraft(t);delete t.interimDelivery;delete t.replyRepair;
                     t.status=quiet?"review_paused":"waiting";t.nextCheckAt=0;
                     t.waiting=(lengthIssue?"回复超过字数限制，原稿保留。":"宿主检查仍有缺口，原稿保留，尚未交付。")+"\n"+verdict.missing.slice(0,12).join("；");
                     t.reviewHold={...(reportSource&&{reportSource}),session:t.workSession,revision:t.revision||0,refs:cited.refs,repair:true,
@@ -6504,18 +6533,19 @@ export class Employee {
                     return true;
                   });
                   if(paused===undefined)return {value:{ok:false,code:"delivery_evidence_missing",next:"当前任务或证据已变化，请核对最新要求。"}};
+                  const continuingRestart=paused==="continue-restart",stopped=paused===true||continuingRestart;
                   if(lengthIssue){
                     const target=replyTarget(lengthIssue.limit);
-                    return {stop:paused,value:{ok:false,code:"delivery_reply_too_long",replyLength:lengthIssue,missing:verdict.missing,
+                    return {stop:stopped,value:{ok:false,code:"delivery_reply_too_long",replyLength:lengthIssue,missing:verdict.missing,
                       next:"仅重新提交 task_complete，含限制合计至少删减 "+(lengthIssue.count-target)+" 字，目标 "+target+" 字；保留事实、数字、限制与原始回执，不重做。"}};
                   }
                   // Route the existing, fenced gate finding. Never rerun the gate to generate a hint.
                   const issue = current.adaptiveQueryV2 && verdict.hostProof?.coverageIssues?.items[0];
-                  return {stop:paused,...(!paused && issue && {adaptiveObservation:{kind:"proof_gap" as const,reason:issue.reason}}),
+                  return {stop:stopped,...(!stopped && issue && {adaptiveObservation:{kind:"proof_gap" as const,reason:issue.reason}}),
                     value:{ok:false,code:"delivery_evidence_missing",missing:verdict.missing,
-                    ...(!paused&&verdict.citationRepair&&{citationRepair:verdict.citationRepair}),
-                    ...(!paused&&verdict.citationCandidates?.length&&{citationCandidates:verdict.citationCandidates}),
-                    next:paused?"宿主核查已暂停，原稿未交付。不要重放已完成的工具。":verdict.citationRepair
+                    ...(!stopped&&verdict.citationRepair&&{citationRepair:verdict.citationRepair}),
+                    ...(!stopped&&verdict.citationCandidates?.length&&{citationCandidates:verdict.citationCandidates}),
+                    next:continuingRestart?"宿主核验仍未通过、原稿未交付，已安排原会话一次恢复核查。先核对现场与原始回执，不重放结果不明的操作。":stopped?"宿主核查已暂停，原稿未交付。不要重放已完成的工具。":verdict.citationRepair
                       ?"本轮宿主发现的硬缺口仅为引用编号错误。citationRepair.invalid 标明具体编号（report 指正文、附件或限制）；existingPairs 仅展示本次已有严格原文配对的部分核查项编号、回执及类型；不自动推断其与错误编号的对应关系，不是其他结论的替代证据，也不判断当前状态或语义真值。先按原文纠正错误引用，保留已有事实、正文及真实 claim/ref/evidence；若已有回执足以完成，仅重新提交 task_complete，不重派专家、不重复浏览。确有未证明事项须如实说明，不能凭候选造证。"
                       :"先依据原始回执修正缺口；确实缺失时只补授权范围内的最小核查，不重复写入或派单。"+(verdict.citationCandidates?.length?" 可查核原始回执候选见 citationCandidates；先核对内容，不能当作替代证据。":"")}};
                 }
