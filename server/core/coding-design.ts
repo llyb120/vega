@@ -122,6 +122,55 @@ function plainLine(line:string) {
   const t=line.trim().replace(/^(?:[-*+]|\d+[.)、])\s*/,"").replace(/^\*+|\*+$/g,"").trim();
   return /^[（(].*[）)]$/.test(t)?t.slice(1,-1).trim():t;
 }
+// An explicit not-applicable declaration is explanatory, not a historical
+// object check. A reason must consist entirely of affirmative evidence that
+// no historical object was selected, or a description of dynamic delivery
+// SHA/ref reporting. Arbitrary (possibly contradictory) parenthesized prose
+// never turns a real historical check into an inapplicable one.
+const producedRef = "(?:`[a-z0-9._/-]+`|[a-z0-9][a-z0-9._/-]*|(?:功能|主|目标|工作|开发|实验|交付|当前)分支)";
+const recordedDeliverySha = new RegExp(
+  `^(?:本帧|本次|此次|当前)(?:自身|本身|新)?产生的\\s*(?:SHA|(?:${producedRef})(?:\\s*\\/\\s*${producedRef})*\\s*(?:合并|新)?提交)\\s*(?:仅|只)(?:作为|用作|用于)\\s*(?:交付(?:正文|报告)?(?:记录|说明)|交付(?:正文|报告)(?:中|里)(?:记录|列出)的(?:完整\\s*(?:40|64)\\s*位\\s*)?(?:提交\\s*)?SHA)$`,"i");
+const refObservation = "`(?:git\\s+)?(?:rev-parse|rev-list|show-ref|merge-base)(?:\\s+[-\\w./]+)*`";
+const dynamicRefProof = new RegExp(
+  `^由(?:上面|上述|前面|前述)\\s*${refObservation}(?:[、与和及]\\s*${refObservation})*\\s*(?:等\\s*)?ref\\s*(?:等式与格式校验|等式校验|格式校验)(?:判真伪|验证|核实|判定)$`,"i");
+const noHistoricalReason:RegExp[]=[
+  /^(?:(?:本帧|本次|此次|当前)(?:任务)?\s*)?(?:用户\s*)?(?:未|没有|并未)(?:明确)?指定(?:任何)?(?:(?:需(?:要)?|要|待)(?:核验|验收|验证)的)?历史(?:提交(?:对象)?|对象)(?:（完整\s*SHA）|\(完整\s*SHA\))?$/i,
+  /^(?:(?:本帧|本次|此次|当前)(?:任务)?\s*)?(?:无需|不需要|不)(?:核验|验收|验证|核对)(?:用户指定的?)?历史(?:提交(?:对象)?|对象)$/,
+  /^(?:(?:本帧|本次|此次|当前)(?:任务)?\s*)?(?:无|没有|不存在|无需|不需要)(?:任何)?(?:用户(?:明确)?指定的?)?(?:(?:需(?:要)?|待)(?:核验|验收|验证)的)?历史(?:提交(?:对象)?|对象)$/,
+  /^(?:(?:本帧|本次|此次|当前)(?:任务)?\s*)?不涉及(?:对)?历史(?:提交(?:对象)?|对象)(?:的)?(?:核验|验收|验证)?$/,
+  /^(?:(?:本帧|本次|此次|当前)(?:任务)?\s*)?(?:仅|只)?(?:新(?:建|增)?|常规)(?:工作流|工作|功能|项目|开发任务|开发|实现)$/,
+  /^(?:当前|本帧|本次)\s*(?:ref|HEAD|SHA|提交\s*SHA)\s*(?:为|是)?动态(?:解析|生成|获取|确定)?$/i,
+  /^不(?:作为|列为|计入)(?:对)?历史(?:提交(?:对象)?|对象)(?:的)?(?:核验|验收|验证)(?:项|条件|依据|对象)$/,
+  /^不(?:引入|使用|指定|要求)(?:任何)?(?:字面|固定|硬编码)?历史\s*SHA\s*(?:常量)?\s*(?:作为|当作)(?:通过条件|验收(?:项|条件|标准|对象))$/i,
+  /^no (?:specific |user-specified )?(?:historic(?:al)? )?(?:commit(?: object)?) (?:was |is )?(?:specified|requested|required)(?: for (?:verification|acceptance))?$/i,
+  /^no historic(?:al)? (?:commit(?: object)?|object)(?: to (?:verify|check|review))?$/i,
+  /^no user-specified historical (?:commit|object)$/i,
+  /^(?:only )?new (?:work|implementation|workflow)$/i,
+  recordedDeliverySha,dynamicRefProof,
+];
+function notApplicable(text:string) {
+  const t=text.trim().replace(/[。.!！]$/,"").trim().replace(/^\*+|\*+$/g,"").trim().replace(/[。.!！]$/,"").trim();
+  const status=/^(?:不适用|N\/A|not applicable)(?:\s*(?:（((?:[^（）\r\n]|（[^（）\r\n]*）)+)）|\(((?:[^()\r\n]|\([^()\r\n]*\))+)\)))?$/i.exec(t);
+  if(!status)return false;
+  const reason=status[1]??status[2]??"";
+  if(!reason)return true;
+  // Literal commit IDs must still follow the original artifact contract;
+  // a status label cannot silently discard one, even in a mixed sentence.
+  if(/\b[a-f0-9]{7,64}\b/i.test(reason))return false;
+  const clauses=reason.split(/[，,；;。.!！…]+/u).map(c=>c.trim()).filter(Boolean);
+  return !!clauses.length&&clauses.every(c=>noHistoricalReason.some(pattern=>pattern.test(c)));
+}
+function startsNotApplicable(text:string) {
+  return /^(?:\*+\s*)?(?:不适用|N\/A|not applicable)(?=$|[\s（(。.!！?？*：:,，;；—-])/i.test(text.trim());
+}
+function planCheck(line:string) {
+  const check=explicitCheck.exec(line);
+  if(check)return check;
+  // Recognize numbered N/A-shaped submission lines as statuses, including
+  // ambiguous mixed statuses, but leave ordinary numbered checks unchanged.
+  const numbered=explicitCheck.exec(line.replace(/^([ \t]*)\d{1,9}[.)、][ \t]+/,"$1"));
+  return numbered?.[1]==="提交"&&startsNotApplicable(numbered[2])?numbered:null;
+}
 // A real top-level refusal or explicit grounding gap is not a design,
 // even if the same answer attaches a future test command. Distinguish
 // hypothetical/local risk statements and legitimate constraints from a
@@ -137,9 +186,9 @@ function blocksImplementation(line:string) {
 }
 function useful(line:string) {
   const t=plainLine(line);
-  return !!t&&!placeholder.test(t)&&!blocksImplementation(t)&&
+  return !!t&&!placeholder.test(t)&&!notApplicable(t)&&!blocksImplementation(t)&&
     !/^(?:#{1,6}\s|(?:示例|样例|引用|模板|例子)[：:]|<|[-*_]{3,}$)/.test(t)&&
-    !explicitCheck.test(line);
+    !planCheck(line);
 }
 // Accept a standalone title after ordinary introductory prose. Keep the
 // preamble as context, never as the implementation body or an audit check.
@@ -195,12 +244,16 @@ function textPlan(text: string, revision: number, confirmed=false): ParsedPlanne
       blocksImplementation(r.text)))
     throw new PlannerFormatError("规划器仍有前置条件缺口或拒绝，尚无可实施方案");
 
-  const checkRows=rows.map((r,i)=>({r,i,match:r.visible&&!r.example?explicitCheck.exec(r.text):null}))
+  const declaredChecks=rows.map((r,i)=>({r,i,match:r.visible&&!r.example?planCheck(r.text):null}))
     .filter(x=>x.match&&(planAt<0||x.i>planAt));
+  // Filter before testing plan completeness: a bare disclaimer may neither
+  // demand a historical SHA nor substitute for real observable acceptance.
+  const checkRows=declaredChecks.filter(({match})=>!(match?.[1]==="提交"&&notApplicable(match[2])));
+  const acceptanceRequired=structured||declaredChecks.length!==checkRows.length;
   const inlineAcceptance=(r:PlanLine)=>r.visible&&!r.example&&!r.level&&
     /^\s*(?:[-*+]\s+)?(?:\*\*)?(?:验收标准|验收条件|验收方式|可观察验收|acceptance criteria)(?:\*\*)?\s*[：:](?:\*\*)?\s*(.*)$/i.exec(r.text);
   const substantive=(from:number,to:number)=>rows.slice(from,to).some(r=>
-    r.visible&&!r.example&&!r.level&&(!structured||!inlineAcceptance(r))&&useful(r.text));
+    r.visible&&!r.example&&!r.level&&(!acceptanceRequired||!inlineAcceptance(r))&&useful(r.text));
   if(planAt<0){
     // Compatibility for the earlier unlabeled-prose confirmation protocol:
     // a real independent check and actual prose, no fake section headings,
@@ -212,7 +265,7 @@ function textPlan(text: string, revision: number, confirmed=false): ParsedPlanne
   }else{
     const boundary=headings.find(({r,i})=>i>planAt&&(r.level!<=planLevel||acceptanceHeading.test(r.title||"")))?.i??rows.length;
     if(!useful(inline)&&!substantive(planAt+1,boundary))throw new PlannerFormatError("实现方案缺少有效正文");
-    if(structured){
+    if(acceptanceRequired){
       const acceptance=headings.filter(({r,i})=>i>planAt&&!r.example&&acceptanceHeading.test(r.title||""));
       const hasAcceptance=acceptance.some(({r,i})=>substantive(i+1,headings.find(x=>x.i>i&&x.r.level!<=r.level!)?.i??rows.length));
       const inlineCheck=rows.slice(planAt+1).some(r=>{
@@ -229,7 +282,9 @@ function textPlan(text: string, revision: number, confirmed=false): ParsedPlanne
     if(!check)continue;
     const basis=check[1]==="命令"?"verification":check[1]==="浏览器"?"browser":"artifact";
     const acceptance=field(check[2],check[1]+"验收");
-    if(placeholder.test(acceptance))throw new PlannerFormatError(check[1]+"验收缺少有效内容");
+    if(basis==="artifact"&&startsNotApplicable(acceptance))
+      throw new PlannerFormatError("提交验收的不适用理由不明确；如需核验历史对象，请去掉不适用并提供完整提交 SHA");
+    if(placeholder.test(acceptance)||notApplicable(acceptance))throw new PlannerFormatError(check[1]+"验收缺少有效内容");
     const commits=basis==="artifact"?acceptance.match(/\b(?:[a-f0-9]{40}|[a-f0-9]{64})\b/ig):[undefined];
     if(!commits)throw new PlannerFormatError("历史对象验收只接受完整提交 SHA");
     checkIndices.add(i);

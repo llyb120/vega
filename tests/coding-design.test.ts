@@ -181,6 +181,79 @@ test("conversational reviews retain the full explanation and require an unambigu
   assert.throws(()=>parsePlannerOutput('{"approach":"not complete"',1));
 });
 
+test("explicitly inapplicable submission checks never create a historical criterion or satisfy acceptance",()=>{
+  const ordinary="## 背景\n已核对现有工作流（背景短 SHA abc1234）。\n## 实现方案\n新增工作流并复用现有入口。\n## 验收标准\n- 空输入时返回空数组。";
+  const firstTitle="实现方案\n复用现有入口。\n## 验收标准\n- 入口返回 7。";
+  const notes=[
+    "提交验收：不适用",
+    "- **提交验收：** 不适用（用户未指定需核验的历史提交对象；本帧产生的 SHA 只作为交付正文记录）",
+    "- **提交验收**：**不适用（新建工作流，不核验历史对象）**。",
+    "提交验收: N/A (No historical commit was requested).",
+    "提交验收：不适用（没有历史提交）",
+    "提交验收：不适用（无历史对象）",
+    "提交验收：不适用（本次不涉及历史提交）",
+    "提交验收: N/A (No historical commit to verify)",
+    "1. **提交验收：** 不适用（用户未指定历史对象（完整 SHA））",
+    "2) 提交验收：不适用（仅新增工作流）",
+    "提交验收：不适用（用户未指定需核验的历史提交对象；本帧产生的 SHA 只作为交付正文记录，不作为对历史对象的核验项）。",
+    "提交验收：不适用（本帧用户未指定需要核验的历史提交对象；本帧自身产生的 master / 功能分支 / `rsi` 合并提交只作为交付正文里记录的完整 40 位 SHA，由上面 `git rev-parse`、`rev-list --parents` 等 ref 等式与格式校验判真伪，不引入任何字面历史 SHA 常量作为通过条件）。",
+
+  ];
+  for(const note of notes){
+    for(const raw of [ordinary,firstTitle]){
+      const p=parsePlannerOutput(raw+"\n命令验收：git rev-parse HEAD 后执行 node --test\n"+note,1);
+      assert(p.kind==="design");
+      assert.deepEqual(p.design.criteria.map(c=>c.basis),["implementation","verification"]);
+      assert.equal(p.design.criteria[1].acceptance,"git rev-parse HEAD 后执行 node --test");
+      assert(!p.design.criteria.some(c=>c.commit));
+      const bodyOnly=parsePlannerOutput(raw+"\n"+note,1);
+      assert(bodyOnly.kind==="design");assert.deepEqual(bodyOnly.design.criteria.map(c=>c.basis),["implementation"]);
+    }
+    for(const raw of [
+      "## 背景\n已核对\n## 实现方案\n新增工作流。\n## 验收标准",
+      "实现方案\n新增工作流。\n## 验收标准",
+      "说明如下。\n## 实现方案\n新增工作流。",
+      "新增工作流并复用现有入口。",
+    ]){
+      assert.throws(()=>parsePlannerOutput(raw+"\n"+note,1),/验收标准/);
+      assert.throws(()=>parsePlannerOutput("采用上份方案",1,raw+"\n"+note),/验收标准|完整方案/);
+    }
+  }
+  // A genuine requested historical object retains its full SHA and exact type.
+  for(const commit of ["a1".repeat(20),"b2".repeat(32)]){
+    const p=parsePlannerOutput(ordinary+"\n提交验收：核验用户指定历史提交 "+commit,1);
+    assert(p.kind==="design");assert.equal(p.design.criteria[1].basis,"artifact");assert.equal(p.design.criteria[1].commit,commit);
+    const jsonPlan=parseDesign(JSON.stringify({approach:"保留原 JSON 协议",criteria:[{decision:"核验历史对象",acceptance:"核对提交",basis:"artifact",commit}]}),1);
+    assert.equal(jsonPlan.criteria[0].commit,commit);
+  }
+  for(const raw of ["提交验收：核验用户指定历史提交 abc1234","提交验收：不适用？仍须核验历史提交 abc1234","提交验收：不适用（新工作流）仍需核验 abc1234","提交验收：不适用（仍须核验历史提交 abc1234）"]){
+    assert.throws(()=>parsePlannerOutput(ordinary+"\n"+notes[0]+"\n"+raw,1),/完整提交 SHA/);
+  }
+  assert.throws(()=>parseDesign(JSON.stringify({approach:"新增工作流",criteria:[{decision:"提交验收",acceptance:"不适用",basis:"artifact"}]}),1),/完整提交 SHA/);
+  const legacy="新增工作流并复用现有入口。\n命令验收：运行路由测试\n"+notes[1];
+  assert.throws(()=>parsePlannerOutput(legacy,1),/原规划器确认/);
+  const confirmed=parsePlannerOutput("采用上份方案",1,legacy);
+  assert(confirmed.kind==="design");assert.deepEqual(confirmed.design.criteria.map(c=>c.basis),["implementation","verification"]);
+});
+
+for(const [index,explanation] of [
+  "但需要对历史提交 {sha} 做验收",
+  "但仍需核验用户已指定的历史提交 {sha}",
+  "验收历史提交 {sha}",
+  "acceptance requires checking historic commit {sha}",
+  "用户未指定需核验的历史提交对象；but check historic commit {sha}",
+  "用户未指定需核验的历史提交对象；仍需检查 {sha}",
+].entries()){
+  for(const sha of ["abc1234","a1".repeat(20),"b2".repeat(32)]) test("contradictory submission disclaimer retains explicit history check "+index+" sha length "+sha.length,()=>{
+    const plan="实现方案\n新增工作流。\n## 验收标准\n入口返回 7。";
+    const note=index===3 ? "N/A ("+explanation.replace("{sha}",sha)+")" : "不适用（"+explanation.replace("{sha}",sha)+"）";
+    // An ambiguous mixed status must explicitly fail formatting; a full
+    // literal SHA cannot disappear through the gate as a discarded artifact.
+    // Ordinary unambiguous historical checks are covered above (40 and 64).
+    assert.throws(()=>parsePlannerOutput(plan+"\n提交验收："+note,1),/完整提交 SHA/);
+  });
+}
+
 test("protocol errors preserve real criteria and categories without echoing arbitrary model output", async()=>{
   const d=parseDesign(JSON.stringify({approach:"A",criteria:[{decision:"one",acceptance:"mechanism"},{decision:"two",acceptance:"run check",basis:"verification"}]}),1);
   const e:DesignEvidence={revision:"a",proofs:[]};
