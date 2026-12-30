@@ -34,7 +34,7 @@ await t.test("real RSI current question is actionable, answered/late notices can
  assert(exactActivity.records.some((r:any)=>r.task===x.work.id&&r.status==="waiting"),"exact activity supplies the native task fallback when the question is not indexed");
  await f.req(x.base+"/control",{id:x.work.id,action:"answer",text:"继续原工作",expectedPrompt:assistPromptKey(late)});
  assert.equal((await employee.findTask(x.work.id))?.status,"queued");
- assert((await employee.toChat(dialog,undefined,{role:"assistant",text:"**需要你处理**\n\n"+late.waiting,delivery:true,decisionSeq:late.attentionSeq,taskNoticeId:notice,tasks:[{id:late.id,title:late.title||late.text,status:"waiting"}]},true)));
+ assert((await employee.publishCurrentAttentionNotice(dialog,undefined,{role:"assistant",text:"**需要你处理**\n\n"+late.waiting,delivery:true,decisionSeq:late.attentionSeq,taskNoticeId:notice,tasks:[{id:late.id,title:late.title||late.text,status:"waiting"}]},true)));
  assert.equal(await f.store.clientMessage(dialog,"$task-notice",notice),undefined,"old waiting callback must not post a newly misleading request after a genuine owner answer");
  const plain=await f.store.append(dialog,{role:"assistant",text:"**需要你处理**\n\n普通建议，不是任务决策。",topicTaskId:x.work.id});
  assert(plain.seq);assert.deepEqual((await f.req(path+"&current=1")).cards,[],"plain prose cannot revive answered work or confer approval authority");
@@ -67,7 +67,7 @@ await t.test("actual H3 same-status question replacement: reject stale A, publis
  const old=await set("合成A问题，尚未发布"),oldNotice=taskNoticeId(worker.employeeId,old,"waiting");
  const current=await set("合成B问题，现在真正等待用户"),newNotice=taskNoticeId(worker.employeeId,current,"waiting");
  assert.equal(current.status,"waiting");assert.notEqual(oldNotice,newNotice);assert.notEqual(old.attentionSeq,current.attentionSeq);
- const deliver=async(task:typeof old,notice:string)=>worker.toChat(dialog,undefined,{role:"assistant",delivery:true,text:"**需要你处理**\n\n"+task.waiting,decisionSeq:task.attentionSeq,taskNoticeId:notice,tasks:[{id:task.id,title:task.title||task.text,status:"waiting"}]},true);
+ const deliver=async(task:typeof old,notice:string)=>worker.publishCurrentAttentionNotice(dialog,undefined,{role:"assistant",delivery:true,text:"**需要你处理**\n\n"+task.waiting,decisionSeq:task.attentionSeq,taskNoticeId:notice,tasks:[{id:task.id,title:task.title||task.text,status:"waiting"}]},true);
  assert(await deliver(old,oldNotice));
  assert.equal(await f.store.clientMessage(dialog,"$task-notice",oldNotice),undefined,"same waiting status must NOT bless the old superseded question");
  assert(await deliver(current,newNotice));const real=await f.store.clientMessage(dialog,"$task-notice",newNotice);

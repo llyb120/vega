@@ -3329,28 +3329,24 @@ export class Employee {
    * Shared BOTs publish progress to the creator, and conclusions and questions to current members.
    * Unmigrated groups and personal BOTs retain their original delivery paths.
    */
-  async toChat(chatSession: string | undefined, group: Task["group"] | undefined, message: Message, wake: boolean, onSaved?:(row:Message,recipient:string)=>Promise<void>): Promise<boolean> {
+  /** Publish an authoritative, current host question (not a generic chat
+   * notice). Validate and publish within the same writer; a late callback
+   * must not make an already answered/replaced request look newly pending. */
+  async publishCurrentAttentionNotice(chatSession: string | undefined, group: Task["group"] | undefined, message: Message, wake: boolean): Promise<boolean> {
+    if(group)return this.toChat(chatSession,group,message,wake);
     const ref=message.tasks?.length===1?message.tasks[0]:undefined;
-    // A worker may finish its round, then spend time resolving a quote or
-    // recipients while the owner already answers/resumes that request. Do
-    // not publish a fresh "需要你处理" notice for the now-older state. Keep
-    // notices previously delivered in conversation history; never infer a
-    // human decision from free-form model text. The check and publication
-    // share the actual writer, including the shared-reader alert path.
-    if(!group&&message.role==="assistant"&&message.delivery&&message.taskNoticeId&&ref&&
-      (ref.status==="waiting"||ref.status==="approval")){
-      const kind=ref.status==="waiting"?"waiting":"approval";
-      return this.store.transaction(async()=>{
-        const row=await this.store.employeeTask(ref.id),task=row?.employee===this.employeeId?row.task as Task:undefined;
-        if(!task||task.group||task.status!==kind||message.topicTaskId&&message.topicTaskId!==task.id||
-          message.taskNoticeId!==taskNoticeId(this.employeeId,task,kind)||
-          kind==="waiting"&&message.decisionSeq!==undefined&&message.decisionSeq!==task.attentionSeq)return true;
-        return this.deliverChatNotice(chatSession,group,message,wake,onSaved);
-      });
-    }
-    return this.deliverChatNotice(chatSession,group,message,wake,onSaved);
+    if(message.role!=="assistant"||!message.delivery||!message.taskNoticeId||!ref||
+       (ref.status!=="waiting"&&ref.status!=="approval"))return true;
+    const kind=ref.status;
+    return this.store.transaction(async()=>{
+      const row=await this.store.employeeTask(ref.id),task=row?.employee===this.employeeId?row.task as Task:undefined;
+      if(!task||task.group||task.status!==kind||message.topicTaskId&&message.topicTaskId!==task.id||
+        message.taskNoticeId!==taskNoticeId(this.employeeId,task,kind)||
+        kind==="waiting"&&message.decisionSeq!==undefined&&message.decisionSeq!==task.attentionSeq)return true;
+      return this.toChat(chatSession,group,message,wake);
+    });
   }
-  private async deliverChatNotice(chatSession: string | undefined, group: Task["group"] | undefined, message: Message, wake: boolean, onSaved?:(row:Message,recipient:string)=>Promise<void>): Promise<boolean> {
+  async toChat(chatSession: string | undefined, group: Task["group"] | undefined, message: Message, wake: boolean, onSaved?:(row:Message,recipient:string)=>Promise<void>): Promise<boolean> {
     const id = message.topicTaskId || (message.tasks?.length === 1 ? message.tasks[0].id : undefined);
     const row = id && await this.store.employeeTask(id);
     if (!group) {
@@ -5318,7 +5314,7 @@ export class Employee {
           conclusion: "failed",
           tasks: [{ id: task.id, title: task.title || task.text.slice(0, 80), status: task.status }],
         };
-        posted = await this.toChat(state.chatSession, task.group, message, true);
+        posted = await this.publishCurrentAttentionNotice(state.chatSession, task.group, message, true);
       }
       if (!posted) {
         this.runtime.taskEvent?.(this.employeeId, {
@@ -13936,7 +13932,9 @@ export class Employee {
         // In a group, a result or a question goes back to whoever asked (see Groups.post).
         posted = delivered
           ? await this.publishFinalDeliveryToChat(postProfile.chatSession, task, message, true)
-          : await this.toChat(postProfile.chatSession, task.group, message, true);
+          : !adviserFailure && (task.status==="waiting"||task.status==="approval")
+            ? await this.publishCurrentAttentionNotice(postProfile.chatSession,task.group,message,true)
+            : await this.toChat(postProfile.chatSession, task.group, message, true);
       }
       if (!posted && task && conclusion) {
         const fallbackBody = delivered

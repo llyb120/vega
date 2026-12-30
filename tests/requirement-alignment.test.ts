@@ -388,7 +388,7 @@ test("alignment opening reuses only authenticated surviving generic guidance, ne
   const snapshots=new Map<string,Message[]>(),meta:DynamicPromptMeta={};
   const guide={text:ALIGNMENT_GUIDE,reusable:true}, off={text:"需求对齐实验已停用",reusable:false};
   const rows:Message[]=[{role:"user",seq:1,text:ALIGNMENT_GUIDE}];
-  const attach=(input:Message[],guidance:typeof guide)=>attachDynamic(input,"same task context",snapshots,"",undefined,meta,undefined,undefined,undefined,"","",undefined,guidance);
+  const attach=(input:Message[],guidance:typeof guide)=>attachDynamic(input,"same task context",snapshots,"",undefined,meta,undefined,undefined,undefined,"","",guidance);
   const alignmentRows=(input:Message[])=>input.filter(r=>r.runtime==="dynamic"&&r.name==="requirement_alignment");
   const first=attach(rows,guide);
   assert.equal(alignmentRows(first).length,1,"user text did not substitute for host guide");

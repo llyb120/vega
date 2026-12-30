@@ -1,3 +1,4 @@
+import {taskNoticeId} from "../server/core/task-notice-id";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -416,7 +417,12 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
   assert.equal(await count(al.session.id, "仅创建人"), 1);
   assert.equal(await count(myChat, "仅创建人"), 0);
   assert.equal(await count(bo.session.id, "仅创建人"), 0);
-  const ask = () => employee.toChat(myChat, undefined, { role: "assistant", text: "需要协助", delivery: true, taskNoticeId: "assist",
+  // Exercise a real current host waiting notice (rather than a running
+  // task with a made-up question identifier) through the actual publisher.
+  await employee.updateTask(task.id,t=>{t.status="waiting";t.waiting="需要协助";});
+  const awaiting=(await employee.findTask(task.id))!;
+  const ask = () => employee.publishCurrentAttentionNotice(myChat, undefined, { role: "assistant", text: "需要协助", delivery: true,
+    taskNoticeId: taskNoticeId(employee.employeeId,awaiting,"waiting"), decisionSeq:awaiting.attentionSeq,
     tasks: [{ ...topics[0], status: "waiting" }], quote: { seq: 1, text: "私聊内容", role: "user" } }, false);
   await ask(); await ask();
   assert.equal(await count(al.session.id, "需要协助"), 1);
@@ -1430,17 +1436,17 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     assert.ok(!JSON.stringify(publicDetail.hostRequirementSources).includes("ORIGINAL_FIXTURE_ONE"));
     const issues=publicDetail.hostCoverageIssues;
     assert.equal(issues.total,1);assert.equal(issues.items[0].reason,"ambiguous_result");
-    const graph=publicDetail.hostCausalIndex;
-    assert.equal(graph?.events.length,1);assert.equal(graph.events[0].proofRef,first.ref);
-    assert.ok(!JSON.stringify(graph).includes("ORIGINAL_FIXTURE_ONE")&&!JSON.stringify(graph).includes(rootSession.id));
-    const newer=await get(versionPath(second.id));assert.notEqual(newer.hostCausalIndex.events[0].id,graph.events[0].id);
+    assert.equal(publicDetail.hostCausalIndex,undefined);
+    assert.ok(!JSON.stringify(publicDetail.hostAcceptance).includes(rootSession.id));
+    const newer=await get(versionPath(second.id));
+    assert.notEqual(newer.hostAcceptance.digest,publicDetail.hostAcceptance.digest);
     assert.deepEqual(newer.hostRequirementAssertions?.items.map((x:any)=>[x.text,x.proofRef]),[["Synthetic report.",second.ref],["No semantic review.",second.ref]]);
     assert(!JSON.stringify(newer.hostRequirementAssertions).includes("ORIGINAL_FIXTURE_TWO"));assert.equal(publicDetail.hostRequirementAssertions,undefined);
-    assert.deepEqual((await get(versionPath(first.id))).hostCausalIndex,graph);
-    headers=aliceHeaders;assert.deepEqual((await get(versionPath(first.id))).hostCausalIndex,graph);
-    headers=bobHeaders;assert.deepEqual((await get(versionPath(first.id))).hostCausalIndex,graph);
+    assert.deepEqual((await get(versionPath(first.id))).hostAcceptance,publicDetail.hostAcceptance);
+    headers=aliceHeaders;assert.deepEqual((await get(versionPath(first.id))).hostAcceptance,publicDetail.hostAcceptance);
+    headers=bobHeaders;assert.deepEqual((await get(versionPath(first.id))).hostAcceptance,publicDetail.hostAcceptance);
     await get(page(first.id,first.ref),404);
-    headers=await login("observer");const readOnlyDetail=await get(versionPath(first.id));assert.deepEqual(readOnlyDetail.hostCausalIndex,graph);assert.deepEqual(readOnlyDetail.hostCoverageIssues,issues);assert.deepEqual(readOnlyDetail.hostRequirementSources,publicDetail.hostRequirementSources);assert.deepEqual(readOnlyDetail.hostRequirementClaims,publicDetail.hostRequirementClaims);
+    headers=await login("observer");const readOnlyDetail=await get(versionPath(first.id));assert.deepEqual(readOnlyDetail.hostAcceptance,publicDetail.hostAcceptance);assert.deepEqual(readOnlyDetail.hostCoverageIssues,issues);assert.deepEqual(readOnlyDetail.hostRequirementSources,publicDetail.hostRequirementSources);assert.deepEqual(readOnlyDetail.hostRequirementClaims,publicDetail.hostRequirementClaims);
     assert.deepEqual((await get(versionPath(second.id))).hostRequirementAssertions,newer.hostRequirementAssertions);
     await get(page(second.id,second.ref),404);
     await get(page(first.id,first.ref),404);

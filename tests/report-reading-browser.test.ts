@@ -5,7 +5,7 @@ import {join,resolve} from 'node:path';
 import {createServer} from 'vite';
 import vue from '@vitejs/plugin-vue';
 import {browserFixtureResult} from './browser-fixture-result';
-test('real report history: accessible claim footnotes, two premises, denied evidence, preserved raw, mobile width', {skip:process.env.VEGA_TEST_CHROME!=='1',timeout:150000},async()=>{
+test('real report history: accessible claim footnotes, unlinked conclusions, denied evidence, preserved raw, mobile width', {skip:process.env.VEGA_TEST_CHROME!=='1',timeout:150000},async()=>{
  const root=process.cwd();await mkdir(join(root,'.tmp'),{recursive:true}); const dir=await mkdtemp(join(root,'.tmp','report-reading-'));
  const server=await createServer({configFile:false,root,plugins:[vue()],server:{host:'127.0.0.1',port:0,watch:null},logLevel:'error'});
  try{

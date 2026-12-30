@@ -5,7 +5,7 @@ const props = defineProps({ item:Object, scope:String, reader:Object });
 const key = computed(() => props.scope + ":" + props.item.key);
 const selected = computed(() => props.reader.key === key.value && props.reader.ref === props.item.ref?.proofRef);
 function read(more) {
-  props.reader.read(props.item.ref, more, "result", key.value);
+  props.reader.read(props.item.ref, more, key.value);
 }
 </script>
 

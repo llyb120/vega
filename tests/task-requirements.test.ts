@@ -1225,8 +1225,7 @@ test("multi-fragment publication keeps #202 late-native ordering, per-source non
   assert.equal(fragments?.[1].evidenceText,nativeQuote);
 });
 
-test("real delivery gate freezes explicit premises for single claims and assertions only in their exact version",async t=>{
-  const {projectHostReportStatements}=await import("../server/core/host-proof");
+test("delivery keeps direct sources and leaves unsupported claims unlinked",async t=>{
   const {saveDeliveryVersion,readDeliveryVersion,deliveryProofSlice}=await import("../server/core/delivery-versions");
   const f=await fixture(t,"要查清：\n1. 月付价格与适用范围\n2. 年付价格\n3. 年付节省金额");
   const [monthlyItem,annualItem,savingItem]=(await ensureTaskRequirementSet(f.store,f.root,f.task))!.items;
@@ -1243,21 +1242,13 @@ test("real delivery gate freezes explicit premises for single claims and asserti
     const checked=await gate.check(f.task,rows,{body:text,summary:text,evidence:"已读取两条价格记录。",waived:[],files:[],coverage});
     assert("hostChecked" in checked);assert(checked.hostProof);return checked.hostProof;
   };
-  const basedOn=[monthly.claim,annual.claim];
-  const old=await check([monthly,annual,saving,delta]);
-  const proof=await check([monthly,annual,{...saving,basedOn},{...delta,basedOn:[monthly.claim]}]);
-  assert.deepEqual(proof.acceptance.coverage,old.acceptance.coverage);
-  assert.deepEqual(proof.acceptance.facts,old.acceptance.facts);
-  assert.deepEqual(proof.sources,old.sources);
-  assert.equal(await f.store.lastSeq(f.root.id),rows.at(-1)!.seq);
-  assert.equal(old.requirementPremises,undefined);assert.equal(proof.requirementPremises?.length,2);
-  assert(!JSON.stringify(proof.requirementPremises).includes("元"));
-  assert(!JSON.stringify(proof.requirementPremises).includes("main#"));
+  const proof=await check([monthly,annual,saving,delta]);
+  assert.ok(!Object.hasOwn(proof,"requirementPremises"));
   const publish=async(p:typeof proof)=>{
     const saved=await saveDeliveryVersion(f.store,"default",f.task,body,"host_checked",undefined,body,undefined,false,undefined,undefined,undefined,p);
     assert(saved);await f.save();return saved.version;
   };
-  const v1=await publish(old),v2=await publish(proof);
+  const v2=await publish(proof);
   const detail=await readDeliveryVersion(f.store,"default",f.task,v2.id);
   assert(detail&&"hostRequirementClaims" in detail);
   const annualClaim=detail.hostRequirementClaims!.find(c=>c.text===annual.claim)!;
@@ -1265,26 +1256,11 @@ test("real delivery gate freezes explicit premises for single claims and asserti
   const monthlyAssertion=detail.hostRequirementAssertions!.items.find(c=>c.text===monthly.claim)!;
   const deltaAssertion=detail.hostRequirementAssertions!.items.find(c=>c.text===delta.claim)!;
   assert.equal(savingClaim.citationState,"unlinked");assert.equal(deltaAssertion.citationState,"unlinked");
-  const m={factId:monthlyAssertion.factId,claimId:monthlyAssertion.claimId};
-  assert.deepEqual(savingClaim.basedOn,[m,{factId:annualClaim.factId}]);assert.deepEqual(deltaAssertion.basedOn,[m]);
-  assert.equal(JSON.stringify(await readDeliveryVersion(f.store,"default",f.task,v1.id)).includes("basedOn"),false);
-  assert.equal(JSON.stringify(f.task.deliveryVersions).includes("basedOn"),false);
+  assert.equal(annualClaim.citationState,"native_observation");
+  assert.ok(!JSON.stringify(detail).includes("basedOn"));
+  const m={factId:monthlyAssertion.factId};
   assert.equal(await deliveryProofSlice(f.store,"default",f.task,v2.id,monthlyAssertion.proofRef!,0,"outsider",async()=>false),undefined);
   assert.equal(await deliveryProofSlice(f.store,"default",f.task,v2.id,m.factId,0,"alice",async()=>true),undefined);
-  const hidden=projectHostReportStatements(proof,body,"```txt\n"+body);
-  assert(!JSON.stringify(hidden).includes("basedOn"));
-  const altered=structuredClone(proof);altered.requirementPremises![0]!.premises[0]!.factId="forged";
-  assert(!validHostProofSummary(altered));
-  const hiddenSource=new Redactor();hiddenSource.add(qa);
-  for(const p of [
-    await check([monthly,annual,{...saving,basedOn:[monthly.claim,"未提交的前提。"]},delta]),
-    await check([monthly,annual,{...saving,basedOn:[saving.claim]},delta]),
-    await check([{...monthly,basedOn:[saving.claim]},annual,{...saving,basedOn},delta]),
-    await check([monthly,annual,{...annual,ref:monthly.ref,evidence:monthly.evidence},{...saving,basedOn},delta]),
-    await check([monthly,annual,{...saving,basedOn},delta],body+"\n"+annual.claim),
-    await check([monthly,{...annual,ref:"main#99999"},{...saving,basedOn},delta]),
-    await check([monthly,annual,{...saving,basedOn},delta],body,hiddenSource),
-  ])assert.equal(p.requirementPremises,undefined);
 });
 
 test("unknown-scope report-only citations are version-bound and cannot create facts, grants or fallback from invalid IDs",async t=>{
@@ -1306,7 +1282,7 @@ test("unknown-scope report-only citations are version-bound and cannot create fa
   assert.equal(project({...current.p,reportCitations:[]},body),undefined);
   for(const links of [[{...good,id:"R-old"}],[{...good,id:"registered-obsolete"}],[{...good,requirementQuote:"未出现在派单里的句子"}],
     [{...good,claim:undefined}],[{...good,evidence:"not recorded"}],[{...good,ref:"main#99999"}],[{...good,ref:"other#"+row.seq}],
-    [{...good,basedOn:["未登记的前提"]}],[good,{...good,evidence:"conflicting pair"}],[{...good,outcome:"unconfirmed"}]]){
+    [good,{...good,evidence:"conflicting pair"}],[{...good,outcome:"unconfirmed"}]]){
     assert.equal((await build(links)).shown,undefined,JSON.stringify(links));
   }
   for(const full of [claim+"\n"+claim,claim+"\n\n"+claim.replace("stable","st**ab**le"),"不是："+claim,"<!-- "+claim+" -->","正文开头 "+claim+" 结尾","| ["+claim+"](https://example.test) |"]){
@@ -1495,4 +1471,53 @@ test("new rich registered claims and independent assertions preserve the existin
   assert(!readingView(reportReadingModel(ambiguousDetail,ambiguousDetail.id),duplicated)?.items.length);
   assert.deepEqual(scalar.acceptance.coverage,(await check([{...coverage[1],claim:undefined}],plainBody)).acceptance.coverage);
 
+});
+
+test("delivery reuses registered coverage and only tolerates investigated optional leads in ordinary research",async t=>{
+  const f=await fixture(t);
+  const current="Current edition: stable.",history="No details about old versions.";
+  await f.append(f.root,current);
+  const extra=await f.append(f.root,history);
+  await mainCoverage(f.store,f.root,f.task,{items:[
+    {id:"当前发布版本",status:"verified",evidence:current},
+    {id:"历史发布记录",status:"unconfirmed",optional:true,evidence:history,reason:"公开记录没有历史版本"},
+  ],review:"对照了发布页和历史记录页"});
+  const {rows}=await f.source();
+  const gate=new HostDeliveryGate(f.store,f.root,new AbortController().signal,new Redactor());
+  const delivery={body:"当前为稳定版。",summary:"当前为稳定版。",evidence:"已读取发布记录。",waived:[],files:[]};
+  const done=await gate.check(f.task,rows,delivery);
+  assert("hostChecked" in done&&done.hostProof,JSON.stringify("missing" in done&&done.missing));
+  assert.equal(done.hostProof.acceptance.requiredCount,1);
+  assert.equal(done.hostProof.acceptance.coverage?.sourceAssociationCount,1);
+
+  const stale=await gate.check(f.task,rows.filter(row=>row.seq!==extra.seq),delivery);
+  assert("missing" in stale&&stale.missing.some(x=>x.includes("历史发布记录 缺少本轮有效的核查回执")));
+  for(const task of [{...f.task,workKind:"coding" as const},{...f.task,profile:"coding"}]){
+    const coding=await gate.check(task,rows,delivery);
+    assert("missing" in coding&&coding.missing.some(x=>x.includes("历史发布记录")));
+  }
+  await mainCoverage(f.store,f.root,f.task,{items:[{id:"发布时间",status:"pending"}]});
+  const pending=await gate.check(f.task,rows,delivery);
+  assert("missing" in pending);
+  assert.match(pending.missing.join(),/发布时间/);
+  assert.doesNotMatch(pending.missing.join(),/历史发布记录/);
+});
+
+test("unconfirmed leads cannot bypass a registered topic by alias or relax a closed checklist",async t=>{
+  for(const closed of [false,true]){
+    const f=await fixture(t,"要查清：\n1. 城市公交的班次间隔\n2. 公园开放时间和费用");
+    if(closed)await f.capture(list(2));
+    const set=await ensureTaskRequirementSet(f.store,f.root,f.task);
+    assert.equal(set?.scope,closed?"closed":"registered");
+    if(closed)await f.append(f.root,[{id:"item1"},{id:"item2"}]);
+    const evidence="No archived schedule available.";
+    await f.append(f.root,evidence);
+    await mainCoverage(f.store,f.root,f.task,{items:[
+      {id:"补查时刻表",lookup:closed?"旧版时刻表":"城市公交的班次间隔",optional:true,status:"unconfirmed",evidence,reason:"未查到时刻表"},
+    ],review:"已查阅公布的时刻表"});
+    const {rows}=await f.source();
+    const gate=new HostDeliveryGate(f.store,f.root,new AbortController().signal,new Redactor());
+    const result=await gate.check(f.task,rows,{body:"核查记录",summary:"核查记录",evidence:"已查阅公开资料。",files:[],waived:[]});
+    assert("missing" in result&&result.missing.some(x=>x.includes("补查时刻表：未查到时刻表")));
+  }
 });

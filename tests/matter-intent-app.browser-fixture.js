@@ -477,9 +477,20 @@ async function choose(id){
    if(readonly){await wait(()=>entries().length,"authorized read-only matter list");check(!visible(chat())&&!navTab("对话"),"read-only gained private chat");await choose(fixture.sideMatter);await wait(()=>contents().includes("桌面真实产物"),"read-only current authorized publication");check(!panel().querySelector('[aria-label="回复此事项"]'),"read-only gained reply");result.textContent="PASS";return;}
    await wait(()=>input()&&scroll()?.scrollHeight>scroll()?.clientHeight+400&&chat().innerText.includes("真实历史对话"),"real chat and scrollable original messages");
    const original=chat(),composer=input(),scroller=scroll(),head=document.querySelector(".employee-header");
+   const virtualReading=scenario==="desktop-side-panel-virtual";
+   if(virtualReading){
+    for(let n=0; n<8 && scroller.querySelector(".chat-older"); n++){
+     scroller.scrollTop=400;await new Promise(r=>setTimeout(r,100));
+     scroller.scrollTop=0;scroller.dispatchEvent(new Event("scroll"));
+     await new Promise(r=>setTimeout(r,600));
+     await wait(()=>!scroller.querySelector('.chat-older[aria-busy="true"]'),"actual earlier DM history page loaded");
+    }
+    check(!scroller.querySelector(".chat-older")&&scroller.querySelector(".virtual-spacer")&&scroller.querySelectorAll(".chat-row").length<120&&requests.filter(r=>r.query?.includes("before=")&&r.status===200).length>=2,"actual 180 persisted messages paged into virtual viewport (not all mounted)");
+   }
+
    const full=original.getBoundingClientRect().width;
    composer.value=text;composer.dispatchEvent(new Event("input",{bubbles:true}));composer.focus();
-   scroller.scrollTop=Math.round((scroller.scrollHeight-scroller.clientHeight)*.45);await new Promise(r=>setTimeout(r,100));
+   scroller.scrollTop=Math.round((scroller.scrollHeight-scroller.clientHeight)*.45);await new Promise(r=>setTimeout(r,virtualReading?500:100));
    const anchor=()=>[...scroller.querySelectorAll("[data-message-seq]")].find(e=>e.getBoundingClientRect().bottom>scroller.getBoundingClientRect().top+4&&e.getBoundingClientRect().top<scroller.getBoundingClientRect().bottom)?.dataset.messageSeq;
    const originalAnchor=anchor(),savedTop=scroller.scrollTop;check(savedTop>100&&originalAnchor,"actual chat history position");
    let customPanelWidth;
@@ -495,6 +506,10 @@ async function choose(id){
     const available=shell-sep, expected=Math.round(Math.min(Math.max(430,available-420),Math.max(430,available*(Math.sqrt(5)-1)/2)));
     check(Math.abs(actual-expected)<=2&&Math.abs(chatBox.width+actual-available)<=2,"default golden workspace partition must respect actual available width and minima: viewport="+innerWidth+" available="+available+" right="+actual+" expected="+expected+" left="+chatBox.width);
     check([...scroller.querySelectorAll("[data-message-seq]")].some(e=>e.dataset.messageSeq===originalAnchor&&e.getBoundingClientRect().bottom>scroller.getBoundingClientRect().top-40&&e.getBoundingClientRect().top<scroller.getBoundingClientRect().bottom+40),"resizing lost original visible chat history anchor");
+    if(virtualReading){
+     await new Promise(r=>setTimeout(r,300));
+     check([...scroller.querySelectorAll("[data-message-seq]")].some(e=>e.dataset.messageSeq===originalAnchor&&e.getBoundingClientRect().bottom>scroller.getBoundingClientRect().top-40&&e.getBoundingClientRect().top<scroller.getBoundingClientRect().bottom+40),"virtual row anchor lost after actual remeasurement; old="+originalAnchor+", now="+anchor()+", top="+scroller.scrollTop);
+    }
     check(document.activeElement===composer,"opening side view took focus away from unchanged composer");
     check(document.querySelector(".employee-header")===head,"common employee header remounted");
    }else check(!visible(chat()),"mobile should use standalone full-width matter view");
@@ -522,6 +537,10 @@ async function choose(id){
    await wait(()=>artifacts.querySelector(".artifact-detail-panel .artifact-opened")?.innerText.includes("实际产物：在同一事项"),"genuine artifact exact detail pane");
    check(visible(artifacts.querySelector(".artifact-column"))===(artifacts.getBoundingClientRect().width>=760),"artifact list/detail actual width arrangement");
    check(button(artifacts.querySelector(".artifact-opened"),"批注")&&button(artifacts.querySelector(".artifact-opened"),"导出"),"original artifact toolbar lost");
+   if(virtualReading){
+    check(scroller.querySelector(".virtual-spacer")&&anchor(),"virtual history remains live after artifact navigation");
+    result.textContent="PASS";return;
+   }
    if(scenario==="desktop-side-panel-artifacts"){
     check(artifacts.getBoundingClientRect().width<760||artifacts.querySelector(".artifact-column").getBoundingClientRect().right<=artifacts.querySelector(".artifact-detail-panel").getBoundingClientRect().left+1,"wide artifacts directory and independent exact detail not side by side");
     const source=artifacts.querySelector(".artifact-detail-panel").dataset.selectedArtifactKey;

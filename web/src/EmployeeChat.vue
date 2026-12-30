@@ -411,7 +411,7 @@ function measureRenderedRows() {
   }
   if (changed) {
     heightVersion.value++;
-    if (aboveDelta !== 0 && !stick.stickToBottom.value && transcript.value) {
+    if (aboveDelta !== 0 && !stick.stickToBottom.value && transcript.value && !stick.preserveMeasuredAnchor()) {
       adjustingVirtualScroll = true;
       transcript.value.scrollTop += aboveDelta;
       adjustingVirtualScroll = false;
