@@ -869,11 +869,11 @@ test("an unreviewed partial delivery cannot be accepted after recovery budget", 
     assert.equal(current.status, "waiting");
     assert.match(current.waiting, /请选择/);
     assert.match(current.waiting, /remaining/);
-    await assert.rejects(employee.control({ action: "answer", id: job.id, text: "1" }), /尚未独立复核/);
+    await assert.rejects(employee.control({ action: "answer", id: job.id, text: "1" }), /原恢复问题尚未核验|暂无可核对的报告/);
     const pending = employee.task(await employee.state(), job.id);
     assert.equal(pending.status, "waiting");
     assert.equal(pending.recovery?.attempts, 4);
-    assert(!pending.completion);
+    assert(!pending.completion && !pending.approvedPartial && !pending.delivered);
   } finally { employee.close(); await store.close(); }
 });
 

@@ -2,6 +2,7 @@ import {observationHistory,observationContext,observationScope,resolveObservatio
 import {taskNoticeId} from "./task-notice-id";
 import {rsiScopeTurn,scopeMode,cleanScopeHuman,validRsiContext,scopeDecisionKey,RSI_SCOPE_TURN,type ScopeProposal} from "./rsi-scope";
 import { CONTINUE_DRAFT, legacyDraftContinuation } from "./legacy-draft-continuation";
+import { recoveryDecisionScope,recoveryDecisionTask,recoveryAssistBase,recoveryDecision,RECOVERY_REVIEW,RECOVERY_WAIT_SUFFIX } from "./recovery-decision";
 import { advancedSince, clearTurnNudges, LEGACY_ACCEPT, reportRollback, resetFaultStreak, REVIEW_EXISTING, simulatedCall } from "./task-turn-recovery";
 import { explicitLastCommandRepeat, repeatGrant, type ProtocolRepeatGrant } from "./assistant-output-protocol";
 import {checkRoute,commitRoute,type RouteBinding} from "./dm-route-manifest";
@@ -4348,8 +4349,8 @@ export class Employee {
         t.status = "waiting";
         t.nextCheckAt = 0;
         t.settlePreferred = true;
-        t.waiting = `自动恢复已达上限（10 分钟内连续服务中断恢复次数用尽）：${recovery.reason}\n` + unfinishedText(unfinishedSteps(t.plan)) + SETTLE_CHOICE;
-        t.waitingAssist = settleAssist("自动恢复已达上限，请选择处理方式");
+        t.waiting = `自动恢复已达上限（10 分钟内连续服务中断恢复次数用尽）：${recovery.reason}\n` + unfinishedText(unfinishedSteps(t.plan)) + (recoveryDecisionScope(t)?RECOVERY_WAIT_SUFFIX:SETTLE_CHOICE);
+        t.waitingAssist = recoveryDecisionScope(t)?recoveryAssistBase():settleAssist("自动恢复已达上限，请选择处理方式");
         return "waiting";
       }
       t.status = "recovering";
@@ -4374,8 +4375,8 @@ export class Employee {
       t.status = "waiting";
       t.nextCheckAt = 0;
       t.settlePreferred = true;
-      t.waiting = `自动恢复已达上限（${expired ? "距首次中断已超过 30 分钟" : "恢复次数用尽"}）：${recovery.reason}\n` + unfinishedText(unfinishedSteps(t.plan)) + SETTLE_CHOICE;
-      t.waitingAssist = settleAssist("自动恢复已达上限，请选择处理方式");
+      t.waiting = `自动恢复已达上限（${expired ? "距首次中断已超过 30 分钟" : "恢复次数用尽"}）：${recovery.reason}\n` + unfinishedText(unfinishedSteps(t.plan)) + (recoveryDecisionScope(t)?RECOVERY_WAIT_SUFFIX:SETTLE_CHOICE);
+      t.waitingAssist = recoveryDecisionScope(t)?recoveryAssistBase():settleAssist("自动恢复已达上限，请选择处理方式");
       return "waiting";
     }
     t.status = "recovering";
@@ -4519,7 +4520,7 @@ export class Employee {
     const closeout = !frozenDraft && !hold && task.status === "waiting" && task.closeoutDraft?.session === task.workSession &&
       task.closeoutDraft?.revision === (task.revision || 0) ? task.closeoutDraft : undefined;
     const pending = frozenDraft || hold || closeout || (task.status === "approval" && task.partialDelivery) ||
-      (task.status === "waiting" && (task.waitingAssist?.options?.some(opt => opt.partialDelivery) || task.waiting?.includes(SETTLE_CHOICE)));
+      (task.status === "waiting" && (recoveryDecisionTask(task)||task.waitingAssist?.options?.some(opt => opt.partialDelivery) || task.waiting?.includes(SETTLE_CHOICE)));
     if (!pending || !task.workSession) return;
     const session = await this.store.session(task.workSession).catch(() => undefined);
     if (!session || session.taskId !== task.id || session.employeeId !== this.employeeId || session.phaseParent) return;
@@ -9727,7 +9728,18 @@ export class Employee {
             task.answer = prior ? prior + "\n" + decision : decision;
             delete task.reviewReminder;
           };
+          // Free-form supplements/resume must not bypass an exhausted host
+          // question's original requester or saved execution-session association.
+          const recoveryPrincipal=(target:Task)=>!owner.token&&(audit?.source==="ui_control"||audit?.source==="model_chat"&&audit.canStopReview)&&
+            audit.actorId===(target.creatorId||s.ownerId);
+          const boundRecoveryOffer=async(target:Task)=>{
+            assert(recoveryPrincipal(target),"原恢复问题尚未核验或无权回复，请刷新");
+            const offer=await recoveryDecision(this.store,this.employeeId,s.ownerId,target);
+            assert(offer&&offer.actor===audit?.actorId,"原执行会话已变化，无法恢复原任务");
+            return offer;
+          };
           const applySupplementToTask = async (target: Task, rawText: string, standing?: { before: string[]; after: string[] }) => {
+            if(recoveryDecisionTask(target))await boundRecoveryOffer(target);
             assert(target.status !== "done", "已完成并交付的任务不可重新启动；如需基于此交付继续修改或追问，请用 employee_task_create(parentTaskId=..., relation='follow_up') 创建后续链式任务。");
             assert(target.status !== "cancelled", "已取消的任务不可原地恢复；如需重新做，请用 employee_task_create(parentTaskId=..., relation='retry') 在任务链下开分支重做。");
             assert(
@@ -10126,7 +10138,12 @@ export class Employee {
               if (a.expectedPrompt !== undefined) {
                 assert(t.id === a.id && a.expectedPrompt === assistPromptKey(t), "问题已变化，请刷新当前任务");
               }
-              const chosen = a.assistChoice !== undefined ? resolveAssistChoice(t, a.assistChoice) : undefined;
+              const hostRecovery=recoveryDecisionTask(t);
+              const recoveryChoice=hostRecovery&&a.assistChoice!==undefined;
+              const recoveryOffer=hostRecovery?await boundRecoveryOffer(t):undefined;
+              if(recoveryChoice)assert(recoveryOffer&&audit?.source==="ui_control"&&a.expectedPrompt!==undefined,
+                "原恢复问题已变化或无权回复，请刷新");
+              const chosen = a.assistChoice !== undefined ? resolveAssistChoice(recoveryChoice?recoveryOffer!.task:t, a.assistChoice) : undefined;
               const answerText: string = chosen?.text ?? a.text.trim();
               const noticeId = chosen || a.expectedPrompt !== undefined ? taskNoticeId(this.employeeId, t, "waiting") : undefined;
               const question = noticeId ? t.waiting : undefined;
@@ -10236,11 +10253,16 @@ export class Employee {
               // No approval or waiver is inferred. Keep alignment, design, evidence and host checks.
               const oldCloseout = t.status === "waiting" && !decisionPrompt && t.recovery?.exhausted && t.waiting?.endsWith(SETTLE_CHOICE) &&
                 (commandText === "1" || commandText === LEGACY_ACCEPT);
+              const legacyRecoveryReview=hostRecovery&&!chosen&&["1",LEGACY_ACCEPT,RECOVERY_REVIEW].some(value=>value===commandText);
+              const reviewRecovery=!!(legacyRecoveryReview||recoveryChoice&&recoveryOffer&&chosen?.single?.value===RECOVERY_REVIEW);
+              if(reviewRecovery)assert(recoveryOffer?.refs?.length&&recoveryOffer.bodyDigest,"暂无可核对的报告，请补充下一步");
               const retryDraft = !decisionPrompt && t.closeoutDraft && t.closeoutDraft.session === t.workSession &&
                 t.closeoutDraft.revision === (t.revision || 0) && commandText === REVIEW_EXISTING;
-              if ((oldCloseout || retryDraft) && t.workSession && !t.supplementPending &&
+              if ((oldCloseout || retryDraft || reviewRecovery) && t.workSession && !t.supplementPending &&
                   (await this.store.session(t.workSession)).asyncCoordinator) {
                 const draft = await this.partialReport(t);
+                if(reviewRecovery)assert(draft?.text&&draft.refs?.length&&JSON.stringify(draft.refs)===JSON.stringify(recoveryOffer!.refs),
+                  "已有正文已变化或不可核对，请刷新原任务");
                 const refs = draft?.refs?.length ? "已有正文编号 " + JSON.stringify(draft.refs) + "。" : "";
                 t.answer = reviewAnswer(t);
                 delete t.reviewReminder;
@@ -10258,6 +10280,8 @@ export class Employee {
                 chatReply = { text: answerText, taskId: t.id, assistChoice: chosen?.receipt, noticeId, question };
                 break;
               }
+              if(reviewRecovery)throw Error("原执行会话已变化，不能核对已有结果");
+              if(hostRecovery)this.clearRecovery(t);
               clearTurnNudges(t);
               const unfinished = unfinishedSteps(t.plan);
               const choseSettle = commandText === "1" && !!t.waiting?.includes(SETTLE_CHOICE);
