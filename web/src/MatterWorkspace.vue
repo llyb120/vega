@@ -404,6 +404,15 @@ async function load(more=false){
  }catch(e){if(current())showTimelineError(e);}
  finally{if(!dead&&token===generation){busy.value=false;if(refreshPending){refreshPending=false;queueRefresh();}}}
 }
+function refreshRsi(ok,submitted){
+ // The title menu unmounts on success. A rapid reopen must not submit
+ // the token just consumed, even when the timeline refresh is still in flight.
+ if(ok){
+  if(submitted)rsiStatuses.value=rsiStatuses.value.map(s=>s.controls?.token===submitted?{...s,controls:undefined}:s);
+  menu.value=false;
+ }
+ queueRefresh();
+}
 function queueRefresh(){
  if(dead||!props.active||!showingDetail.value||!choice.value)return;
  if(busy.value){refreshPending=true;return;}
@@ -706,7 +715,7 @@ const label=card=>card.kind==="intent"?(card.current?"当前意图":"意图变�
         <div class="matter-heading"><h2 ref="detailHeading" tabindex="-1">{{title||choice.title||'未命名事项'}}</h2><span v-if="!rsiStatuses.length" class="matter-status" :data-state="choice.activity">{{attentionText(choice)||statusLabel(choice)}}</span><RsiMatterStatus v-for="status in rsiStatuses" :key="status.plan" :status="status" label-only/><span v-if="choice.tag" class="item-tag matter-tag">#{{choice.tag}}</span>
         </div>
         <div class="menu-position"><button type="button" class="circle-control" aria-label="事项菜单" :aria-expanded="menu" @click="menu=!menu"><Icon name="more" :size="20"/></button>
-         <div v-if="menu" class="detail-menu"><button type="button" @click="menu=false;list()"><Icon name="refresh" :size="16"/>刷新事项</button><button type="button" @click="menu=false;showExecutions($event)"><Icon name="tasks" :size="16"/>执行记录</button><button type="button" @click="menu=false;showArchive()"><Icon name="archive" :size="16"/>历史原件</button><button type="button" @click="menu=false;emit('open-artifacts',choice)"><Icon name="archive" :size="16"/>查看此事项产物</button><button v-if="choice.attention?.marked" type="button" :disabled="changingAttention" @click="menu=false;removeLegacyPreference()">移除旧个人收藏</button><RsiMatterStatus v-for="status in rsiStatuses" :key="status.plan" :status="status" :employee-id="employeeId" :api="api" :read-only="readOnly" :show-direction="rsiStatuses.length>1" menu-only @refresh="ok=>{if(ok)menu=false;queueRefresh()}"/></div>
+         <div v-if="menu" class="detail-menu"><button type="button" @click="menu=false;list()"><Icon name="refresh" :size="16"/>刷新事项</button><button type="button" @click="menu=false;showExecutions($event)"><Icon name="tasks" :size="16"/>执行记录</button><button type="button" @click="menu=false;showArchive()"><Icon name="archive" :size="16"/>历史原件</button><button type="button" @click="menu=false;emit('open-artifacts',choice)"><Icon name="archive" :size="16"/>查看此事项产物</button><button v-if="choice.attention?.marked" type="button" :disabled="changingAttention" @click="menu=false;removeLegacyPreference()">移除旧个人收藏</button><RsiMatterStatus v-for="status in rsiStatuses" :key="status.plan" :status="status" :employee-id="employeeId" :api="api" :read-only="readOnly" :show-direction="rsiStatuses.length>1" menu-only @refresh="refreshRsi"/></div>
         </div>
         <button v-if="sidePanel&&compact" class="circle-control" type="button" aria-label="关闭右侧工作区" title="收起右侧工作区" @click="emit('close')"><Icon name="close" :size="18"/></button>
        </div>

@@ -1,3 +1,5 @@
+import {observationFrame,sourceProjection,observationHistory,type Observation,type ObservationFrame} from "./rsi-observation";
+import {publicProjectSources} from "./rsi-watch";
 import {rsiScopeTurn} from "./rsi-scope";
 import {bindMatterReply,currentMatterReply,type MatterReplyBinding} from "./matters";
 import {enterRoute,checkRoute,type RouteBinding} from "./dm-route-manifest";
@@ -628,10 +630,58 @@ const RSI_SCAN_TOOLS = new Set([
   "employee_status", "employee_task_inspect", "employee_task_create", "task_ask_user", "rsi_checkpoint",
 ]);
 
+type SourceBytes = (path:string,raw:Uint8Array,endpoint?:ExecutionEndpoint)=>void;
+
 export class Tools {
   dmRoutes?:Map<string,RouteBinding>;
   dmRouteBatchError?:string;
   rsiMode?: "chat" | "scan" | "work";
+  observationV1=false;
+  private observation?:{frame:ObservationFrame;refresh:()=>Promise<ObservationFrame>};
+  observationData="";
+  async readObservation(scan:Task,plan:Task) {
+    const vault=await this.sessionVaultRedactor(true);
+    const safe=(value:unknown)=>[vault,this.engine.redactors.get(this.session.id)].every(g=>
+      !g||JSON.stringify(g.value(value))===JSON.stringify(value));
+    const worker=await this.engine.employeeFor(this.session);
+    const {tasks}=await worker.state({runs:false});
+    const frame=await observationFrame(plan,scan,this.session.id,async(path,record)=>{
+      await this.rsiGuard!();
+      let captured=false;
+      const row=await this.read({path},false,(file,raw,endpoint)=>{
+        record([file,endpoint?.side,endpoint?.clientId,raw]);
+        captured=true;
+      });
+      const slice=row.value;
+      assert(captured&&!row.error&&!slice.truncated&&!slice.hasMore&&typeof slice.text==="string"&&safe(slice),"来源不可用");
+      const content=slice.text.replace(/^\d+\|/gm,"");
+      return path.endsWith(".json")?JSON.parse(content):content;
+    },async(repo,record)=>{
+      // Do not route a private/client-only or proxied request via a public reader.
+      const scope=[plan.text,plan.rsi?.handoff?.context?.scopeText].join("\n");
+      assert(!this.session.localAgent&&!(this.cloud&&ownerDockerEnabled())&&/公开|\bpublic\b/i.test(scope)&&!/代理|proxy|私有|private/i.test(scope)&&
+        !await this.engine.relay.hasRules(this.session.ownerId!),"请在原执行环境核实");
+      await this.rsiGuard!();
+      const items=await publicProjectSources(repo,this.signal,undefined,record);
+      assert(safe(items),"来源不可用");
+      return items;
+    },tasks);
+    await this.rsiGuard!();
+    const sources=sourceProjection(frame,observationHistory(plan,tasks));
+    return {frame,sources};
+  }
+  async prepareObservation(scan:Task,plan:Task) {
+    const {frame,sources}=await this.readObservation(scan,plan);
+    this.observation={frame,refresh:async()=>(await this.readObservation(scan,plan)).frame};
+    this.observationData="本轮来源（不含授权）"+JSON.stringify(sources);
+    return frame;
+  }
+  async submitObservation(input:Observation){
+    const snapshot=this.observation;
+    assert(snapshot&&this.session.taskId,"该核查没有有效来源");
+    const worker=await this.engine.employeeFor(this.session);
+    return worker.commitObservation(this.session.taskId,snapshot.frame,input,snapshot.refresh);
+  }
   rsiProposal?: {seq:number;source:string};
   /** Host check, also inherited by phases without exposing new tools. */
   rsiGuard?: () => Promise<void>;
@@ -1066,6 +1116,7 @@ export class Tools {
   }
   /** Shared rules for the exposed tool families, injected once into the system prompt instead of every description. */
   async rules(model?: Model, mcpRequest = "") {
+    if(this.observationV1&&this.rsiMode==="scan")return "";
     const names = new Set((await this.definitions(model)).map((d) => d.name));
     const ctx = await this.toolContext(), parts: string[] = [];
     this.mcpPrompt = "";
@@ -1162,6 +1213,14 @@ export class Tools {
       .map(([, name]) => name);
   }
   async definitions(_model?: Model): Promise<Tool[]> {
+    if(this.observationV1&&this.rsiMode==="scan")return [schema("observe","提交本轮唯一判断。work 选择一个实际来源和目标，ask 仅提出需要用户决定的问题。",{
+      decision:{...string,enum:["work","idle","wait","ask","unavailable"]},
+      source:{...string,description:"work 或 wait 对应的本轮来源 ref"},
+      reason:{...string,description:"观察到的事实或缺失的依据"},
+      goal:{...string,description:"work 的一个目标"},
+      acceptance:{...string,description:"work 的可验证结果"},
+      question:{...string,description:"ask 时的具体问题"}
+    },["decision","reason"])];
     const isolatedComputer = !!this.session.taskId && this.session.scene === "computer" && !!this.session.relayComputer;
     const bindDesktop = !this.session.appuseFrozen && this.session.localAgent && this.session.localPlatform === "windows" && !this.session.readOnly && !this.activePhaseRole;
     if (this.session.phaseToolsFrozen === undefined || bindDesktop) {
@@ -1205,7 +1264,7 @@ export class Tools {
       !!this.session.localAgent,
       this.session.localPlatform || "",
       offersPhase,
-      this.session.phaseToolsFrozen, this.session.appuseFrozen, this.session.navigationQueryV1, this.rsiMode,
+      this.session.phaseToolsFrozen, this.session.appuseFrozen, this.session.navigationQueryV1, this.rsiMode, this.observationV1,
       ctx,
     ]);
     if (this.defsCache?.key === cacheKey) return this.defsCache.defs as Tool[];
@@ -1465,7 +1524,7 @@ export class Tools {
         focus: {...string, maxLength:400, description:"持续保留的目标差距、验收条件和优先方向，省略沿用上轮。不得加入新授权"},
         afterMinutes: {...positive, minimum:2, maximum:120, description:"仅 waiting 可估计外部结果就绪分钟数，用户周期优先"},
       }, ["state","observation","next"]));
-    if (this.rsiMode === "work" && ctx?.kind === "task" && !ctx.computer && !this.activePhaseRole) defs.push(schema(
+    if (!this.observationV1 && this.rsiMode === "work" && ctx?.kind === "task" && !ctx.computer && !this.activePhaseRole) defs.push(schema(
       "rsi_watch","单独调用。只读等待用户点名的公开 GitHub 仓库已有 PR，自动释放资源，结果变化时恢复原会话。不执行推送、合并或发布。",{
         pr:{...string,description:"https://github.com/owner/repo/pull/123"},
         base:{...string,description:"目标分支"},
@@ -1473,7 +1532,7 @@ export class Tools {
         phase:{type:"string",enum:["checks","merge","deploy"],description:"等待 CI、等待别人合入、核实合入后的 push 工作流"},
         workflow:{...string,description:"仅 deploy 填工作流文件名，例如 deploy.yml"}
       },["pr","base","commit","phase"]));
-    if (this.rsiMode === "work" && ctx?.kind === "task" && !ctx.computer && !this.activePhaseRole) defs.push(schema(
+    if (!this.observationV1 && this.rsiMode === "work" && ctx?.kind === "task" && !ctx.computer && !this.activePhaseRole) defs.push(schema(
       "rsi_batch",
       "单独调用。仅为可安全共享的高成本操作协调同一委托的工作项。prepare 预告后继续干活，ready 固定输入并按需自动挂起。" +
       "按返回的 phase 行动。solo 直接独立验证并交付，禁止 finish。仅 leader 执行共享命令，末尾加 # 和 batchId，finish 传 batchId 与完成回执序号 ref。无法安全合并用 abort + batchId。结果须各自验收。",
@@ -2120,7 +2179,7 @@ export class Tools {
     const route=this.dmRoutes?.get(call.id);
     if(route)await enterRoute(this.engine.store,route,call);
     if (this.rsiGuard) await this.rsiGuard();
-    if (this.rsiMode === "scan") assert(RSI_SCAN_TOOLS.has(call.name), "RSI 巡查只核对来源和派单");
+    if (this.rsiMode === "scan") assert(this.observationV1?call.name==="observe":RSI_SCAN_TOOLS.has(call.name), "RSI 巡查只核对来源和派单");
     if(this.gapReviewOnly) assert(GAP_REVIEW_TOOLS.has(call.name) &&
       (call.name!=="task_brief" || call.arguments.op==="evidence") &&
       (call.name!=="phase_context" || call.arguments.op==="read_phase" && call.arguments.phaseSession===this.session.id) &&
@@ -2338,6 +2397,15 @@ export class Tools {
       this.rsiProposal = {seq:source.seq,source:rsiNaturalSource(source)};
       return {value:{started:false,pendingConfirmation:true}};
     }
+    if(call.name==="observe"){
+      assert(this.observation&&this.rsiMode==="scan"&&this.session.taskId&&!this.activePhaseRole&&
+        (this.batchCalls?.length??1)===1,"仅可单独提交一次判断");
+      const req=checkArgs({...definition.parameters,additionalProperties:false},a);
+      this.refuseSecrets(call.name,req,req);
+      const guard=await this.sessionVaultRedactor(true);
+      assert(!guard||JSON.stringify(guard.value(req))===JSON.stringify(req),"不能记录凭据");
+      return this.submitObservation(req as Observation);
+    }
     if (call.name === "rsi_checkpoint") {
       assert(this.rsiMode === "scan" && this.session.taskId && !this.activePhaseRole &&
         (this.batchCalls?.length ?? 1) === 1, "请在巡查结束前单独记录下一步");
@@ -2366,7 +2434,7 @@ export class Tools {
       assert(!guard || JSON.stringify(guard.value(req)) === JSON.stringify(req), "不能共享密码本信息");
       return (await this.engine.employeeFor(this.session)).rsiBatch(this.session.taskId, this.session.id, req);
     }
-    if (this.rsiMode === "work" && this.session.taskId && call.name === "task_complete") {
+    if (!this.observationV1 && this.rsiMode === "work" && this.session.taskId && call.name === "task_complete") {
       const task = await (await this.engine.employeeFor(this.session)).findTask(this.session.taskId);
       assert(task?.rsiBatch?.phase !== "leader", "先用 rsi_batch finish 提交本批回执，或 abort 解除本批等待");
     }
@@ -4733,7 +4801,7 @@ export class Tools {
     return { historicalRead: true, value: { ok: false, status: "archive_unavailable", retryable: false, repeated, next },
       text: (repeated ? "[同一引用仍不可读；不要重试] " : "[消息引用不可读；不要重试原路径] ") + next };
   }
-  async read(a: Obj, serverOnly = false): Promise<Outcome> {
+  async read(a: Obj, serverOnly = false, capture?:SourceBytes): Promise<Outcome> {
     if (a.path === "sqlite:config") {
       const ownerIsAdmin = await this.engine.isAdminUser(this.session.ownerId);
       const text = ownerIsAdmin
@@ -5144,6 +5212,7 @@ export class Tools {
         if (!(err instanceof NotWorkbookArchive)) throw err;
       }
     }
+    if(capture&&rawData.length<=64*1024)capture(path,rawData,endpoint);
     return readTextLines(path, decodeReadText(rawData, a.crop), a, {adaptive: this.session.adaptiveQueryV2});
   }
   private async saveMediaImage(mime: string, data: Uint8Array): Promise<{ mime: string; path: string; url: string }> {

@@ -278,24 +278,23 @@ test("a live scan can dispatch via the engine, without shell, mutations or direc
   await employee.chat("owner");
   await employee.control({ action:"settings", rsiEnabled:true, instruction:"持续整理文档清单，现有一项 A" }, undefined, true, undefined,
     { source:"ui_control", actorId:"owner" });
-  let scanTools: string[] = [];
-  engine.providers.chat = async (_model, _system, _history, tools) => {
-    if (scanTools.length) return { role: "assistant", text: "已派发。" } as any;
-    scanTools = tools.map(d => d.name);
-    return { role: "assistant", text: "", calls: [
-      { id:"dispatch", name:"employee_task_create", arguments:{ instructions:"整理文档 A", dedupeKey:"docs/A",
-        sharedStep:{ key:"docs/review", etaSeconds:60, costSeconds:180 } } },
-    ] } as any;
+  let turns=0;
+  const reason="核实文档记录。".repeat(75);
+  engine.providers.chat = async (_model, system, history, tools) => {
+    turns++;
+    assert.deepEqual(tools.map(d=>d.name),["observe"]);
+    assert.doesNotMatch(system+JSON.stringify(history)+JSON.stringify(tools),/bash|polaris|rsi_checkpoint|dedupeKey|parentTaskId|task_complete|employee_task_create|task_wait|workspace_probe|sharedStep/i);
+    return {role:"assistant",calls:[{id:"dispatch",name:"observe",arguments:{
+      decision:"work",source:"owner",reason,goal:"整理文档 A",acceptance:"可查到文档 A"}}]};
   };
   await employee.tick();
   assert.ok(await employee.waitIdle());
   const tasks = (await employee.state()).tasks;
-  assert.ok(scanTools.includes("employee_task_create"), JSON.stringify(tasks.map(t => [t.status,t.result])));
-  for (const key of ["write","edit","bash","task_complete","employee_task_manage","rsi_batch"]) assert.ok(!scanTools.includes(key));
-  assert.equal(tasks.filter(t => t.rsi?.item === "docs/A").length, 1);
-  const preview = tasks.find(t => t.rsi?.item === "docs/A")?.rsiBatch;
-  assert.equal(preview?.phase, "prepare");
-  assert.equal(preview?.key, "docs/review");
+  assert.equal(turns,1);
+  const work=tasks.filter(t=>t.rsi?.kind==="work");
+  assert.equal(work.length,1,JSON.stringify(tasks.map(t=>[t.status,t.result])));
+  assert.equal(work[0].rsi?.objective?.reason,reason);
+  assert(!work[0].rsiBatch);
   assert.equal(tasks.find(t => t.rsi?.kind === "scan")?.silent, true);
 });
 
@@ -308,7 +307,7 @@ test("a grant withdrawn during a real Engine turn prevents its next tool and can
   engine.providers.chat = async () => {
     if (offered) return {role:"assistant", text:"已派发。"} as any;
     offered = true;
-    return {role:"assistant",text:"",calls:[{id:"create",name:"employee_task_create",arguments:{instructions:"整理记录 A",dedupeKey:"A"}}]} as any;
+    return {role:"assistant",text:"",calls:[{id:"create",name:"observe",arguments:{decision:"work",source:"owner",goal:"整理记录 A",reason:"检查",acceptance:"有记录"}}]} as any;
   };
   await employee.tick(); assert.ok(await employee.waitIdle());
   const work = (await employee.state()).tasks.find(task => task.rsi?.kind==="work")!;
@@ -348,10 +347,13 @@ test("owner status and inspection follow the worker of a live RSI plan and repor
     }
     const task=thread?(await storeTask(thread)):undefined;
     if(task?.rsi?.kind==="scan"){
-      if(!scan++)return {role:"assistant",calls:[{id:"dispatch",name:"employee_task_create",arguments:{
-        instructions:"检查 github.com/example/sample 的 Git 工具版本",dedupeKey:"git-check",workKind:"coding"}}]};
-      return {role:"assistant",calls:[{id:"checkpoint",name:"rsi_checkpoint",arguments:{state:"review",observation:"已安排",next:"查结果"}}]};
+      assert.equal(scan++,0);
+      return {role:"assistant",calls:[{id:"dispatch",name:"observe",arguments:{
+        decision:"work",source:"owner",goal:"检查 github.com/example/sample 的 Git 工具版本",reason:"核对环境",acceptance:"有版本记录"}}]};
     }
+    const names=_tools.map(t=>t.name);
+    assert(names.includes("bash")&&names.includes("polaris")&&names.includes("mcp")&&names.includes("task_wait")&&names.includes("task_complete"));
+    assert(!names.some(n=>n.startsWith("rsi_")||n==="observe"));
     if(!work++)return {role:"assistant",calls:[{id:"probe",name:"workspace_probe",arguments:{}},
       {id:"version",name:"bash",arguments:{command:"git --version"}}]};
     probe=JSON.stringify(history.find(m=>m.callId==="probe")||{});
@@ -373,5 +375,315 @@ test("owner status and inspection follow the worker of a live RSI plan and repor
     assert.match(m.text!,/命令已执行/);
     assert.match(m.text!,/工作项回执/);
     assert.doesNotMatch(m.text!,/这是周期定时模板|类型：定时任务模板/);
+  }
+});
+
+test("host snapshot: real checklist, stable identity, quiet refresh, pending result and independent objects",async t=>{
+  const {mkdtemp,writeFile,rm}=await import("node:fs/promises");
+  const dir=await mkdtemp("/tmp/vega-observation-"),path=dir+"/queue.json";
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const {engine,employee}=await fixture(t);
+  const actor={source:"ui_control" as const,actorId:"owner"};
+  await employee.chat("owner");
+  await employee.control({action:"settings",rsiEnabled:true,instruction:"持续核对本地记录 "+path},undefined,true,undefined,actor);
+  const plan=async()=>(await employee.state()).tasks.find(r=>r.rsi?.kind==="plan")!;
+  const works=async()=>(await employee.state()).tasks.filter(r=>r.rsi?.kind==="work");
+  const tick=async(at=Date.now())=>{await employee.tick(at);assert(await employee.waitIdle(10000));};
+  const due=async()=>tick(Math.max(Date.now(),(await plan()).schedule!.dueAt));
+  const records=(items:object[])=>writeFile(path,JSON.stringify({items}));
+  const a={id:"A",version:1,state:"open",title:"检查 A"},b={...a,id:"B",title:"检查 B"};
+  let observations=0,workTurns=0,frame="";
+  let action:Record<string,string>={decision:"idle",reason:"清单当前没有项目"};
+  engine.providers.chat=async(_m,_s,rows,defs)=>{
+    if(defs.some(d=>d.name==="observe")){
+      observations++;frame=rows.at(-1)?.text||"";
+      return {role:"assistant",calls:[{id:"observe-"+observations,name:"observe",arguments:action}]};
+    }
+    workTurns++;
+    return {role:"assistant",calls:[{id:"finish",name:"task_complete",arguments:{summary:"本机清单已核对。",evidence:"仅核对合成测试清单",deliverableRefs:[]}}]};
+  };
+  await records([]);await due();
+  assert.equal((await plan()).rsi?.lastCheck?.outcome,"empty",frame);
+  await due();assert.equal(observations,1,"unchanged closed input is re-read without another model request");
+  await records([{...a,state:"pending"}]);action={decision:"wait",source:"s1",reason:"上游尚未返回"};
+  await due();assert.equal((await plan()).rsi?.lastCheck?.outcome,"waiting",frame);
+  await due();assert.equal(observations,2);
+  await records([a,b]);
+  action={decision:"work",source:"s1",goal:"核查一个对象",reason:"发现待办",acceptance:"有核查记录"};
+  await due();
+  const [first]=await works();assert.equal(first.rsi?.basis?.object,"A",frame);
+  assert.equal((await plan()).rsi?.lastCheck?.count,1);
+  await tick();assert.equal((await employee.findTask(first.id))?.status,"done");
+  action={...action,goal:"完全改写同一目标的措辞"};
+  await due();assert.equal((await works()).length,1);
+  action={...action,source:"s2",goal:"核查一个对象"};
+  await due();const second=(await works()).find(w=>w.id!==first.id);
+  assert.equal(second?.rsi?.basis?.object,"B",frame);
+  assert.notEqual(first.key,second?.key);
+  await tick();assert.equal(workTurns,2);
+  assert.equal((await works()).length,2);
+  action={decision:"work",source:"another-grant",goal:"不能执行",reason:"未经核实",acceptance:"禁止"};
+  await due();assert.equal((await works()).length,2);
+  assert.equal((await plan()).rsi?.lastCheck?.outcome,"blocked");
+  await writeFile(path,"{");
+  action={decision:"idle",reason:"没有项目"};await due();
+  assert.equal((await plan()).rsi?.lastCheck?.outcome,"blocked","missing source cannot become an empty check");
+});
+
+test("observation: a lost database write rolls back the matter edge, checkpoint and dispatch as one unit",async t=>{
+  const {engine,employee}=await fixture(t);
+  await employee.chat("owner");
+  await employee.control({action:"settings",rsiEnabled:true,instruction:"持续检查记录"},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
+  const save=engine.store.save.bind(engine.store);
+  let rolled=false,checked=false,turns=0;
+  t.mock.method(engine.store,"save",async(kind:string,key:string,data:any)=>{
+    await save(kind,key,data);
+    if(!rolled&&kind==="rsi-matter-work"){rolled=true;throw Error("fixture transaction failure");}
+  });
+  engine.providers.chat=async()=>{
+    if(++turns===2){
+      const tasks=(await employee.state()).tasks;
+      assert(!tasks.some(t=>t.rsi?.kind==="work"));
+      assert(!tasks.find(t=>t.rsi?.kind==="scan")?.rsi?.checkpoint);
+      assert.equal((await engine.store.all("SELECT id FROM objects WHERE kind=?","rsi-matter-work")).length,0);
+      checked=true;
+    }
+    assert(turns<=2);
+    return {role:"assistant",calls:[{id:"send-"+turns,name:"observe",arguments:{decision:"work",source:"owner",goal:"核查记录",reason:"用户要求",acceptance:"有记录"}}]};
+  };
+  await employee.tick();assert(await employee.waitIdle(10000));
+  const tasks=(await employee.state()).tasks;
+  assert(rolled&&checked,JSON.stringify(tasks.map(t=>[t.status,t.result])));
+  assert.equal(tasks.filter(t=>t.rsi?.kind==="work").length,1);
+  assert.equal(tasks.find(t=>t.rsi?.kind==="plan")?.rsi?.lastCheck?.count,1);
+});
+
+for(const dropped of [false,true])test("one observation resumes via "+(dropped?"the fallback after a lost commit notification":"the real post-commit wake"),async t=>{
+  const {engine,employee}=await fixture(t);
+  await employee.chat("owner");
+  await employee.control({action:"settings",rsiEnabled:true,instruction:"持续核查日志结果"},undefined,true,undefined,
+    {source:"ui_control",actorId:"owner"});
+  let scans=0,workers=0;
+  engine.providers.chat=async(_m,_system,history,defs)=>{
+    if(defs.some(d=>d.name==="observe")){
+      assert.match(JSON.stringify(history),/持续核查日志结果/);
+      return {role:"assistant",calls:[{id:"turn-"+scans,name:"observe",arguments:++scans===1?
+        {decision:"work",source:"owner",goal:"核查日志",reason:"用户要求",acceptance:"有目录核查记录"}:
+        {decision:"unavailable",reason:"暂无新来源"}}]};
+    }
+    workers++;
+    return {role:"assistant",calls:[{id:"complete",name:"task_complete",arguments:{summary:"合成日志核查记录。",evidence:"仅测试调度。",deliverableRefs:[]}}]};
+  };
+  await employee.tick();assert(await employee.waitIdle(10000));
+  const plan=async()=>(await employee.state()).tasks.find(t=>t.rsi?.kind==="plan")!;
+  const w=(await employee.state()).tasks.find(t=>t.rsi?.kind==="work")!;
+  assert(w?.rsi?.observationV1,JSON.stringify((await employee.state()).tasks.map(r=>[r.status,r.result])));
+  assert((await plan()).rsi?.awaitingWork);
+  const poll=()=>(engine.employee as any).pollRsiFallback();
+  if(dropped){
+    // Deliberately write the terminal row without the writer's event or wake.
+    await employee.updateTask(w.id,x=>{x.status="failed";x.finishedAt=Date.now();},{schedule:false,notify:false});
+    assert((await plan()).schedule!.dueAt>Date.now());
+  }
+  engine.employee.closed=false;
+  try{
+    if(dropped)await Promise.all([poll(),poll()]);
+    else engine.employee.schedule();
+    const end=performance.now()+5000;
+    while(performance.now()<end&&(scans<2||!await employee.waitIdle(0)))await new Promise(r=>setTimeout(r,10));
+    assert.equal(scans,2);
+    assert.equal(workers,dropped?0:1);
+    assert.equal((await plan()).rsi?.lastCheck?.outcome,"blocked");
+    await poll();assert(await employee.waitIdle(10000));assert.equal(scans,2);
+    assert.equal((await employee.state()).tasks.filter(t=>t.rsi?.kind==="work").length,1);
+  }finally{engine.employee.closed=true;}
+});
+
+test("verified source identity distinguishes same-tip failures, edits, grants and partial proof",async()=>{
+  const {publicProjectSources}=await import("../server/core/rsi-watch");
+  const {observationFrame,observationHistory,resolveObservation,sourceProjection}=await import("../server/core/rsi-observation");
+  const {accepted}=await import("../server/core/rsi-flow");
+  const head="a".repeat(40);
+  const repository=async(project:string)=>publicProjectSources(project,new AbortController().signal,async url=>{
+    if(url.endsWith("commits/HEAD"))return {sha:head};
+    if(url.includes("issues?"))return [{number:42,state:"open",title:"核对条目",repository_url:"https://api.github.com/repos/"+project,updated_at:"2026-12-19T00:00:00Z"}];
+    return {total_count:2,check_runs:[1,2].map(id=>({head_sha:head,id,status:"completed",conclusion:"failure",name:"checks"}))};
+  });
+  const plan:any={id:"p",employeeId:"e",creatorId:"o",owner:{token:"o"},text:"公开仓库 github.com/example/test",
+    rsi:{source:"chat",kind:"plan",planId:"p"}};
+  const survey=async(tasks:any[])=>{
+    const frame=await observationFrame(plan,{} as any,"scan",async()=>[],repository,tasks);
+    const history=observationHistory(plan,tasks);
+    sourceProjection(frame,history);
+    return (source:string)=>resolveObservation({decision:"work",source,goal:"核实状态",acceptance:"有回执",reason:"有问题"},frame,history);
+  };
+  const initial=await survey([]);
+  assert.equal(initial("s1").basis,undefined,"HEAD is never a work object");
+  const issue=initial("s2").basis!,check=initial("s3").basis!;
+  assert.equal(check.object,"check/1");assert.equal(initial("s4").basis?.object,"check/2");
+  const row:any={...plan,id:"w",status:"done",deliveryQuality:"full",deliveryVersions:[{status:"host_checked",hostAcceptance:{kind:"host_checked",counts:{}}}],
+    rsi:{...plan.rsi,kind:"work",basis:{...issue,version:"2026-12-01T00:00:00Z"}}};
+  assert(accepted(row));
+  assert(!(await survey([row]))("s2").basis,"an edit cannot replay the same issue");
+  assert((await survey([{...row,owner:{token:"foreign"}}]))("s2").basis);
+  const partial={...row,deliveryQuality:"partial",rsi:{...row.rsi,basis:check}};
+  assert(!accepted(partial));
+  const after=await survey([partial]);assert(!after("s3").basis);assert(after("s4").basis);
+  assert(!accepted({...row,deliveryVersions:[{hostAcceptance:{kind:"host_partial"}}]}));
+  assert(!accepted({...row,hadApprovedPartial:true}));
+});
+
+test("supplement during observation discards the stale decision and uses the same grant once",async t=>{
+  const {engine,employee}=await fixture(t);
+  await employee.chat("owner");
+  const actor={source:"ui_control" as const,actorId:"owner"};
+  await employee.control({action:"settings",rsiEnabled:true,instruction:"持续核查日志结果"},undefined,true,undefined,actor);
+  const plan=(await employee.state()).tasks.find(t=>t.rsi?.kind==="plan")!;
+  const amendment="优先核查日志 B";
+  let turns=0,fresh=false;
+  engine.providers.chat=async(_m,_system,history,defs)=>{
+    assert.deepEqual(defs.map(d=>d.name),["observe"]);
+    if(!turns++)await employee.control({action:"resume",id:plan.id,text:amendment},undefined,true,undefined,actor);
+    else fresh=JSON.stringify(history).includes(amendment);
+    return {role:"assistant",calls:[{id:"candidate"+turns,name:"observe",arguments:{
+      decision:"work",source:"owner",goal:fresh?"核查 B":"核查 A",reason:"核对记录",acceptance:"有结果"}}]};
+  };
+  await employee.tick();assert(await employee.waitIdle(10000));
+  await employee.tick();assert(await employee.waitIdle(10000));
+  const tasks=(await employee.state()).tasks,work=tasks.filter(t=>t.rsi?.kind==="work");
+  assert.deepEqual(work.map(t=>[t.rsi?.planId,t.text]),[[plan.id,"核查 B"]],JSON.stringify(tasks.map(t=>[t.status,t.result])));
+  assert.equal(turns,2);
+  assert.equal(tasks.filter(t=>t.rsi?.kind==="scan").length,1);
+});
+
+test("a replaced object invalidates the scan and changing it again prevents the queued worker from starting",async t=>{
+  const {mkdtemp,writeFile,readFile,rm}=await import("node:fs/promises");
+  const dir=await mkdtemp("/tmp/vega-revalidate-"),path=dir+"/queue.json",target=dir+"/out.txt";
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const {engine,employee}=await fixture(t);
+  const replace=(id:string,state="open")=>writeFile(path,JSON.stringify([{id,state,version:1}]));
+  await replace("A");
+  await employee.chat("owner");
+  await employee.control({action:"settings",rsiEnabled:true,instruction:"持续核查本地记录 "+path},
+    undefined,true,undefined,{source:"ui_control",actorId:"owner"});
+  const tick=async()=>{await employee.tick();assert(await employee.waitIdle(10000));};
+  const items=async()=>(await employee.state()).tasks.filter(t=>t.rsi?.kind==="work");
+  let scans=0,workers=0;
+  engine.providers.chat=async(_m,_s,rows,defs)=>{
+    if(defs.some(t=>t.name==="observe")){
+      const id=++scans===1?"A":"B";
+      assert(rows.at(-1)?.text?.includes('"object":"'+id+'"'));
+      if(scans===1)await replace("B");
+      return {role:"assistant",calls:[{id:"observe-"+id,name:"observe",arguments:{
+        decision:"work",source:"s1",goal:"核查 "+id,reason:"有新记录",acceptance:"有记录"}}]};
+    }
+    ++workers;
+    throw Error("stale work reached the model");
+  };
+  await tick();assert.equal((await items()).length,0);
+  await tick();assert.equal(scans,2);assert.deepEqual((await items()).map(w=>w.rsi?.basis?.object),["B"]);
+  assert.equal((await employee.state()).tasks.filter(t=>t.rsi?.kind==="scan").length,1);
+  await replace("B","closed");
+  await tick();
+  const [cancelled]=await items();
+  assert.equal(workers,0);assert.equal(cancelled.status,"cancelled");
+  assert.equal(cancelled.rsi?.discovery?.state,"stale");
+  assert(!cancelled.delivered&&!cancelled.deliveryVersions?.length);
+  await assert.rejects(readFile(target),{code:"ENOENT"});
+});
+
+test("a full issue page, an unrelated check or a partial receipt cannot certify a project idle",async()=>{
+  const {publicProjectSources}=await import("../server/core/rsi-watch");
+  const {observationFrame,resolveObservation,sourceProjection}=await import("../server/core/rsi-observation");
+  const head="b".repeat(40),project="example/test",resource="https://github.com/"+project;
+  const plan:any={id:"p",employeeId:"e",creatorId:"o",owner:{token:"o"},text:"持续开发公开仓库 "+resource,
+    rsi:{source:"chat",kind:"plan",planId:"p"}};
+  const repository=async(repo:string)=>publicProjectSources(repo,new AbortController().signal,async path=>{
+    if(path.endsWith("commits/HEAD"))return {sha:head};
+    if(path.includes("issues?"))return Array.from({length:100},(_,i)=>({number:i+1,state:"open",title:"检查",
+      repository_url:"https://api.github.com/repos/"+repo,updated_at:"2026-12-29T00:00:00Z"}));
+    return {total_count:0,check_runs:[]};
+  });
+  const incomplete=await observationFrame(plan,{} as any,"scan",async()=>[],repository,[]);
+  assert(!incomplete.complete&&incomplete.missing);
+  for(const previous of ["a".repeat(40),head])for(const partial of [false,true]){
+    const work:any={...plan,id:"w",status:"done",deliveryQuality:partial?"partial":"full",rsi:{...plan.rsi,kind:"work",observationV1:true,
+      project,basis:{project,resource,object:"check/42",version:previous,state:"open"}},
+      deliveryVersions:[{id:"v",status:"host_checked",hostAcceptance:{kind:"host_checked",counts:{condition_met:1},
+        facts:[{proofRef:"ref",requirementId:"check",state:"condition_met"}]}}]};
+    const frame=await observationFrame(plan,{} as any,"scan",async()=>[],async()=>[
+      {resource,project,object:"HEAD",version:head,state:"context"}],[work]);
+    sourceProjection(frame,[work]);
+    assert.equal(resolveObservation({decision:"idle",reason:"上次检查通过"},frame,[work]).note.state,"blocked");
+    assert.equal(frame.sources[0].kind==="review",!partial);
+    if(!partial)assert.equal(frame.sources[0].head,head);
+  }
+});
+
+test("started work uses current read receipts after its own edit or a concurrent update",async t=>{
+  const {mkdtemp,readFile,writeFile,rm}=await import("node:fs/promises");
+  const dir=await mkdtemp("/tmp/vega-work-source-"),path=dir+"/queue.json";
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const before=JSON.stringify([{id:"A",version:1,state:"open",detail:"original"}]);
+  const after=JSON.stringify([{id:"A",version:2,state:"closed",detail:"original"}]);
+  for(const mode of ["own","drift","other"]){
+    const {engine,employee}=await fixture(t);
+    await writeFile(path,before);
+    const out=dir+"/"+mode+".txt";
+    await employee.chat("owner");
+    await employee.control({action:"settings",rsiEnabled:true,instruction:"持续核查 "+path+"，允许关闭 A 和写核验报告"},
+      undefined,true,undefined,{source:"ui_control",actorId:"owner"});
+    const tick=async()=>{await employee.tick();assert(await employee.waitIdle(10000));};
+    const issue=(id:string,name:string,args:Record<string,unknown>)=>({role:"assistant" as const,calls:[{id,name,arguments:args}]});
+    let step=0;
+    engine.providers.chat=async(_m,_s,_rows,defs,_sig,_emit,key)=>{
+      if(defs.some(t=>t.name==="observe"))return issue("select","observe",{decision:"work",source:"s1",goal:"核查并关闭 A",reason:"清单待办",acceptance:"确认清单和报告"});
+      if(++step===1){
+        if(mode!=="other")return issue("change","edit",{_workKind:"general",path,edits:[{oldText:before,newText:after}]});
+        await writeFile(path,after);
+        return issue("unrelated","read",{path});
+      }
+      if(step===2){
+        if(mode==="drift")await writeFile(path,after.replace("original","external"));
+        return issue("inspect","bash",{_workKind:"general",command:"cat "+path});
+      }
+      if(step===3){
+        const receipt=(await engine.store.messages(key!)).find(m=>m.role==="tool"&&m.callId==="inspect"&&!m.error);
+        assert(receipt&&receipt.text&&receipt.text.includes("closed"));
+        return issue("report","write",{_workKind:"general",path:out,content:receipt.text.includes("external")?"external":"original"});
+      }
+      return issue("hold","task_ask_user",{question:"是否需要保留历史清单？"});
+    };
+    await tick();await tick();
+    const item=(await employee.state()).tasks.find(t=>t.rsi?.kind==="work")!;
+    const rows=(await engine.store.messages(item.workSession!)).filter(r=>r.role==="tool");
+    assert.equal(rows.filter(r=>r.callId==="change"&&!r.error).length,mode==="other"?0:1);
+    assert.equal(rows.filter(r=>r.callId==="report"&&!r.error).length,1);
+    assert.equal(await readFile(out,"utf8"),mode==="drift"?"external":"original");
+    assert.equal(item.status,"waiting");assert(!item.deliveryVersions?.length);
+  }
+});
+
+test("unprojected changes invalidate quiet observations, including empty inputs and public check details",async()=>{
+  const {observationFrame,sourceProjection,snapshotOf,quietObservation}=await import("../server/core/rsi-observation");
+  const {publicProjectSources}=await import("../server/core/rsi-watch");
+  const plan:any={id:"p",employeeId:"e",creatorId:"o",owner:{token:"o"},text:"持续核查 /tmp/queue.json 公开仓库 https://github.com/example/test",
+    rsi:{source:"chat",kind:"plan",planId:"p"}};
+  const sha="b".repeat(40);
+  const read=(serial:number,description:string)=>observationFrame(plan,{} as any,"scan",async()=>({items:[],serial}),
+    async(repo,record)=>publicProjectSources(repo,new AbortController().signal,async path=>{
+      if(path.endsWith("commits/HEAD"))return {sha};
+      if(path.includes("issues?"))return [];
+      return {total_count:1,check_runs:[{id:2,head_sha:sha,status:"in_progress",name:"test",output:{description}}]};
+    },record),[]);
+  const first=await read(1,"private-marker");
+  assert(first.complete&&first.sources.some(r=>r.object==="check/2"));
+  const data=sourceProjection(first,[]);
+  assert(!JSON.stringify(data).includes("private-marker"));
+  plan.rsi.quietSource={decision:"wait",source:"s2",snapshot:snapshotOf(first)};
+  assert(quietObservation(plan,await read(1,"private-marker")));
+  for(const changed of [await read(2,"private-marker"),await read(1,"different")]){
+    assert.deepEqual(sourceProjection(changed,[]),data);
+    assert(!quietObservation(plan,changed));
   }
 });

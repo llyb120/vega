@@ -70,6 +70,14 @@ async function run(){
  (await openMenu('继续')).click();
  await wait(()=>state()?.dataset.rsiState==='waiting_scan','resumed original');
  check((await readStatus()).state==='waiting_scan','same actual grant resumed');
+ window.__matterFixtureStage='prioritize in same matter';
+ const prior=(await readStatus()).controls.token;
+ (await openMenu('补充要求')).click();
+ const text=await wait(()=>nav.querySelector('textarea[aria-label="补充要求"]'),'owner supplement');
+ geometry(text);text.value='优先核对索引中的失败记录';text.dispatchEvent(new Event('input',{bubbles:true}));
+ (await wait(()=>button(nav,'保存补充')&&!button(nav,'保存补充').disabled&&button(nav,'保存补充'),'submit supplement')).click();
+ await wait(()=>!nav.querySelector('textarea[aria-label="补充要求"]'),'owner saved priority');
+ check((await readStatus()).controls.token!==prior,'same grant, priority recorded');
  window.__matterFixtureStage='pause and resume from matter menu';
  (await openMenu('暂停')).click();await wait(()=>state()?.dataset.rsiState==='paused','same original paused from title menu');
  check((await readStatus()).state==='paused','actual original paused from matter');

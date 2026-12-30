@@ -100,7 +100,7 @@ test("owner changes the current RSI cadence without opening another grant", {tim
   if(!task){model++;return {role:"assistant",text:"普通对话。"};}assert.equal(task.rsi?.planId,a.id);assert.equal(session?.rsiGrant,a.id);assert(JSON.stringify(history).includes(a.text));
   if(task.rsi?.kind==="scan"){
    scanIds.add(task.id);
-   if(scanIds.size===1&&!history.some(m=>m.role==="tool"&&m.callId==="timing-scan"))return {role:"assistant",calls:[{id:"timing-scan",name:"employee_task_create",arguments:{instructions:"核对本地合成项目 A",dedupeKey:"local-timing-item-a"}}]};
+   if(scanIds.size===1&&!history.some(m=>m.role==="tool"&&m.callId==="timing-scan"))return {role:"assistant",calls:[{id:"timing-scan",name:"observe",arguments:{decision:"work",source:"owner",goal:"核对本地合成项目 A",reason:"核查记录",acceptance:"可查到 A"}}]};
    return {role:"assistant",text:"没有新的合成事项。"};
   }
   assert.equal(task.rsi?.kind,"work");workIds.add(task.id);

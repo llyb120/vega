@@ -35,7 +35,17 @@ function tab(label){return [...document.querySelectorAll(".employee-tabs button"
  else await wait(()=>intent.innerText.includes(f.cadence)&&intent.innerText.includes("#"+f.planTag),"actual user direction with its own tag, not an internal scan");
  tab("产物").click();
  const artifacts=await wait(()=>document.querySelector(".bot-artifacts"),"artifact tab");await wait(()=>reads.some(([p,status])=>p.endsWith("/artifact-feed")&&status===200),"actual artifacts");
- if(viewer)await wait(()=>artifacts.innerText.includes("原来的样例结果")&&artifacts.innerText.includes("#"+f.anchorTag)&&!artifacts.innerText.includes("样例私有结果")&&f.batchTags.every(tag=>!artifacts.innerText.includes("#"+tag)),"shared retained only public results and tags");
- else await wait(()=>{const rows=[...artifacts.querySelectorAll("li")].filter(x=>x.innerText.includes("样例私有结果"));return rows.length===2&&f.batchTags.every(tag=>rows.some(row=>row.querySelector(".item-tag")?.textContent.trim()==="#"+tag));},"both original result cards in the global artifact tab with their own actual tags");
+ // The compact directory exposes the published summary on its accessible
+ // button description. Verify both real report identities and visible tags.
+ const reports=()=>[...artifacts.querySelectorAll('li[data-artifact-kind="report"]')];
+ const synopsis=row=>row.querySelector(".artifact-opening")?.getAttribute("aria-description")||"";
+ if(viewer)await wait(()=>reports().some(r=>synopsis(r).includes("原来的样例结果")&&r.innerText.includes("#"+f.anchorTag))&&
+   !artifacts.outerHTML.includes("样例私有结果")&&f.workIds.every(id=>!artifacts.outerHTML.includes(id))&&
+   f.batchTags.every(tag=>!artifacts.outerHTML.includes(tag)),"shared retained only public results and tags");
+ else await wait(()=>{
+   const rows=reports().filter(r=>synopsis(r).includes("样例私有结果"));
+   return rows.length===2&&f.workIds.every((id,i)=>rows.some(row=>row.dataset.sourceTask===id&&
+     row.querySelector(".item-tag")?.textContent.trim()==="#"+f.batchTags[i]));
+ },"both original result cards in the global artifact tab with their own actual tags");
  result.textContent="PASS";
 }catch(e){result.textContent=String(e?.stack||e);}})();

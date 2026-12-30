@@ -18,10 +18,10 @@ export type RsiStatus={
   goalGap?:string;progress?:{acceptance:string;state:string}[];
   nextCheckAt?:number;lastCheck?:RsiLastCheck;focus?:{observation:string;next:string};
   pausedWork?:RsiPausedWorkOffer[];
-  controls?:{token:string;pause:boolean;resume:boolean;stop:boolean};
+  controls?:{token:string;pause:boolean;resume:boolean;stop:boolean;supplement:boolean};
 };
 export function rsiControlToken(plan:Task,g:RsiMatterGrant){
- return createHash("sha256").update(JSON.stringify([g.employee,g.owner,g.plan,g.binding,g.authority,g.handoff?.proof??null,plan.rsi?.control?.revision??0,plan.rsi?.cadence?.revision??0,plan.status])).digest("hex");
+ return createHash("sha256").update(JSON.stringify([g.employee,g.owner,g.plan,g.binding,g.authority,g.handoff?.proof??null,plan.rsi?.control?.revision??0,plan.rsi?.cadence?.revision??0,plan.status,...(plan.rsi?.amendment?[plan.rsi.amendment]:[])])).digest("hex");
 }
 export async function ownerRsiPresentation(store:Store,e:string,owner:string,t:Task){
  if(t.rsi?.kind!=="plan"||t.creatorId!==owner)return;
@@ -132,7 +132,7 @@ export async function projectRsiStatus(store:Store,e:string,owner:string,t:Task,
    ...(pausedWork.length&&{pausedWork}),
    ...(valid&&r.focus&&{goalGap:r.focus}),...(progress.length&&{progress}),
    ...(focus&&{focus}),...(next&&{nextCheckAt:next}),...(check&&{lastCheck:check}),
-   ...(writable&&valid&&active(t)&&{controls:{token:rsiControlToken(t,grant),pause:!rsiPaused(t),resume:rsiPaused(t)&&!!profile.rsiEnabled,stop:true}})};
+   ...(writable&&valid&&active(t)&&{controls:{token:rsiControlToken(t,grant),pause:!rsiPaused(t),resume:rsiPaused(t)&&!!profile.rsiEnabled,stop:true,supplement:!rsiPaused(t)&&!!profile.rsiEnabled&&!profile.sleeping}})};
 }
 export async function readMatterRsiStatuses(store:Store,e:string,owner:string,matter:string,profile:EmployeeProfile,writable:boolean){
  if(profile.ownerId!==owner)return [];

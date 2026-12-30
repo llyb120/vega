@@ -250,8 +250,8 @@ test("contextual recurring owner DM remains scoped", {timeout:60000},async t=>{
       scanIds.add(task.id);
       assert(JSON.stringify(history).includes(a.row.text),"RSI scan must see exact original owner's scope");
       if(scanIds.size===1&&!history.some(m=>m.role==="tool"&&m.callId==="synthetic-new-item")){
-        assert(tools.some(d=>d.name==="employee_task_create"));
-        return {role:"assistant",calls:[{id:"synthetic-new-item",name:"employee_task_create",arguments:{instructions:"核查本机合成记录 A",dedupeKey:"local-record-a"}}]};
+        assert(tools.some(d=>d.name==="observe"));
+        return {role:"assistant",calls:[{id:"synthetic-new-item",name:"observe",arguments:{decision:"work",source:"owner",goal:"核查本机合成记录 A",reason:"需核实",acceptance:"核对 A"}}]};
       }
       return {role:"assistant",text:"没有其他新的合成记录。"};
     }

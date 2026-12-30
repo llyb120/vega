@@ -1,3 +1,4 @@
+import {OBSERVER,quietObservation} from "./rsi-observation";
 import {rsiScopeTurn} from "./rsi-scope";
 import { ProviderRawJournal } from "./provider-raw-journal";
 import {currentMatterReply} from "./matters";
@@ -1261,6 +1262,7 @@ export class Engine {
       return true;
     }, (userId, input, runtime, dryRunHttp) => generateTriggerScript(this, userId, input, runtime, dryRunHttp));
     const runtime: EmployeeRuntime = {
+      observationV1:true,
       run: (s, text, signal, taskInput, attach) => this.run(s, !text ? undefined : { role: "user", text, taskInput, images: attach?.images?.length ? attach.images : undefined, files: attach?.files?.length ? attach.files : undefined }, undefined, signal, true),
       cancel: (s, reason) => this.cancel(s, reason),
       isRunning: (s) => this.active.has(s),
@@ -3258,13 +3260,32 @@ export class Engine {
       if (worker && employee && session.taskId &&
           (employee.rsiEnabled || session.rsiGrant || session.rsiWork || session.scheduleTemplateId || session.phaseParent)) {
         const {taskId, ownerId} = session, rootSession = phaseRootId(session);
-        const binding = (await worker.findTask(taskId))?.rsi;
+        const task=await worker.findTask(taskId),binding=task?.rsi;
         if (session.rsiGrant || session.rsiWork || binding?.kind === "scan" || binding?.kind === "work") {
           assert(binding && (binding.kind === "scan" || binding.kind === "work"), "持续委托记录已失效");
           const kind = binding.kind, grant = session.rsiGrant || binding.planId;
           tools.rsiGuard = () => worker.assertRsiDispatch(taskId, rootSession, ownerId, grant);
           await tools.rsiGuard();
-          if (!session.phaseRole && !session.relayComputer) tools.rsiMode = kind;
+          if(kind==="work"&&binding.discovery?.state==="queued"){
+            const plan=await worker.findTask(grant);
+            assert(task&&plan,"持续工作归属已失效");
+            const {frame}=await tools.readObservation(task,plan);
+            if(!await worker.startObservedWork(taskId,frame))return;
+          }
+          if (!session.phaseRole && !session.relayComputer) {
+            tools.rsiMode = kind;
+            tools.observationV1=!!binding.observationV1;
+            if(kind==="scan"&&binding.observationV1){
+              const plan=await worker.findTask(grant);
+              assert(task&&plan&&ownerId,"持续委托已失效");
+              const frame=await tools.prepareObservation(task,plan);
+              const quiet=quietObservation(plan,frame);
+              if(quiet){
+                await tools.submitObservation(quiet);
+                return;
+              }
+            }
+          }
         }
       } else if (employee?.rsiEnabled && !session.taskId && !session.phaseRole && !session.relayComputer && !session.groupId &&
           !session.botUserId && session.id === employee.chatSession && session.ownerId === employee.ownerId) tools.rsiMode = "chat";
@@ -3275,7 +3296,12 @@ export class Engine {
       const needsFrozenUpgrade =
         !hadFrozenSystem || (dmActor && !session.frozenSystem?.includes(DM_REPLY_RULES)) ||
         session.frozenSystemVersion !== FROZEN_SYSTEM_VERSION || session.frozenPrefixLayout !== 1;
-      if (needsFrozenUpgrade) {
+      const observing=tools.rsiMode==="scan"&&tools.observationV1;
+      if(observing){
+        session.frozenSystem=OBSERVER;
+        session.frozenPrefixLayout=1;
+        session.frozenSystemVersion=FROZEN_SYSTEM_VERSION;
+      }else if (needsFrozenUpgrade) {
         const group = !session.phaseRole && worker && session.groupId && !session.taskId ? await this.groups.prompt(session.groupId, worker.employeeId) : "";
         const empChat = isEmployeeChatSession(session);
         const employeeIdentity = !session.phaseRole && employee ? `\n[当前热心市民] ${employee.name}（id=${employee.id}）\n你只管理当前热心市民的任务。用户直接交代工作时可用 employee_task_create 派单，无需“交给热心市民”口令。独立工作放到任务中执行；沟通会话用于回答、派单、补充和恢复任务。行为约束以工作原则为准。用户明确说出的时刻或重复周期会记在同一条任务上，到点只续做这一条；不要另建职责或章程，也不要在空闲时找活。` : "";
@@ -3315,7 +3341,7 @@ export class Engine {
         session.boostFrozen = epic;
         if (hadFrozenSystem) this.providers.resetCheckpoints(key);
       }
-      if (employee && !session.phaseRole && session.frozenPrinciples === undefined)
+      if (!observing && employee && !session.phaseRole && session.frozenPrinciples === undefined)
         session.frozenPrinciples = effectiveWorkPrinciples(await getWorkPrinciples(this.store, employee.ownerId), employee.instruction);
       const initialDefinitions=await tools.definitions(initialModel);
       if(phaseOpts?.restoreTab) {
@@ -3602,7 +3628,9 @@ export class Engine {
         }
         const phaseNotice = [codingGate?.missingWorkerDesign(canonicalView), phaseOpts?.notice, pendingLoopNotice, wrapUpTurn ? forceWrapUpReason : ""].filter(Boolean).join("\n");
         pendingLoopNotice = "";
-        if (canSkipDynamic) {
+        if (observing) {
+          assigned=(await this.store.employeeTask(session.taskId!))?.task;
+        }else if (canSkipDynamic) {
           employeeProfile = !session.phaseRole && worker ? await worker.profile() : undefined;
           assigned = session.taskId
             ? (cachedAssigned ?? (cachedAssigned = (await this.store.employeeTask(session.taskId))?.task))
@@ -4012,7 +4040,7 @@ export class Engine {
             if (toneHint) dynamic += "\n" + toneHint;
           }
         }
-        if (!canSkipDynamic && /\/variant\/niu-m$/.test(session.model || "")) dynamic += "\n\n" + BOOST;
+        if (!observing && !canSkipDynamic && /\/variant\/niu-m$/.test(session.model || "")) dynamic += "\n\n" + BOOST;
         const effectivePrinciples = employeeProfile ? effectiveWorkPrinciples(await getWorkPrinciples(this.store, employeeProfile.ownerId), employeeProfile.instruction) : "";
         const principles = !employeeProfile ? "" : `\n[工作原则]\n${session.frozenPrinciples || "（无）"}\n以本轮系统给出的工作原则及其后[工作原则已更新]为准。续做、重新派发或参考旧任务时，历史任务说明、计划、回执和记忆中的旧工作原则仅供追溯，不按过时的要求执行，也不要照抄到新任务里。续做保留原目标、已验证进度和回执，按当前原则调整尚未完成的步骤，不重做已完成的操作；不改变群公告分工或授权范围。`;
         const system = stable + (principles && !stable.includes(SYSTEM_TAIL) ? SYSTEM_TAIL : "") + principles;
@@ -4145,6 +4173,13 @@ export class Engine {
           const extraAdaptive = !phaseNoticeSent ? adaptiveHint : "";
           const combinedNotice = [extraNotice, notice].filter(Boolean).join("\n");
           const prepared = await prepareView();
+          if(observing){
+            // A resumed scan receives only this invocation's scoped request.
+            // Never reuse old refs or old observations as current evidence.
+            const start=prepared.findLastIndex(m=>m.role==="user"&&!!m.taskInput);
+            const current=start<0?[]:prepared.slice(start);
+            return [...current,{role:"user" as const,text:tools!.observationData}];
+          }
           const rows = await this.providers.dynamicPromptPersisted(this.store, dynamicKey, prepared, dynamic, combinedNotice, tools!.catalogForView(prepared), sections, employeeProfile ? { frozen: session!.frozenPrinciples!, current: effectivePrinciples } : undefined, dispatchPolicy, adaptiveOpening, extraAdaptive, extraAlignment);
           if (extraNotice || extraAdaptive || extraAlignment) phaseNoticeSent = true;
           if (session!.employeeId) for (const row of rows) {
@@ -5485,6 +5520,9 @@ export class Engine {
         // model request sees it immediately, instead of ending and hoping a relaunch wins the race.
         sliceTurns++;
         if (stop && !state.steer.length) return;
+        // A bad observation gets at most one correction in this turn.
+        // Never run the generic tool loop to hunt for alternative actions.
+        if(observing&&sliceTurns>=2)return;
         // A completed query can drive the next decision even when an unrelated
         // delegate didn't request continueWork. Bookkeeping alone cannot.
         if (awaitExpertEvent || (waitForPhase && !hasActionableResult(calls, outcomes)))

@@ -640,11 +640,12 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
         const k=sid!,counter=(seen.get(k)||0)+1;seen.set(k,counter);
         if(k===dialog.id)return counter===1?{role:"assistant",calls:[{id:"dispatch-initial",name:"employee_task_create",arguments:{instructions:original}}]}:{role:"assistant",text:"已接收。"};
         const session=await store.session(k),task=await bot.findTask(session.taskId!);
-        if(task?.rsi?.kind==="scan")return counter===1?{role:"assistant",calls:["第一批","第二批"].map((x,i)=>({id:"dispatch-"+i,name:"employee_task_create",arguments:{instructions:"验收"+x+"样例成果",dedupeKey:"sample-"+i}}))}:{role:"assistant",text:"本轮检查已经完成。"};
+        if(task?.rsi?.kind==="scan")return {role:"assistant",calls:[{id:"dispatch-"+task.runSeq,name:"observe",arguments:{
+          decision:"work",source:"owner",goal:"验收第"+task.runSeq+"批样例成果",reason:"核查指定记录",acceptance:"有实际样例"}}]};
         if(task?.rsi?.kind==="work"&&counter===1)return {role:"assistant",calls:[{id:"actual-stage",name:"task_progress",arguments:{
           message:"已整理阶段资料。",plan:[{content:"整理当前资料",status:"completed"}],stepOutput:{step:1,label:"批次资料",text:"这份阶段成果只对主人发布。"}
         }}]};
-        return {role:"assistant",text:"这批样例结果已整理。",calls:[{id:"complete-"+counter,name:"task_complete",arguments:{summary:task?.rsi?"样例私有结果 "+task.rsi.item:"原来的样例结果。",evidence:"本用例只验证真实调度与结果发布。",deliverableRefs:[]}}]};
+        return {role:"assistant",text:"这批样例结果已整理。",calls:[{id:"complete-"+counter,name:"task_complete",arguments:{summary:task?.rsi?"样例私有结果 "+task.text:"原来的样例结果。",evidence:"本用例只验证真实调度与结果发布。",deliverableRefs:[]}}]};
       };
       const tick=async(now=Date.now())=>{await bot.tick(now);assert(await bot.waitIdle(20000));};
       await bot.updateProfile(p=>{p.experimentalAlignment=true;});
@@ -672,7 +673,10 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
       await tick();const plan=(await bot.state()).tasks.find(t=>t.rsi?.kind==="plan")!;assert.equal(plan.rsi?.handoff?.anchorTaskId,first.id);
       await clearPublication(first);
       headers=readHeaders;await clearPublication(first);headers=ownerHeaders;
-      await tick(Math.max(Date.now(),plan.schedule!.dueAt));await tick();await tick();
+      await tick(Math.max(Date.now(),plan.schedule!.dueAt));await tick();
+      assert.equal((await bot.state()).tasks.filter(t=>t.rsi?.kind==="work"&&t.status==="done").length,1);
+      await bot.control({action:"resume",id:plan.id,text:"接着验收第二批样例成果"},undefined,true,undefined,actor);
+      await tick();await tick();
       const active=await bot.state(),works=active.tasks.filter(t=>t.rsi?.kind==="work");
       assert.equal(works.length,2,JSON.stringify(active.tasks.map(t=>[t.status,t.id,t.result])));
       assert(works.every(t=>t.status==="done"&&t.deliveryVersions?.at(-1)?.id));
@@ -752,9 +756,16 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
         await bot.updateProfile(p=>{p.experimentalAlignment=true;});
         for(const u of [owner,viewer])await instance.auth.updateOnboarding(u.id,"skip",(await instance.auth.onboarding(u.id))!.revision);
         const {verifyLinkedMatterApp}=await import("./linked-matter-browser");
-        await verifyLinkedMatterApp({dir,origin,fixture:{bot:created.id,matter:first.matterId,independentMatter:independent.matterId,original:original,cadence,anchorTag,planTag,batchTags,versions:works.map(x=>x.deliveryVersions!.at(-1)!.id),password},
+        await verifyLinkedMatterApp({dir,origin,fixture:{bot:created.id,matter:first.matterId,independentMatter:independent.matterId,original:original,cadence,anchorTag,planTag,batchTags,workIds:works.map(x=>x.id),versions:works.map(x=>x.deliveryVersions!.at(-1)!.id),password},
           attach:listener=>{browserRequests=listener;}});
       }
+      // The viewer just opened the directory in Chromium, acknowledging
+      // its unread receipt. Preserve the full post-read snapshot across
+      // the following owner-only actions, including that receipt state.
+      headers=readHeaders;
+      const sharedBeforeStop=await get(catalog);
+      assert.deepEqual(sharedBeforeStop.items,shareOrder.items);
+      headers=ownerHeaders;
       // A real scope/incarnation change denies a previously valid exact
       // result, and can never turn this grant into an ordinary task.
       const priorPlan=(await bot.findTask(plan.id))!;const h=priorPlan.rsi!.handoff!;const proof=h.proof;
@@ -770,7 +781,7 @@ test("real matter HTTP API paginates current scoped intent, leaves legacy reads 
       const endedOrder=await get(catalog);
       assert.deepEqual(endedOrder.items.map((i:any)=>[i.id,i.activity]),[[independent.matterId,"quiet"],[first.matterId,"quiet"]]);
       headers=readHeaders;
-      assert.deepEqual(await get(catalog),shareOrder,"stopping a hidden owner grant must not alter the shared directory/order/summary");
+      assert.deepEqual(await get(catalog),sharedBeforeStop,"stopping a hidden owner grant must not alter the shared directory/order/summary");
       assert(!(await get(timeline)).cards.some((c:any)=>works.some(w=>w.id===c.task)));
       await get(timeline+"&exact="+steps[0].key,404);
       for(const w of works){const c=reports.find((x:any)=>x.task===w.id);await get(timeline+"&exact="+c.key,404);}
