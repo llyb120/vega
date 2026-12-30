@@ -264,6 +264,7 @@ jobs:
             tests/adaptive-review-browser.test.ts \
             tests/flow-audit-detail.test.ts \
             tests/task-artifacts-tab.test.ts
+          node --import tsx --test --test-concurrency=1 --test-timeout=240000 tests/usage-multi-filter.test.ts tests/token-usage.test.ts tests/request-usage.test.ts
           node --import tsx --test --test-concurrency=1 --test-timeout=250000 tests/private-chat-completion-browser.test.ts
           node --import tsx --test --test-concurrency=1 --test-timeout=180000 tests/avatar-series-browser.test.ts
           # All 60 real HD roles, 12-frame masks, unchanged action paths and redraws.
