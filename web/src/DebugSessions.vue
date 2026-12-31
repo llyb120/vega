@@ -12,7 +12,7 @@ const emit = defineEmits(["tab"]);
 const PAGE_SIZE = 200;
 const REFRESH_THROTTLE_MS = 600;
 const sessions = shallowRef([]), selected = ref(""), employee = ref(""), search = ref(""), busy = ref(false), loadingMore = ref(false), error = ref("");
-const limit = ref(PAGE_SIZE), total = ref(0), hasMore = ref(false), loadedPages = ref(1);
+const limit = ref(PAGE_SIZE), total = ref(0), hasMore = ref(false), nextOffset = ref(0);
 const detailRevision = ref(props.revision || 0);
 const labels = { chat: "沟通", group: "群聊", narrator: "旁白", work: "主执行", computer: "浏览器", ui_polish: "UI 精调" };
 const icons = { chat: "inbox", group: "users", narrator: "inbox", work: "code", computer: "globe", ui_polish: "layers" };
@@ -41,24 +41,29 @@ async function fetchList(signal, { silent = false } = {}) {
   if (!silent) busy.value = true;
   error.value = "";
   try {
-    const result = await props.api(`/debug/sessions?limit=${limit.value}&offset=0`, "GET", undefined, { signal });
-    if (disposed || current !== version) return;
-    const page = parsePage(result);
-    if (loadedPages.value > 1 && sessions.value.length > page.list.length) {
-      const seen = new Set(page.list.map((s) => s.id));
-      const tail = sessions.value.filter((s) => !seen.has(s.id));
-      const merged = [...page.list, ...tail];
-      sessions.value = merged;
-      total.value = Math.max(page.total, merged.length);
-      hasMore.value = merged.length < total.value;
-    } else {
-      loadedPages.value = 1;
-      sessions.value = page.list;
-      total.value = page.total;
-      hasMore.value = page.hasMore;
-    }
+    // Revalidate all previously loaded pages rather than retaining revoked conversations.
+    const target = Math.max(limit.value, nextOffset.value);
+    const fresh = new Map();
+    let page, offset = 0;
+    do {
+      const size = Math.min(1000, target - offset);
+      const result = await props.api("/debug/sessions?limit=" + size + "&offset=" + offset, "GET", undefined, { signal });
+      if (disposed || current !== version) return;
+      page = parsePage(result);
+      for (const row of page.list) fresh.set(row.id, row);
+      const next = result?.nextOffset ?? offset + page.list.length;
+      if (next <= offset) { page.hasMore = false; break; }
+      offset = next;
+    } while (page.hasMore && offset < target);
+    sessions.value = [...fresh.values()];
+    nextOffset.value = offset;
+    total.value = page.total;
+    hasMore.value = page.hasMore;
   } catch (e) {
-    if (!disposed && current === version) error.value = e.message || "加载调试会话失败";
+    if (!disposed && current === version) {
+      if ([401,403,404].includes(e.status)) sessions.value = [];
+      error.value = e.message || "加载调试会话失败";
+    }
   } finally {
     if (!disposed && current === version) {
       busy.value = false;
@@ -71,7 +76,7 @@ async function loadMore() {
   const current = ++version;
   loadingMore.value = true;
   error.value = "";
-  const offset = sessions.value.length;
+  const offset = nextOffset.value;
   try {
     const result = await props.api(`/debug/sessions?limit=${limit.value}&offset=${offset}`);
     if (disposed || current !== version) return;
@@ -80,9 +85,9 @@ async function loadMore() {
     const appended = page.list.filter((s) => !seen.has(s.id));
     const merged = appended.length ? [...sessions.value, ...appended] : sessions.value;
     sessions.value = merged;
-    loadedPages.value += 1;
     total.value = Math.max(page.total, merged.length);
-    hasMore.value = page.hasMore && appended.length > 0 && merged.length < total.value;
+    nextOffset.value = result?.nextOffset ?? offset + page.list.length;
+    hasMore.value = page.hasMore && nextOffset.value > offset;
   } catch (e) {
     if (!disposed && current === version) error.value = e.message || "加载更多会话失败";
   } finally {
@@ -161,9 +166,9 @@ onBeforeUnmount(() => {
           <button v-for="session in group.sessions" :key="session.id" type="button" class="debug-session" :class="{ selected: selected === session.id }" :aria-current="selected === session.id ? 'true' : undefined" :title="session.title" @click="selected = session.id">
             <span class="debug-kind"><Icon :name="icons[session.kind] || 'code'" :size="16" /></span>
             <span class="debug-session-body">
-              <span class="debug-row"><strong>{{ session.employeeName }}</strong><span class="debug-label">{{ labels[session.kind] }}</span><span v-if="session.running" class="debug-running" aria-label="执行中"><span class="dot ok pulse"></span>执行中</span></span>
-              <span v-if="!group.taskId" class="debug-title">{{ session.title }}</span>
-              <span class="debug-secondary"><span class="debug-owner" :title="'归属用户：' + (session.ownerName || '未归属')">{{ session.ownerName || '未归属' }}</span><span class="debug-model" :title="(session.scene || 'lightweight') + ' · ' + (session.model || '默认模型')">{{ session.model || '默认模型' }}</span><code :title="'会话 ID：' + session.id">{{ session.id.slice(0, 8) }}</code></span>
+              <span class="debug-row"><strong>{{ session.employeeName }}</strong><span class="debug-label">{{ session.sharedDialog ? "共享沟通" : labels[session.kind] }}</span><span v-if="session.running" class="debug-running" aria-label="执行中"><span class="dot ok pulse"></span>执行中</span></span>
+              <span v-if="!group.taskId" class="debug-title">{{ session.sharedDialog ? "对话用户：" + session.speakerName : session.title }}</span>
+              <span class="debug-secondary"><span class="debug-owner" :title="'归属用户：' + (session.ownerName || '未归属')">{{ session.ownerName || '未归属' }}</span><span class="debug-model" :title="(session.scene || 'lightweight') + ' · ' + (session.model || '默认模型')">{{ session.model || '默认模型' }}</span><code :title="(session.sharedDialog ? '只读调试标识：' : '会话 ID：') + session.id">{{ session.sharedDialog ? session.id.slice(7, 15) : session.id.slice(0, 8) }}</code></span>
             </span>
             <span class="debug-session-end"><time :title="formatBeijing(session.createdAt)">{{ formatBeijing(session.createdAt).slice(5, 16) }}</time><Icon :name="session.localAgent ? 'laptop' : 'server'" :size="12" :title="session.localAgent ? '客户端 · ' + (session.clientName || session.clientId) : '服务端'" /></span>
           </button>

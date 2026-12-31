@@ -18,6 +18,7 @@ import { isPartialDelivery } from "../../../shared/task-delivery.js";
 import { chatVersionIndex } from "../../core/chat-version-index";
 import { committedArchiveMedia, verifiedVideoBuffer } from "../../core/verification-media";
 import { botMigration } from "../../core/bot-group-migration";
+import { SHARED_VIEW, sharedDebugCards, sharedDebugPage } from "../../core/shared-dialog-debug";
 import {
   botAccess, botAlerts, botDialog, BOT_ARCHIVE, BOT_SHARE, changeShare, cleanTag, currentTag, dialogHistory,
   getShare, historyPublicationGrant, memberPermissions, sharedTask, tagCommand, taskCreator, taskTag, botTagCatalog, registerBotTag, type BotShare,
@@ -1014,6 +1015,10 @@ export default defineEventHandler(async (event) => {
         "Debug route not found",
       );
       setHeader(event, "Cache-Control", "no-store");
+      if (path[2]?.startsWith(SHARED_VIEW)) {
+        check(!isExport,404,"Debug session not found");
+        return sharedDebugPage(store,user,path[2],getRequestURL(event).searchParams);
+      }
       if (isExport) {
         const session = await store.session(path[2]).catch(() => undefined);
         check(session && await auth.canDebugDialog(user, session), 404, "Debug session not found");
@@ -1107,8 +1112,13 @@ export default defineEventHandler(async (event) => {
         ? await store.employeeSessionsPage({ limit: empLimit, offset: empOffset })
         : { sessions: [] as Session[], total: (await store.employeeSessionsPage({ limit: 1, offset: 0 })).total, hasMore: false };
       const tasksById = await store.employeeTasksByIds(empPage.sessions.map((session) => session.taskId || "").filter(Boolean));
-      const allowed = await Promise.all(empPage.sessions.map(s => auth.canDebugDialog(user, s)));
+      const memberCards = await sharedDebugCards(store,user,empPage.sessions,profiles,users);
+      const allowed = await Promise.all(empPage.sessions.map(s => s.botUserId ? memberCards.has(s.id) : auth.canDebugDialog(user,s)));
       const mappedEmployeeSessions = empPage.sessions.filter((_, i) => allowed[i]).map((session) => {
+        // The normal slimSession projection is not safe for a shared member DM.
+        const card = memberCards.get(session.id);
+        if (card) return { ...card, ...owner(card.ownerId), running:engine.active.has(session.id),
+          taskText:"", taskId:undefined, scheduleTemplateId:undefined, silent:undefined };
         const linked = session.taskId ? tasksById.get(session.taskId) : undefined;
         const employeeId = session.employeeId || linked?.employee || "";
         const profile = profiles.get(employeeId);
@@ -1134,10 +1144,12 @@ export default defineEventHandler(async (event) => {
       const total = filterTemplateId || excludeSilent
         ? (empPage.hasMore ? offset + items.length + 1 : offset + items.length)
         : narratorCount + empPage.total;
-      const hasMore = filterTemplateId || excludeSilent ? empPage.hasMore : offset + items.length < total;
+      // Advance over scanned rows even when every item on a page was filtered out.
+      const nextOffset = offset + narratorSlice.length + empPage.sessions.length;
+      const hasMore = nextOffset < narratorCount || empPage.hasMore;
       setHeader(event, "X-Total-Count", String(total));
       setHeader(event, "X-Has-More", hasMore ? "1" : "0");
-      return paged ? { sessions: items, total, hasMore, limit, offset } : items;
+      return paged ? { sessions: items, total, hasMore, limit, offset, nextOffset } : items;
     }
     if (path[0] === "bootstrap" && method === "GET") {
       return await buildBootstrap(engine, store, auth, user);
