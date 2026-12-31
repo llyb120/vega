@@ -1853,6 +1853,8 @@ export class Tools {
       }
       if (transfer && def.name === "employee_task_inspect")
         def.parameters.properties.indexOnly = {type:"boolean",description:"section=step_output 指定 step，仅列当前可转存版本，不读取正文到上下文。"};
+      if (lines && def.name === "write")
+        def.parameters.properties._waitForEvent = {type:"boolean",description:"仅规划在途、整批只写且写完无其他可做时，最后一项传 true。全成功才等首个新回执。"};
       if (transfer && def.name === "write") {
         def.parameters.properties.fromStep = structuredClone(FROM_STEP);
         def.parameters.required = ["path"];

@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { AsyncCoordinator } from "../server/core/async-coordinator";
 import { MCP } from "../server/core/mcp";
 import { Catalog } from "../server/core/catalog";
 import { Chrome } from "../server/core/chrome";
@@ -102,12 +103,21 @@ test("pinned exports cannot switch versions, follow links, escape scratch or rep
   } finally { await rm(cwd,{recursive:true,force:true}); }
 });
 
-async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"updated"|"scope"|"publish" = "auto", fanout?:"fast"|"late"|"legacy") {
+async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"updated"|"scope"|"publish" = "auto", fanout?:"fast"|"late"|"legacy"|"idle"|"yield"|"error") {
   const store=await Store.open(":memory:");
   const dir=await mkdtemp(join(tmpdir(),"workline-engine-"));
   const engine=await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(),""));
   engine.employee.closed=true;
   const original = MCP.prototype.execute;
+  const originalWait = AsyncCoordinator.prototype.wait;
+  const measure = fanout==="idle" || fanout==="yield" || fanout==="error";
+  const latch=()=>{
+    let resolve!:()=>void;
+    const promise=new Promise<void>(r=>{resolve=r;});
+    return {promise,resolve};
+  };
+  const releaseLookup=latch(), releasePlan=latch();
+  let idle=0, readSeen=false, fixed=false;
   try {
     await store.put("models.dev",{at:Date.now(),data:{}});
     await store.put("config",{model:"p/main",scenes:{scheduler_main:["p/main"],lightweight:["p/main"],planner:["p/main"],verifier:["p/main"]},
@@ -130,6 +140,15 @@ async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"up
     let n=0, overlap=false, version="", continued=false;
     const trigger=join(dir,"trigger.txt");
     let queries=0, copiedBeforeLookup=false;
+    // Both arms get identical events: first idle wait unlocks the lookup;
+    // the next wait after the model sees that result unlocks the planner.
+    if(measure) AsyncCoordinator.prototype.wait=async function(state,signal){
+      if(this.planning){
+        if(readSeen) releasePlan.resolve();
+        else releaseLookup.resolve();
+      }
+      await originalWait.call(this,state,signal);
+    };
     if(fanout){
       await store.save("employee-capabilities",emp.employeeId,{mcp:{fixture:{readOnlyTools:["lookup"]}}});
       await writeFile(trigger,"copy the selected version");
@@ -145,6 +164,7 @@ async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"up
           if(await readFile(note,"utf8").catch(()=>"")==="second wave"){copiedBeforeLookup=true;break;}
           await new Promise(r=>setTimeout(r,10));
         }
+        if(measure) await releaseLookup.promise;
         return {content:[{type:"text",text:"Fixture record."}]};
       }) as typeof MCP.prototype.execute;
     }
@@ -160,6 +180,7 @@ async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"up
           if(await readFile(note,"utf8").catch(()=>"")==="second wave"){continued=true;break;}
           await new Promise(r=>setTimeout(r,10));
         }
+        if(measure) await releasePlan.promise;
         return {role:"assistant",text:design};
       }
       if(scene==="verifier"){
@@ -206,9 +227,28 @@ async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"up
       }
       if (slow && n===(fanout?4:3)) {
         assert(ts.some(m=>m.asyncPending));
-        return reply(call("independent","write",{path:note,content:"second wave"}));
+        if(measure){
+          assert(defs.find(d=>d.name==="write")?.parameters.properties._waitForEvent);
+          assert(ts.some(m=>m.asyncPending && m.text?.includes("_waitForEvent")));
+        }
+        if(fanout==="error") return reply(call("bad","write",{path:note,content:"invalid",fromStep:{taskId:old,step:6,version},_waitForEvent:true}));
+        return reply(call("independent","write",{path:note,content:"second wave",...(fanout==="yield"&&{_waitForEvent:true})}));
       }
-      if (slow && !rows.some(m=>m.backgroundReceipt && m.text?.includes(variant==="explicit"?"规划器已结合":"coding_plan_ready"))) {
+      if(fanout==="error" && !fixed){
+        assert(ts.some(m=>m.callId==="bad" && m.error));
+        assert(!ts.some(m=>m.asyncObservation),"the failed write must not wait");
+        fixed=true;
+        return reply(call("fixed","write",{path:note,content:"second wave",_waitForEvent:true}));
+      }
+      if(measure && !rows.some(m=>m.backgroundReceipt && m.text?.includes("规划器已结合"))){
+        readSeen=rows.some(m=>m.backgroundReceipt && m.text?.includes("Fixture record."));
+        if(!readSeen) idle++;
+        assert(n<9,"missing planner or read");
+        return {role:"assistant",text:"等待。"};
+      }
+      // Even a fast fixture planner can exceed the coalescing window on a
+      // loaded runner. Don't count a rejected write as the approved edit.
+      if ((slow || ts.some(m=>m.callId==="draft" && m.asyncPending)) && !rows.some(m=>m.backgroundReceipt && m.text?.includes(variant==="explicit"?"规划器已结合":"coding_plan_ready"))) {
         if(n>6) throw Error("missing background plan");
         return reply(call("early"+n,"write",{path:file,content:"NEVER"}));
       }
@@ -218,6 +258,7 @@ async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"up
         await assert.rejects(readFile(dependent),{code:"ENOENT"});
         return reply(call("approved","write",{path:file,content:"export function run() { return existingApi(); }"}));
       }
+      if(mixed) assert(ts.some(m=>m.callId==="approved" && !m.error && !m.asyncPending));
       if(mixed && !ts.some(m=>m.callId==="back"))return reply(call("back","read",{path:file}),
         ...(slow?[call("noteCheck","read",{path:note})]:[]));
       if(variant==="publish"){
@@ -254,6 +295,14 @@ async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"up
       assert.deepEqual(roles,[]);
       return;
     }
+    if(mixed){
+      const approved=tools.filter(m=>m.callId==="approved");
+      const plans=tools.filter(m=>m.codingAdvice?.status==="planned");
+      assert.equal(plans.length,1,debug);
+      assert.equal(approved.length,1,debug);
+      assert(!approved[0].error && !approved[0].asyncPending && plans[0].seq! < approved[0].seq!,debug);
+      assert(tools.filter(m=>m.callId?.startsWith("early")).every(m=>m.error),debug);
+    }
     if(variant==="publish"){
       assert.equal(t.status,"waiting",debug);
       assert.equal(await readFile(note,"utf8"),"release note");
@@ -274,6 +323,11 @@ async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"up
         assert(tools.slice(1,5).filter(m=>m.callId!=="copy").every(m=>m.error || m.asyncPending),debug);
       }
       if(slow){
+        if(measure){
+          assert(readSeen,"the first unrelated read must wake the model before the planner");
+          assert.equal(idle,fanout==="idle"?1:0);
+          assert.equal(n,fanout==="yield"?8:9);
+        }
         assert(continued,"the second wave must make progress before the planner returns");
         assert.equal(tools.filter(m=>m.asyncObservation).length,fanout==="late"?3:fanout?2:1);
         if(fanout){
@@ -282,13 +336,16 @@ async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"up
           assert.equal(tools.filter(m=>m.callId==="slow" && m.asyncPending).length,1);
           assert.equal(tools.filter(m=>m.callId==="slow" && m.asyncObservation && !m.error).length,1);
         }
-        assert(tools.filter(m=>m.callId?.startsWith("early")).every(m=>m.error));
       }
-      assert.equal(tools.filter(m=>m.codingAdvice?.status==="planned").length,1);
       assert.match(await readFile(file,"utf8"),/existingApi/);
       await assert.rejects(readFile(join(dir,"other.ts")),{code:"ENOENT"});
     }
-  } finally {if(fanout) MCP.prototype.execute=original;await engine.close();await store.close();await rm(dir,{recursive:true,force:true});}
+  } finally {
+    if(measure) AsyncCoordinator.prototype.wait=originalWait;
+    releaseLookup.resolve();releasePlan.resolve();
+    if(fanout) MCP.prototype.execute=original;
+    await engine.close();await store.close();await rm(dir,{recursive:true,force:true});
+  }
 }
 test("real task: a long historical source travels by pinned reference, not generated content",()=>worker(false));
 test("real task: only the engineering line waits, one plan, no replay, verification survives intent switch",()=>worker(true));
@@ -297,6 +354,33 @@ test("formal consult plus independent work also yields across turns",()=>worker(
 test("a fast read drives another real turn before the planner and a slow public lookup finish",()=>worker(true,true,"explicit","fast"));
 test("an omitted planner mode advances a fast independent read just like explicit design",()=>worker(true,true,"explicit","legacy"));
 test("an all-pending wave waits for the first observation, not another empty turn",()=>worker(true,true,"explicit","late"));
+test("unmarked write still hands off immediately to the model",{timeout:10000},()=>worker(true,true,"explicit","idle"));
+test("last independent write can yield until the first read, saving one empty turn",{timeout:10000},()=>worker(true,true,"explicit","yield"));
+test("failed final write is corrected before waiting",{timeout:10000},()=>worker(true,true,"explicit","error"));
+test("reads ready during the model call do not wait for a pending plan or consume later events",{timeout:5000},async t=>{
+  const store=await Store.open(":memory:");
+  const root=await store.newSession({asyncCoordinator:true,workLinesV1:true});
+  const c=new AsyncCoordinator(root,2,async()=>assert.fail(),assert.fail,text=>text);
+  let release!:()=>void;
+  const plan=new Promise<void>(r=>{release=r;});
+  const delivered:string[]=[];
+  const receipt=(id:string)=>async()=>{delivered.push(id);return {value:{ok:true}};};
+  try{
+    c.trackPlan(call("plan","consult",{}),plan,receipt("plan"));
+    for(const id of ["a","b"]) c.trackRead(call(id,"read",{}),Promise.resolve(),receipt(id));
+    await new Promise<void>(r=>setImmediate(r));
+    await c.wait({steer:[]},t.signal);
+    await c.flush(store,()=>assert.fail());
+    assert.deepEqual(delivered,["a","b"]);
+    assert(c.planning);
+    const next=c.wait({steer:[]},t.signal);
+    release();
+    await next;
+    await c.flush(store,()=>assert.fail());
+    assert.deepEqual(delivered,["a","b","plan"]);
+    assert(!c.busy);
+  }finally{release();await c.close();await store.close();}
+});
 test("a superseded reference does not silently switch to new bytes",()=>worker(false,false,"updated"));
 test("changing the audience after selection invalidates a transfer",()=>worker(false,false,"scope"));
 test("publishing requires an aligned current revision; edits invalidate it and no draft is replayed",()=>worker(true,false,"publish"));

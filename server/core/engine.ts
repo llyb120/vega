@@ -5564,7 +5564,14 @@ export class Engine {
         if(observing&&sliceTurns>=2)return;
         // A completed query can drive the next decision even when an unrelated
         // delegate didn't request continueWork. Bookkeeping alone cannot.
-        if (awaitExpertEvent || (waitForPhase && !hasActionableResult(calls, outcomes)))
+        // A completed write is normally actionable. Only the model knows when
+        // this wave ends the available work; never infer it from a file or text.
+        // Keep real writes visible to the loop guard and wake on ANY receipt.
+        const yieldAfterWrites = session.workLinesV1 && coordinator?.planning && !coordinator.unanswered.length &&
+          !forceWrapUpReason && calls.at(-1)?.arguments._waitForEvent === true &&
+          calls.every((c, i) => c.name === "write" && !prerequisiteFailed(outcomes[i]) &&
+            !outcomes[i].value?.running && !outcomes[i].asyncPending);
+        if (awaitExpertEvent || yieldAfterWrites || (waitForPhase && !hasActionableResult(calls, outcomes)))
           await coordinator!.wait(state, control.signal);
         // Yield Point 1: Cooperative turn-boundary time-slicing (zero overhead when uncontended; skips physical-desktop computer tasks).
         if (
@@ -7452,7 +7459,7 @@ export class Engine {
                 return planned;
               });
               return { codingGate:true, asyncPending, value:{executed:false, running:true,
-                code:"coding_plan_pending", ...asyncPending, next:"正在只读规划，本项未执行。继续独立工作，不重发；无其他工作则等待自动交回。" } };
+                code:"coding_plan_pending", ...asyncPending, next:"正在只读规划，本项未执行。继续独立工作，不重发；若仅剩独立写入，最后一个 write 传 _waitForEvent:true，成功后自动等首个回执，无需回复等待。" } };
             };
             if (planningLine) {
               if (guardTaskHistory) await guardTaskHistory();
