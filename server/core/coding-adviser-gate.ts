@@ -933,7 +933,9 @@ export class CodingAdviserGate {
       return blocked("coding_publish_alone", "请在实施、验证回执返回后单独发布本次成果。");
     // A model choice of lightweight is *not* a non-coding classification. Respect
     // an explicit general deliverable (e.g. a data analysis using a helper script).
-    const known = s.kind || task.workKind || (task.profile === "coding" ? "coding" : undefined);
+    // A later formal review in this same task supersedes a cached general classification.
+    const known = lines && task.workKind === "coding" ? "coding"
+      : s.kind || task.workKind || (task.profile === "coding" ? "coding" : undefined);
     const explicitCode = calls.some(c => c.name === "delegate" && c.arguments.scene === "coding" && !c.arguments.readOnly ||
       c.name === "code_agent" && !c.arguments.readOnly);
     const windows = this.root.localPlatform === "windows" || /^[A-Za-z]:[\\/]/.test(this.root.cwd || "");
