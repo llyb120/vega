@@ -55,7 +55,9 @@ export class RepetitionGuard {
 }
 
 export type Emit = (type: string, data?: any) => void;
+export type RepetitionStream = "text" | "thinking" | "tool_args";
 export class ProviderError extends Error {
+  repetitionStream?: RepetitionStream;
   providerScope?: ProviderScope;
   provider?: string;
   modelSelection?: string;
@@ -75,11 +77,13 @@ export class ProviderError extends Error {
       emptyKind?: EmptyKind;
       outputTokens?: number;
       outputLengthDiagnostic?: OutputLengthDiagnostic;
+      repetitionStream?: RepetitionStream;
       cause?: unknown;
     },
   ) {
     super(message, meta?.cause !== undefined ? { cause: meta.cause } : undefined);
     if (meta) {
+      this.repetitionStream = meta.repetitionStream;
       this.providerScope = meta.providerScope;
       this.provider = meta.provider;
       this.modelSelection = meta.modelSelection;
@@ -1639,7 +1643,7 @@ export class Providers {
       if (guard.push(chunk) || combinedToolArgsGuard.push(chunk)) {
         if (session) this.reset(session);
         void response.body?.cancel().catch(() => {});
-        throw new ProviderError(REPETITIVE_OUTPUT_ERROR, 0, "repetitive");
+        throw new ProviderError(REPETITIVE_OUTPUT_ERROR, 0, "repetitive", { repetitionStream: "tool_args" });
       }
     };
     const protocolText = protocolGuard ? new ProtocolTextGate() : undefined;
@@ -1649,7 +1653,7 @@ export class Providers {
       if (hit) {
         if (session) this.reset(session);
         void response.body?.cancel().catch(() => {});
-        throw new ProviderError(REPETITIVE_OUTPUT_ERROR, 0, "repetitive");
+        throw new ProviderError(REPETITIVE_OUTPUT_ERROR, 0, "repetitive", { repetitionStream: kind === "thinking_delta" ? "thinking" : "text" });
       }
       if (kind === "thinking_delta") {
         if ((result.thinking?.length || 0) + value.length > DEFAULT_SSE_MAX_THINKING_CHARS) {

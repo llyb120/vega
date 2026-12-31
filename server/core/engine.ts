@@ -1,3 +1,4 @@
+import { dmRecovery, DmRetryBlocked, repetitionNotice } from "./dm-repetition";
 import {OBSERVER,quietObservation} from "./rsi-observation";
 import {rsiScopeTurn} from "./rsi-scope";
 import { ProviderRawJournal } from "./provider-raw-journal";
@@ -2883,6 +2884,7 @@ export class Engine {
       }
     };
     let dmTurnUserSeq = 0;
+    let dmRepetition: Message["dmRepetition"];
     let dmCadenceCandidate=false,dmRsiControlCandidate=false;
     let dmQuoteDecision:QuoteDecision|undefined;
     let dmReactionKey: string | undefined;
@@ -4303,6 +4305,19 @@ export class Engine {
           reply = { role: "assistant", text: rsiPlan.regrant?"已在原事项记录新的持续委托。旧委托保持停止，后续只按这次授权核查和交付。":rsiPlan.cadenceMinutes?"继续原来这件事。每批工作完成后，等 "+rsiPlan.cadenceMinutes+" 分钟再检查；有新的就续做，无新的就静默。可在这件事项或意图中暂停、继续或停止。":rsiPlan.continuing?"继续原来这件事，不重开这一批。原任务交付后，我会按你刚说的范围持续跟进。":"已记下这条持续委托。我会按你指定的范围找活，逐项核验后交付。可在这件事项或意图中暂停、继续或停止。" };
           emit("message_start", { scene: session.scene });
         }
+        // Only a real, newly admitted human DM can reopen an interrupted turn.
+        // Run after host-only decisions; never rehydrate retired history.
+        const dmModelKey = dmActor && dmHumanSeq && dmHumanSeq === dmTurnUserSeq &&
+          !rsiNatural && !cadenceChange && !rsiPlan && !mayHaveActed && !state.steer.length
+          ? createHash("sha256").update(lastModelKey).digest("hex") : undefined;
+        const repair = dmModelKey && dmActor && dmHumanSeq
+          ? dmRecovery(canonicalView, dmActor, dmHumanSeq, dmModelKey) : undefined;
+        if (repair) {
+          const keep = (m: Message) => !m.seq || !repair.skip.has(m.seq);
+          // Do not anchor measured usage against the unfiltered, longer prefix.
+          view = view.filter(keep);
+          canonicalView = canonicalView.filter(keep);
+        }
         for (let attempt = 0; !rsiNatural && !cadenceChange && !rsiPlan && attempt <= 5; attempt++) {
           emit("message_start", {
             model: model.selection,
@@ -4349,7 +4364,8 @@ export class Engine {
               session.scene,
               tools.context.historyOptions(),
               ctxCalibration,
-              lengthRecovery ? lengthRecoveryHint : (protocolRetried || protocolResume) ? PROTOCOL_REPAIR_HINT : reactionKey ? stickerTurnHint(reactionKey) : undefined,
+              lengthRecovery ? lengthRecoveryHint : (protocolRetried || protocolResume) ? PROTOCOL_REPAIR_HINT :
+                repair?.hint ?? (reactionKey ? stickerTurnHint(reactionKey) : undefined),
               protocolProjection ? (protocolGuard ? true : "isolate") : false,
             ).finally(() => { streamOpen = false; });
             if (protocolRetried || protocolResume) {
@@ -4441,7 +4457,16 @@ export class Engine {
           } catch (e: any) {
             control.signal.throwIfAborted();
             if (isTokenBudgetTrippedError(e)) throw e;
-            if (e.kind === "repetitive") throw e;
+            if (e.kind === "repetitive") {
+              if (dmActor && e instanceof ProviderError && e.repetitionStream) {
+                const modelKey = model === roundModel && dmModelKey
+                  ? dmModelKey : createHash("sha256").update(this.modelAccountingKey(model)).digest("hex");
+                dmRepetition = { stream: e.repetitionStream, modelKey,
+                  ...(repair?.stalled && repair.previous?.modelKey === modelKey &&
+                    repair.previous.stream === e.repetitionStream && { repeated: true }) };
+              }
+              throw e;
+            }
             if (e.kind === "protocol_output") {
               reply = undefined;
               this.providers.resetCheckpoints(key);
@@ -5576,7 +5601,7 @@ export class Engine {
         !isTokenBudgetTrippedError(raw) && (raw as any).kind !== "protocol_output" &&
         ((raw as any).providerScope === "system" ||
           (raw instanceof ProviderError && raw.providerScope !== "user"));
-      if (isOpaqueSystemError) {
+      if (isOpaqueSystemError && !dmRepetition) {
         const causeMsg = raw.cause instanceof Error
           ? String(redact.value(raw.cause.message || String(raw.cause)))
           : raw.cause !== undefined
@@ -5599,6 +5624,7 @@ export class Engine {
         });
         safe = sanitizeOpaqueProviderError(raw, "system", false);
       }
+      if (dmRepetition) safe = repetitionNotice(dmRepetition);
       error = raw.message === safe
         ? raw
         : Object.assign(new Error(safe, { cause: raw }), {
@@ -5608,12 +5634,15 @@ export class Engine {
             ...((raw as any).providerScope ? { providerScope: (raw as any).providerScope } : {}),
             ...((raw as any).requestId ? { requestId: (raw as any).requestId } : {}),
           });
-      if (session?.employeeId && !session.taskId && !control.signal.aborted) {
+      // A refused retry has no failed model turn or pending calls. Keep the
+      // user's bubble, show the live error banner, and don't stack new markers.
+      if (!(raw instanceof DmRetryBlocked) && session?.employeeId && !session.taskId && !control.signal.aborted) {
         const errReplyTo = !session.groupId && dmTurnUserSeq > 0 ? dmTurnUserSeq : undefined;
         const errTopicTaskId = !session.groupId ? (dmTurnTopicTaskId ?? (dmTurnTaskIds.size === 1 ? [...dmTurnTaskIds][0] : undefined)) : undefined;
         const failure = await this.store.append(key, {
           role: "assistant",
-          text: `本轮未完成：${safe}\n已执行的操作仍保留，可补充消息继续。`,
+          ...(dmRepetition && { dmRepetition }),
+          text: dmRepetition ? safe : `本轮未完成：${safe}\n已执行的操作仍保留，可补充消息继续。`,
           error: true,
           ...(errReplyTo ? { replyToSeq: errReplyTo } : {}),
           ...(errTopicTaskId ? { topicTaskId: errTopicTaskId } : {}),
@@ -5639,9 +5668,9 @@ export class Engine {
       if (workspaceOwner && session?.taskId && !session.phaseRole && workspaceIdle) workspaceOwner.retainWorkspace(session.taskId, workspaceIdle);
       try {
         await awaitPendingCheckpoint();
-        if (session && turnStarted && (error || control.signal.aborted)) {
+        if (session && turnStarted && ((error && !(error instanceof DmRetryBlocked)) || control.signal.aborted)) {
           const abortReason = this.isShutdownAbort(control.signal) ? "restart" : control.signal.aborted ? "stopped" : "error";
-          await this.recoverPending(key, abortReason, abortReason === "error" ? String(error?.message || error || "") : undefined,
+          await this.recoverPending(key, abortReason, abortReason === "error" && !dmRepetition ? String(error?.message || error || "") : undefined,
             true, false, false, providerOutputLength);
         }
         try { await tools?.close(workspaceIdle); }
