@@ -1044,7 +1044,6 @@ test("planner needs_recon defers design locking until repo/spec is ready, keeps 
 });
 
 test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.ref reuses planner into implementation, and legacy V2 frozenSystem upgrades once; (2) plan-only task runs planner+audit without verifier or future check gaps even when verifier has no model", async () => {
-  const { FROZEN_SYSTEM_VERSION } = await import("../server/core/prompt");
 
   // --- Workflow 1: Coding task with research report -> blocked change plan -> planner -> stepOutput.ref -> implementation -> verifier -> audit ---
   {
@@ -1239,7 +1238,7 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
       assert.deepEqual(graph.calls.map((c) => c.role), ["planner", "verifier"], "planner runs once before change-plan output and is reused for coding");
 
       const upgradedSession = await store.session(preRoot.id);
-      assert.equal(upgradedSession.frozenSystemVersion, FROZEN_SYSTEM_VERSION);
+      assert.equal(upgradedSession.frozenSystemVersion, 10, "modern coordinator upgrades its own frozen prefix version");
       assert.doesNotMatch(observedSystems[0], /stale-v8-system/);
       assert.match(observedSystems[0], /开始代码调研.*先单独调用 consult/);
       assert.match(observedSystems[0], /单纯拉取仓库.*无需规划/);

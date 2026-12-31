@@ -79,6 +79,8 @@ jobs:
           node --import tsx --test --test-concurrency=1 --test-timeout=120000
           tests/bash-peek-observer.test.ts
           tests/bash-observation-http.test.ts
+      - name: Real UI specialist routing and visual model eligibility
+        run: node --import tsx --test --test-concurrency=1 --test-timeout=120000 tests/ui-polish-routing-http.test.ts
       - name: Task engine, coding advisers, and delivery regressions
         run: >-
           node --import tsx --test --test-timeout=30000

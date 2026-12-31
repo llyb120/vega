@@ -417,6 +417,29 @@ export function uiPolishPrimaryModel(config: Config): string | undefined {
   }
   return sceneModels(config, "computer")[0];
 }
+/** Resolve only the current configuration's ordered visual candidates. Catalog
+ * metadata (including dynamic and personal providers) must prove image support;
+ * this is not permission to introduce an unconfigured model or another account.
+ * A preferred ID is used only if it still belongs to the configured candidates. */
+export async function resolveUiPolishModel(
+  config: Config, resolve: (id: string) => Promise<Model>, preferred?: string, known?: Model,
+): Promise<{ model?: Model; unresolved: boolean }> {
+  const ids = uiPolishCandidateModels(config);
+  const ordered = preferred && ids.includes(preferred) ? [preferred, ...ids.filter(id => id !== preferred)] : ids;
+  let unresolved = false;
+  for (const id of ordered) {
+    try {
+      const model = known?.selection === id ? known : await resolve(id);
+      if (model.selection !== id) { unresolved = true; continue; }
+      if (model.supportsImages) return { model, unresolved };
+    } catch {
+      unresolved = true;
+    }
+  }
+  return { unresolved };
+}
+export const UI_POLISH_MODEL_MISSING = "UI 视觉精调需要支持图片的模型。当前 UI 精调、主执行、沟通与任务起步、浏览器场景均无已确认支持图片的可用模型；请到设置选择支持图片的模型。不是浏览器扩展连接问题。";
+export const UI_POLISH_MODEL_UNVERIFIED = "UI 视觉精调暂不可用：已配置模型的图片能力无法完全核实，请检查当前模型目录或配置；不要把这种情况当作浏览器扩展连接问题。";
 export function validateCodingExecutor(value: unknown) {
   assert(value === undefined || value === "model" || value === "codex" || value === "antigravity", "Invalid coding executor");
 }

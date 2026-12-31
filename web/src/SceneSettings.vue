@@ -355,11 +355,11 @@ async function save() {
         <template v-if="isInheriting(key)">
           <p v-if="adminSceneReady[key] === true" class="opaque-status ok">
             <Icon name="check" :size="14" />
-            <span>已复用管理员配置（可用）· 管理员具体服务商、模型与密钥不可见</span>
+            <span>{{ key === "ui_polish" ? "已复用管理员静态配置，执行时仍核验图片能力" : "已复用管理员配置（可用）" }} · 管理员具体服务商、模型与密钥不可见</span>
           </p>
           <p v-else-if="adminSceneReady[key] === false" class="opaque-status warn">
             <Icon name="alert" :size="14" />
-            <span>{{ schedulerRoles[key]?.[2] || "管理员暂未配置此场景（暂不可用，可切换为「使用我的模型」）" }}</span>
+            <span>{{ key === "ui_polish" ? "管理员静态配置尚未确认图片能力；执行时会按当前已配置模型的目录能力判断，也可切换为「使用我的模型」" : schedulerRoles[key]?.[2] || "管理员暂未配置此场景（暂不可用，可切换为「使用我的模型」）" }}</span>
           </p>
           <p v-else class="opaque-status">
             <Icon name="lock" :size="14" />

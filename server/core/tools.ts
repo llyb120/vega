@@ -164,8 +164,9 @@ import {
   frameEvidenceSources, frameRecoveryCurrent, mainCoverage, upsertTaskBriefNote,
 } from "./phase-context";
 import { EVIDENCE_LIMIT, EVIDENCE_GUIDE, REVIEW_LIMIT, buildCoverageSummary, COVERAGE_BATCH, COVERAGE_SOURCE_LIMIT, coverageAnchors, canonicalMainSeq, localCoverageReference, receiptDigest, type CoverageIssue, type CoverageSummary } from "./coverage";
-import { externalCoding, sceneAvailable, sceneModels, maskedConfig, resolveContextMode } from "./config";
-import { OPAQUE_ADMIN_MODEL_LABEL } from "../../shared/user-config";
+import { externalCoding, sceneAvailable, sceneModels, maskedConfig, resolveContextMode, uiPolishCandidateModels, resolveUiPolishModel, UI_POLISH_MODEL_MISSING, UI_POLISH_MODEL_UNVERIFIED, type EffectiveConfig } from "./config";
+import { createHash } from "node:crypto";
+import { OPAQUE_ADMIN_MODEL_LABEL, isUserScopedSelection, stripUserPrefix } from "../../shared/user-config";
 import { omitPlaceholders } from "./tool-args";
 import { cleanCheckoutKey, observeGit, shellLocation } from "./coding-receipt-scope";
 import { normalizeCompletionCoverage } from "./coverage-submission";
@@ -1175,7 +1176,7 @@ export class Tools {
           : "[编码执行器] 原 CLI 配置已变化，暂停编码并请用户核实，不切换执行器。");
       } else if (cli) parts.push(`[编码执行器] code_agent 交由 ${cli} CLI。task 写明编码目标、约束、分支与验收条件；不传秘密或全部历史；完成后先核对 evidence，再按需调用 browser_agent 验收，失败不自动重试或改用模型开发。`);
     }
-    const availability = this.availabilityRule();
+    const availability = await this.availabilityRule(model);
     if (availability) parts.push(availability);
     if (ctx.kind === "normal" && names.has("employee_status")) parts.push(NORMAL_SESSION_EMPLOYEE_RULES);
     if (names.has("vega_control")) parts.push([
@@ -1193,15 +1194,79 @@ export class Tools {
     else if (ctx.recurringRun) parts.push("[周期执行] task_wait 受最大等待次数与本周期截止时间约束。禁止 task_reschedule；独立派单须有业务 dedupeKey，不能延时。");
     return parts.length ? "\n" + parts.join("\n") : "";
   }
-  availabilityRule() {
+  private uiPolishFingerprint?: { config: Config; key: string; candidates: string[] };
+  private uiPolishCheck?: {
+    key: string; at: number; pending: Promise<"ready" | "missing" | "unverified">;
+    status?: "ready" | "missing" | "unverified";
+  };
+  get checksUiPolish() {
+    return this.session.asyncCoordinator && this.offersPhaseTools && !this.session.readOnly &&
+      !this.session.novaChecks && !this.gapReviewOnly && this.rsiMode !== "scan";
+  }
+  /** Resolve only the scene selections already owned by this session. This
+   * capability check does not call a model or change the frozen permission table.
+   * Share the in-flight check and catalog's freshness window across tool rounds. */
+  private async refreshUiPolishAvailability(model?: Model) {
+    if (!this.checksUiPolish) return;
+    const config = this.config as EffectiveConfig;
+    // Engine replaces the effective configuration snapshot each round. Avoid
+    // rehashing an entire provider directory for multiple definitions/receipts
+    // on that same snapshot, or duplicating a provider shared by scene models.
+    if (this.uiPolishFingerprint?.config !== config) {
+      const candidates = uiPolishCandidateModels(config);
+      const providers = new Map<string, unknown>();
+      for (const id of candidates) {
+        const provider = stripUserPrefix(id).split("/")[0], user = isUserScopedSelection(id);
+        const scope = (user ? "user:" : "system:") + provider;
+        if (!providers.has(scope)) providers.set(scope, user ? config._userProviders?.[provider] :
+          (config._systemProviders ?? config.provider)?.[provider]);
+      }
+      // A private, per-run key only; never persist or display provider settings.
+      const key = createHash("sha256").update(JSON.stringify([config._userId, candidates, [...providers]])).digest("hex");
+      this.uiPolishFingerprint = { config, key, candidates };
+    }
+    const { key, candidates } = this.uiPolishFingerprint;
+    const previous = this.uiPolishCheck;
+    if (previous?.key === key && Date.now() - previous.at < 60_000) {
+      previous.status ??= await previous.pending;
+      return;
+    }
+    // The initial request already resolved its model under this configuration.
+    // On a configuration change, do not trust the preceding round's model.
+    const known = !previous && model && candidates.includes(model.selection) ? model : undefined;
+    const pending = (async (): Promise<"ready" | "missing" | "unverified"> => {
+      if (known?.supportsImages) return "ready";
+      const result = await resolveUiPolishModel(config, id => this.engine.catalog.resolve(config, id), undefined, known);
+      return result.model ? "ready" : result.unresolved ? "unverified" : "missing";
+    })();
+    const check = { key, at: Date.now(), pending } as NonNullable<Tools["uiPolishCheck"]>;
+    this.uiPolishCheck = check;
+    check.status = await pending;
+  }
+  uiPolishUnavailableReason(): string | undefined {
+    if (!this.checksUiPolish) return undefined;
+    const current = this.uiPolishCheck?.status;
+    if (current === "unverified") return UI_POLISH_MODEL_UNVERIFIED;
+    if (current === "missing") return UI_POLISH_MODEL_MISSING;
+    if (current === "ready" && this.session.phaseToolsFrozen && !this.session.phaseToolsFrozen.includes("ui_polish_agent"))
+      return "当前已配置支持图片的 UI 精调模型，但原会话的专家工具表已冻结，新增场景只在新执行会话生效；不在原会话绕过冻结。";
+    return undefined;
+  }
+  async availabilityRule(model?: Model) {
+    await this.refreshUiPolishAvailability(model);
     const notices: string[] = [];
     if (this.offersPhaseTools && this.session.phaseToolsFrozen) {
       const frozen = this.session.phaseToolsFrozen, available = this.availablePhaseTools();
       const disabled = frozen.filter(n => !available.includes(n)), added = available.filter(n => !frozen.includes(n));
       if (this.session.asyncCoordinator && disabled.includes("code_agent")) notices.push(MAIN_OWNS_CODING);
-      if (disabled.length) notices.push(`[阶段配置已变更] 当前不能调用：${disabled.join("、")}。`);
-      if (added.length) notices.push(`[阶段配置已变更] 新会话可用：${added.join("、")}；当前会话不增加工具。`);
+      const display = (names: string[]) => names.map(name => !this.checksUiPolish ? name
+        : name === "ui_polish_agent" ? 'delegate(scene="ui_polish")'
+          : name === "browser_agent" ? 'delegate(scene="computer")' : name).join("、");
+      if (disabled.length) notices.push(`[阶段配置已变更] 当前不能调用：${display(disabled)}。`);
+      if (added.length) notices.push(`[阶段配置已变更] 新会话可用：${display(added)}；当前会话不增加工具。`);
     }
+    const uiReason = this.uiPolishUnavailableReason();
+    if (uiReason) notices.push("[UI 校准] " + uiReason);
     if (this.session.appuseFrozen && !(this.session.localAgent && this.session.localPlatform === "windows")) notices.push("[桌面工具] 当前执行端不是 Windows 客户端，不能操作本机桌面。");
     return notices.join("\n");
   }
@@ -1209,7 +1274,7 @@ export class Tools {
   coalesceSessionSave = false;
   private availablePhaseTools() {
     return Object.entries(this.session.taskId || this.session.asyncCoordinator ? SCENES : { coding: "code_agent", ...SCENES })
-      .filter(([scene]) => sceneAvailable(this.config, scene) && (!this.session.readOnly || (scene === "coding" && !externalCoding(this.config))))
+      .filter(([scene]) => (scene === "ui_polish" && this.checksUiPolish ? this.uiPolishCheck?.status === "ready" : sceneAvailable(this.config, scene)) && (!this.session.readOnly || (scene === "coding" && !externalCoding(this.config))))
       .map(([, name]) => name);
   }
   async definitions(_model?: Model): Promise<Tool[]> {
@@ -1221,6 +1286,7 @@ export class Tools {
       acceptance:{...string,description:"work 的可验证结果"},
       question:{...string,description:"ask 时的具体问题"}
     },["decision","reason"])];
+    await this.refreshUiPolishAvailability(_model);
     const isolatedComputer = !!this.session.taskId && this.session.scene === "computer" && !!this.session.relayComputer;
     const bindDesktop = !this.session.appuseFrozen && this.session.localAgent && this.session.localPlatform === "windows" && !this.session.readOnly && !this.activePhaseRole;
     if (this.session.phaseToolsFrozen === undefined || bindDesktop) {
@@ -1582,7 +1648,11 @@ export class Tools {
           ...(!this.session.codingDesignV2 ? { continueWork: more } : {}),
         }, ["role", "question"]));
         if (scenes.length) defs.push(
-          schema("delegate", "委派独立专家，受理后异步返回。相同场景、范围、权限和位置复用会话。", {
+          schema("delegate", [
+            "委派独立专家，受理后异步返回。相同场景、范围、权限和位置复用会话。",
+            ...(scenes.includes("computer") ? ["computer：普通网页交互、登录态、采集和取证；不替代视觉校准。"] : []),
+            ...(scenes.includes("ui_polish") ? ["ui_polish：网页外观、CSS/布局/间距/配色/遮挡溢出、设计对照与构建后视觉复验。优先由该融合专家测量基线、精调和验证；混合开发只委派视觉部分，主控保留业务编码。"] : []),
+          ].join(""), {
             scene: { type: "string", enum: scenes }, task: { type: "string", maxLength: 8000 },
             scope: { type: "string", maxLength: 160, description: "稳定的仓库名或站点标识" },
             cwd: { type: "string", description: "目标工作目录绝对路径" },
@@ -2268,6 +2338,10 @@ export class Tools {
         return this.coordinator.accept(call);
       }
       if (call.name === "delegate" || call.name === "send_message") {
+        if (call.name === "delegate" && call.arguments.scene === "ui_polish") {
+          const reason = this.uiPolishUnavailableReason();
+          assert(!reason, reason || "UI 精调不可用");
+        }
         assert(!this.coordinator.conflicts(call, "workspace") || !hasPendingBash(this.session.id),
           "先收取主控后台命令结果再委派可写专家。只读工作和浏览器操作可并行。");
         if(call.name==="send_message" && call.arguments.gapBatch!==undefined){

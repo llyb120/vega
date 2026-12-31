@@ -24,7 +24,7 @@ export const hasCodingDesign = (s?: Session) => s?.asyncCoordinator === true && 
 
 export const WORK_KIND = {
   type: "string", enum: ["coding", "general"],
-  description: "按用户要的最终交付分类：开发、修复、工程构建/测试或代码审查用 coding；查询、调研、写报告及只交付代码改动方案而不实施用 general（代码调研和代码改动方案都须先调用 planner，纯调研或只交付方案无需实现验收）。临时计算脚本不改变交付类型。未分类任务在第一次执行时给出一次，无需另作模型判断。",
+  description: "按用户要的最终交付分类：开发、修复、工程构建/测试或代码审查用 coding；查询、调研、写报告、纯 UI 视觉精调及只交付代码改动方案而不实施用 general（代码调研和代码改动方案都须先调用 planner，纯调研或只交付方案无需实现验收）。临时计算脚本不改变交付类型。未分类任务在第一次执行时给出一次，无需另作模型判断。",
 };
 export const KIND_TOOLS = new Set(["bash", "read", "write", "edit", "mcp", "delegate", "code_agent", "ui_polish_agent", "task_progress", "task_complete", "consult"]);
 const digest = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");

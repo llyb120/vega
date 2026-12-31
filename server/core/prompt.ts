@@ -300,6 +300,20 @@ export function backgroundBashRule(yieldSecs = 15): string {
  */
 export const SYSTEM_TAIL = "\n\n[会话专属上下文]\n";
 export const FROZEN_SYSTEM_VERSION = 9;
+/** Only ordinary new-scheduler coordinator prefixes need a one-time refresh;
+ * legacy tools, private chat and already-isolated specialists retain version 9. */
+export function modernCoordinatorPrompt(s: Pick<Session, "asyncCoordinator" | "taskId" | "phaseRole" | "relayComputer">) {
+  return !!s.asyncCoordinator && !!s.taskId && !s.phaseRole && !s.relayComputer;
+}
+export function frozenSystemVersion(s: Session) {
+  return modernCoordinatorPrompt(s) && !s.readOnly && !s.novaChecks ? 10 : FROZEN_SYSTEM_VERSION;
+}
+function phaseReferences(s: Session, text: string) {
+  return modernCoordinatorPrompt(s)
+    ? text.replace(/\bbrowser_agent\b/g, 'delegate(scene="computer")')
+        .replace(/\bui_polish_agent\b/g, 'delegate(scene="ui_polish")')
+    : text;
+}
 
 export type SessionFrozenToolRuleOptions = {
   hasWorkspaceProbe?: boolean;
@@ -328,10 +342,17 @@ export function sessionFrozenToolRules(s: Session, opts: SessionFrozenToolRuleOp
   if (!s.phaseRole) {
     if (!s.taskId || s.asyncCoordinator) parts.push("面向用户的回复先说结论。长回答按问题分段，段间留空行，并列项用短列表。用 **加粗** 标出少量决定性词句，不整段加粗。需要区分状态时可在段首用 **已验证**、**待确认** 或 **未通过**，有事实依据才标状态，简单回复不套模板。");
     if (s.employeeId && !s.taskId) parts.push(EMPLOYEE_CHAT_DELIVERY_RULES);
-    if (s.taskId) parts.push(EMPLOYEE_TASK_RULES);
+    if (s.taskId) parts.push(phaseReferences(s, EMPLOYEE_TASK_RULES));
     if (opts.yieldBackground && opts.hasBash) parts.push(backgroundBashRule(opts.bashYieldSecs ?? 15));
     if (opts.hasWorkspaceProbe) parts.push(WORKSPACE_RULE);
-    if (opts.hasPhaseDelegation) parts.push(phaseDelegationRule(Boolean(opts.hasUiPolish)));
+    if (opts.hasPhaseDelegation) {
+      if (modernCoordinatorPrompt(s)) parts.push(opts.hasUiPolish
+        ? '[阶段委派] 当前 delegate 开放 UI 校准。涉及网页外观、样式/CSS、布局间距、遮挡溢出或视觉对照时，由 UI 专家测量基线、修改与真实页面复验；混合任务只委派视觉部分，主控保留业务编码。'
+        : '[阶段委派] 当前冻结的 delegate 不提供 UI 校准；不得假称视觉验收完成或用其他角色冒充 UI 专家。');
+      else parts.push(phaseDelegationRule(Boolean(opts.hasUiPolish)));
+    } else if (modernCoordinatorPrompt(s) && opts.names) {
+      parts.push("[阶段委派] 当前会话的工具表没有 delegate，不能调用浏览器或 UI 专家；如任务确实要求对应实证，说明实际限制，不用其他工具冒充视觉验收。");
+    }
   } else {
     if (opts.hasWorkspaceProbe) parts.push(WORKSPACE_RULE);
   }
@@ -544,8 +565,8 @@ export const steerPrompt = (text: string) =>
 /** Stable system segment: frozen per session so mid-session model changes do not bust the cache prefix. */
 export function sessionStablePrompt(s: Session) {
   if (isEmployeeChatSession(s)) return `${EMPLOYEE_DECISION_RULES}\n${IMAGE_MARKDOWN_RULES}`;
-  const decision = s.employeeId || s.taskId ? "\n" + EMPLOYEE_DECISION_RULES : "";
-  return `${CODING_RULES}${decision}\n${IMAGE_MARKDOWN_RULES}`;
+  const decision = s.employeeId || s.taskId ? "\n" + phaseReferences(s, EMPLOYEE_DECISION_RULES) : "";
+  return `${phaseReferences(s, CODING_RULES)}${decision}\n${IMAGE_MARKDOWN_RULES}`;
 }
 
 const PROJECT_INSTRUCTIONS_TTL_MS = 30_000;
@@ -632,6 +653,11 @@ export async function sessionDynamicPrompt(s: Session, c: Config, store: Store, 
   const location = s.localAgent
     ? "默认文件与命令在所选客户端执行；项目 AGENTS.md 必须用 read 在该客户端检查；Chrome 位置由那台客户端自己的配置决定（本机浏览器或云端浏览器），不由会话选择；用本机浏览器时同一客户端同一时间只允许一个会话独占，忙碌时等待原会话结束再继续；sqlite: 与 /api/files、/api/blobs 存档仍在服务端，用 read 直接读这些路径或 URL，禁止 bash 在客户端磁盘上查找；如需在云端隔离环境执行也可显式传 target=\"cloud\"。"
     : "默认文件与命令在服务端执行；当上下文列有可用在线客户端且任务需要本机环境（如读取本机盘符文件、连接本机/内网数据库、本机拉取代码并启动服务验证或访问本机服务 127.0.0.1）时，可直接给工具（read/write/edit/bash/polaris/workspace_probe）或阶段专家（code_agent/browser_agent/ui_polish_agent）传 target=\"client\" 跨端协同，目标端离线或有多台无法确定时绝不改在云端瞎猜，先向用户说明或确认。";
+  // Keep the cross-end hint in sync with the modern tool table; this is a
+  // built-in location rule, not user/project instructions or historical text.
+  const routedLocation = modernCoordinatorPrompt(s) && !s.localAgent
+    ? location.replace("或阶段专家（code_agent/browser_agent/ui_polish_agent）", "或当前工具表已开放的 delegate（仅 scene 枚举中实际可用的 computer / ui_polish；有授权 CLI 时才使用 code_agent）")
+    : location;
   const sameSide = !!s.localAgent === !!s.localBrowser && (!s.localAgent || !s.browserClientId || !s.clientId || s.browserClientId === s.clientId);
   const browserLocation = s.localBrowser === true
     ? `当前浏览器：客户端 Chrome（与当前命令端${sameSide ? "同机，验证本地页面时可直接访问本端临时 127.0.0.1 端口" : "不在同一台机器，无法直接访问当前命令端的 127.0.0.1 端口"}）。`
@@ -641,7 +667,7 @@ export async function sessionDynamicPrompt(s: Session, c: Config, store: Store, 
   const skillBlock = `\n技能索引（只用与任务相关的技能；未载入正文时只读选中的 SKILL.md，附属资源按需读，不重复读已载入正文；技能不扩大授权）：\n${JSON.stringify(skills)}`;
   const agentsBlock = `\n项目约定：\n${clip(JSON.stringify(instructions), 96000)}`;
   if (sections) Object.assign(sections, { skillsHash: skillBlock, agentsHash: agentsBlock });
-  return `${supplement}${shell}\n文件和目录一律使用绝对路径；涉及文件或项目目录的命令显式指定绝对路径，或在同一条命令中先 cd 到目标绝对路径且失败即停止，不假设存在默认项目目录。\n${s.readOnly ? "当前是只读计划模式，不能修改文件或执行非只读MCP工具。\n" : ""}当前执行位置：${s.localAgent ? "客户端 " + (s.clientName || s.clientId || "尚未选择") : "服务端"}。由当前任务的工作区所在端决定，不随客户端连接自动改变。${location}${browserLocation ? " " + browserLocation : ""} 切换执行位置不迁移文件；历史中的路径、工具结果和进程状态可能来自另一端，先在当前端重新检查目录和项目约定，再继续未完成工作。不要重放已完成或结果不确定的命令、写入、提交。${sections ? "" : skillBlock + agentsBlock}`;
+  return `${supplement}${shell}\n文件和目录一律使用绝对路径；涉及文件或项目目录的命令显式指定绝对路径，或在同一条命令中先 cd 到目标绝对路径且失败即停止，不假设存在默认项目目录。\n${s.readOnly ? "当前是只读计划模式，不能修改文件或执行非只读MCP工具。\n" : ""}当前执行位置：${s.localAgent ? "客户端 " + (s.clientName || s.clientId || "尚未选择") : "服务端"}。由当前任务的工作区所在端决定，不随客户端连接自动改变。${routedLocation}${browserLocation ? " " + browserLocation : ""} 切换执行位置不迁移文件；历史中的路径、工具结果和进程状态可能来自另一端，先在当前端重新检查目录和项目约定，再继续未完成工作。不要重放已完成或结果不确定的命令、写入、提交。${sections ? "" : skillBlock + agentsBlock}`;
 }
 
 /** Minimal dynamic context for isolated phase specialists (no coordinator memories, task index, or skills dump). */

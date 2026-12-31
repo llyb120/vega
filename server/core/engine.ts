@@ -41,7 +41,7 @@ import { LocalAgents, LocalAgentUnavailable, localCwdExists } from "./local-agen
 import { TaskHandoffs, type HandoffRecord } from "./handoffs";
 import { dropEmployeeExternalMcp } from "./external-mcp";
 import { expandBuiltin } from "./builtins";
-import { SCENE_KEYS, SCHEDULER_SCENES, externalCoding, isVisionRequiredScene, sceneAvailable, uiPolishCandidateModels, uiPolishPrimaryModel, validateCodingExecutor, validateProviderPricing, validateProviderReasoningEfforts, requireSceneModel, sceneModels, sceneModelSelection, maskedConfig, mergeSecrets, resolveContextMode, normalizeLegacyConfig, resolvePhaseBudget, schedulerLimits, DEFAULT_GLOBAL_SLOTS, DEFAULT_PER_EMPLOYEE_SLOTS } from "./config";
+import { SCENE_KEYS, SCHEDULER_SCENES, externalCoding, isVisionRequiredScene, sceneAvailable, uiPolishCandidateModels, uiPolishPrimaryModel, resolveUiPolishModel, UI_POLISH_MODEL_MISSING, UI_POLISH_MODEL_UNVERIFIED, validateCodingExecutor, validateProviderPricing, validateProviderReasoningEfforts, requireSceneModel, sceneModels, sceneModelSelection, maskedConfig, mergeSecrets, resolveContextMode, normalizeLegacyConfig, resolvePhaseBudget, schedulerLimits, DEFAULT_GLOBAL_SLOTS, DEFAULT_PER_EMPLOYEE_SLOTS } from "./config";
 import { configuredModelCost } from "./model-prices";
 import { effectiveWorkPrinciples, getWorkPrinciples } from "./work-principles";
 import { resolveChatContextBudget, validateChatContextBudget, validateContextRules } from "../../shared/context-rules";
@@ -57,7 +57,7 @@ import { CHROME_TOOLS, STANDALONE_TOOLS, checkArgs, toInternal } from "./public-
 import { ALIGNMENT_GUIDE, alignmentEnabled, alignmentNotice, originalRequest, supportsAlignment } from "./requirement-alignment";
 import { removeEmployeePreviews, type PreviewRef } from "./previews";
 import type { FileRef } from "./attachments";
-import { COVERAGE_GUIDE, DM_REPLY_RULES, EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, SYSTEM_TAIL, FROZEN_SYSTEM_VERSION, type DynamicSections, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, BOOST, invalidateProjectInstructions, isEmployeeChatSession, sessionFrozenToolRules } from "./prompt";
+import { COVERAGE_GUIDE, DM_REPLY_RULES, EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, SYSTEM_TAIL, FROZEN_SYSTEM_VERSION, frozenSystemVersion, modernCoordinatorPrompt, type DynamicSections, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, BOOST, invalidateProjectInstructions, isEmployeeChatSession, sessionFrozenToolRules } from "./prompt";
 import { browserTaskCleanupNotice, buildCodeCheckpointLedger, buildPhaseExitSelfCheckNudge, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, diffGitWorktreeFiles, evaluatePhaseVerification, extractFinalPhaseText, extractOomSignal, extractPhaseCrashDigest, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isAdvisorPhaseRole, isCheckCommand, isChromeNetworkErrorOutcome, isLoginBlockedPhase, isLoginBlockedUrl, mergeEvidenceFilesChanged, phaseReceiptNext, snapshotGitWorktree, specialistSystemPrompt, UI_POLISH_TOOLS, type LoopGuardSnapshot, type PhaseRole, type PhaseVerification, type ProgressWatchdogOptions, type WatchdogSnapshot } from "./agent-phase";
 import { UiPatchRegistry } from "./ui-polish";
 import { UiSnapshotManager } from "./ui-snapshot-sandbox";
@@ -2953,7 +2953,16 @@ export class Engine {
         session.promptCacheKey = clampPromptCacheKey(session.id) || session.id;
       const dmActor = dmActorId(session);
       const scenePrimaries = new Map<string, string>(initialPrimary ? [[firstScene, initialPrimary]] : []);
-      const initialModel = phaseOpts?.advisorModel || await this.catalog.resolve(config, session.model);
+      let initialModel: Model;
+      if (!phaseOpts?.advisorModel && firstScene === "ui_polish") {
+        // The saved directory may omit a dynamically discovered visual
+        // fallback; establish the real vision model before preparing context.
+        const visual = await resolveUiPolishModel(config, id => this.catalog.resolve(config, id), session.model);
+        assert(visual.model, visual.unresolved ? UI_POLISH_MODEL_UNVERIFIED : UI_POLISH_MODEL_MISSING);
+        initialModel = visual.model;
+        session.model = initialModel.selection;
+      } else initialModel = phaseOpts?.advisorModel || await this.catalog.resolve(config, session.model);
+
       if (!input?.clientMessageId) onStart?.();
       emit("started");
       if(phaseOpts?.restoreTab){
@@ -3292,11 +3301,13 @@ export class Engine {
       let soulObservedSeq: number | undefined;
       let correctionAuditedSeq: number | undefined;
       const hadFrozenSystem = Boolean(session.frozenSystem);
-      // One-time versioned prefix upgrade for legacy sessions.
+      // One-time versioned prefix upgrade; the modern coordinator correction
+      // does not invalidate unrelated chat or specialist prompt caches.
+      const observing=tools.rsiMode==="scan"&&tools.observationV1;
+      const systemVersion = observing ? FROZEN_SYSTEM_VERSION : frozenSystemVersion(session);
       const needsFrozenUpgrade =
         !hadFrozenSystem || (dmActor && !session.frozenSystem?.includes(DM_REPLY_RULES)) ||
-        session.frozenSystemVersion !== FROZEN_SYSTEM_VERSION || session.frozenPrefixLayout !== 1;
-      const observing=tools.rsiMode==="scan"&&tools.observationV1;
+        session.frozenSystemVersion !== systemVersion || session.frozenPrefixLayout !== 1;
       if(observing){
         session.frozenSystem=OBSERVER;
         session.frozenPrefixLayout=1;
@@ -3318,11 +3329,12 @@ export class Engine {
             (acpEnabled ? "\n" + ACP_GUIDE : "") +
             "\n" + sessionStablePrompt(session);
         const initialToolNames = new Set((await tools.definitions(initialModel)).map((d) => d.name));
+        const modernDelegation = modernCoordinatorPrompt(session) && initialToolNames.has("delegate");
         const frozenToolRules = sessionFrozenToolRules(session, {
           names: initialToolNames, hasAppuse: [...initialToolNames].some(n => APPUSE_TOOLS.has(n)),
           hasWorkspaceProbe: initialToolNames.has("workspace_probe"),
-          hasPhaseDelegation: !session.taskId && (initialToolNames.has("code_agent") || initialToolNames.has("browser_agent") || initialToolNames.has("ui_polish_agent")),
-          hasUiPolish: initialToolNames.has("ui_polish_agent"),
+          hasPhaseDelegation: modernDelegation || !session.taskId && (initialToolNames.has("code_agent") || initialToolNames.has("browser_agent") || initialToolNames.has("ui_polish_agent")),
+          hasUiPolish: modernDelegation ? !!session.phaseToolsFrozen?.includes("ui_polish_agent") : initialToolNames.has("ui_polish_agent"),
           yieldBackground: tools.yieldBackground,
           hasBash: initialToolNames.has("bash"),
           bashYieldSecs: bashYieldSecs(session),
@@ -3337,7 +3349,7 @@ export class Engine {
         if (employeeIdentity || group) built += SYSTEM_TAIL + employeeIdentity + group;
         session.frozenSystem = built;
         session.frozenPrefixLayout = 1;
-        session.frozenSystemVersion = FROZEN_SYSTEM_VERSION;
+        session.frozenSystemVersion = systemVersion;
         session.boostFrozen = epic;
         if (hadFrozenSystem) this.providers.resetCheckpoints(key);
       }
@@ -3428,7 +3440,7 @@ export class Engine {
       let lastModelRef: Model | undefined, lastModelKey = "";
       let matched: Task[] = [];
       let mcpRanInPrevBatch = false;
-      let rulesInitialized = false, lastAvailability = tools.availabilityRule();
+      let rulesInitialized = false, lastAvailability = await tools.availabilityRule(initialModel);
       const handlePause = async (session: Session, outcomes: Outcome[]) => {
         const pauses = [...new Set(outcomes.map((outcome) => outcome.pause).filter(Boolean))];
         if (pauses.length) {
@@ -3590,27 +3602,26 @@ export class Engine {
           await this.store.saveSession(session);
           emit("scene", { scene: session.scene, model: primary, reconfigured: true });
         }
-        let model: Model = phaseOpts?.advisorModel || await this.catalog.resolve(config, session.model);
-        if (session.scene === "ui_polish" && !model.supportsImages) {
-          // The catalog can change after scene configuration / stage creation. Never
-          // start or resume a visual expert on a text-only model, even mid-run.
-          for (const id of uiPolishCandidateModels(latest)) {
-            if (id === model.selection) continue;
-            const candidate: Model | undefined = await this.catalog.resolve(latest, id).catch(() => undefined);
-            if (!candidate?.supportsImages) continue;
-            model = candidate;
-            session.model = candidate.selection;
+        let model: Model;
+        if (session.scene === "ui_polish" && !phaseOpts?.advisorModel) {
+          // Resolve against the latest authorized config; an unavailable
+          // primary or text-only live directory row may fall back only to a
+          // configured, actually image-capable selection. Never run text-only.
+          const visual = await resolveUiPolishModel(latest, id => this.catalog.resolve(latest, id), session.model);
+          assert(visual.model, visual.unresolved ? UI_POLISH_MODEL_UNVERIFIED : UI_POLISH_MODEL_MISSING);
+          model = visual.model;
+          config = latest;
+          if (session.model !== model.selection) {
+            session.model = model.selection;
             await this.store.saveSession(session);
-            break;
           }
-          assert(model.supportsImages, "UI 视觉精调需要支持图片的模型");
-        }
+        } else model = phaseOpts?.advisorModel || await this.catalog.resolve(config, session.model);
         tools.config = latest;
         const historyGeneration = await tools.context.refreshRetirement();
         let canonicalView: Message[] = await tools.context.promptView();
         const dynamicKey = tools.context.dynamicKey;
         const canSkipDynamic = await this.providers.hasPersistedDynamicSnapshot(this.store, dynamicKey, canonicalView);
-        const availability = tools.availabilityRule();
+        const availability = await tools.availabilityRule();
         if (canSkipDynamic && lastAvailability !== availability) appendLoopNotice(availability || "[工具状态] 当前执行端与阶段配置已恢复，以冻结的工具表为准。");
         lastAvailability = availability;
         const shouldRefreshMcp = mcpRanInPrevBatch;
@@ -5820,7 +5831,10 @@ export class Engine {
         ? (await this.store.employeeTask(session.taskId))?.task
         : undefined;
       if (session.asyncCoordinator) assert(assignedTask?.status === "running", "任务已暂停或结束，停止派发专家");
-      assert(sceneAvailable(latestConfig, targetScene), `场景「${targetScene}」未配置，无法启动 ${specialist}。`);
+      // UI fallbacks may be visible only in the live scoped catalog. The
+      // actual model resolution below is authoritative, never the static flag.
+      if (targetScene !== "ui_polish")
+        assert(sceneAvailable(latestConfig, targetScene), `场景「${targetScene}」未配置，无法启动 ${specialist}。`);
       const gapReviewOnly=call.arguments?.hostGapReview===true;
       assert(!gapReviewOnly || !!resumePhaseId, "补证仅能续做原专家会话");
       const requestedCoverage = call.arguments?.coverage === true && !gapReviewOnly;
@@ -5941,6 +5955,7 @@ export class Engine {
       );
       const phaseOwnerIsAdmin = await this.isAdminUser(session.ownerId);
       let target: Model | undefined, lastError = "No available scene candidate";
+      let unresolvedVision = false;
       for (const selection of ids) {
         try {
           const candidate = await this.catalog.resolve(latestConfig, selection);
@@ -5953,6 +5968,7 @@ export class Engine {
           target = candidate;
           break;
         } catch (e: any) {
+          unresolvedVision = true;
           lastError = sanitizeOpaqueProviderError(
             e,
             isUserScopedSelection(selection) ? "user" : "system",
@@ -5960,7 +5976,8 @@ export class Engine {
           );
         }
       }
-      assert(target, lastError);
+      assert(target, targetScene === "ui_polish"
+        ? (unresolvedVision ? UI_POLISH_MODEL_UNVERIFIED : UI_POLISH_MODEL_MISSING) : lastError);
 
       // Model-mode code_agent claims workspace locks per-directory inside Tools.execute (write/edit/bash)
       // so read-only code probes and sibling Git worktrees run in parallel; CLI mode claims upfront inside runCodingCLI.
@@ -7166,7 +7183,19 @@ export class Engine {
       return calls.map(()=>({value:{error},text:error,error:true}));
     }
     const output: Outcome[] = new Array(calls.length);
-    const denied = (name: string): Outcome => {
+    const denied = (call: Call): Outcome => {
+      const name = call.name;
+      if (tools.checksUiPolish && (name === "ui_polish_agent" || name === "delegate" && call.arguments?.scene === "ui_polish")) {
+        const reason = tools.uiPolishUnavailableReason();
+        const msg = name === "ui_polish_agent"
+          ? '新版 UI 精调使用 delegate(scene="ui_polish")，旧阶段名不是直接工具；本步未执行。' + (reason || "")
+          : reason;
+        if (msg) return {value:{error:msg},text:msg,error:true};
+      }
+      if (tools.checksUiPolish && name === "browser_agent" && offered.has("delegate") && tools.session.phaseToolsFrozen?.includes("browser_agent")) {
+        const msg = '新版浏览器专家使用 delegate(scene="computer")；本步未执行。';
+        return {value:{error:msg},text:msg,error:true};
+      }
       if (name === "browser_agent" && !sceneModels(tools.config, "computer").length) {
         const msg = "场景「computer」未配置模型，无法启动 browser_agent；请先在设置中为电脑场景选择支持图片的模型，这不是浏览器扩展连接问题。";
         return { value: { error: msg }, text: msg, error: true };
@@ -7223,7 +7252,7 @@ export class Engine {
         },
         text: `${standalone.name} must be called alone; this batch was not executed`,
         error: true,
-      } : denied(c.name));
+      } : denied(c));
     const slotPool = coordinator?.toolSlots ?? new AbortableSlotQueue(8);
     const acquire = () => slotPool.acquire(tools.signal);
     const release = () => slotPool.release();
@@ -7397,7 +7426,7 @@ export class Engine {
                 if (guardTaskHistory) await guardTaskHistory();
                 if (movable[i]) readSignal.throwIfAborted();
                 tools.signal.throwIfAborted();
-                output[i] = isPhaseCall ? await runPhase!(c, i) : offered.has(c.name) ? await tools.execute(c, model,runtimeWait) : denied(c.name);
+                output[i] = isPhaseCall ? await runPhase!(c, i) : offered.has(c.name) ? await tools.execute(c, model,runtimeWait) : denied(c);
               } finally {
                 activeIds.delete(c.id);
               }
