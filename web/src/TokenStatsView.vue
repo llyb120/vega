@@ -1,5 +1,5 @@
 <script setup vapor>
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import PageHeader from "./PageHeader.vue";
 import Icon from "./Icon.vue";
 import UsageMultiFilter from "./UsageMultiFilter.vue";
@@ -118,33 +118,67 @@ function buildQuery(number, customPageSize, customTrend) {
   else query.set("trend", "day");
   return query;
 }
-async function load(number = 1) {
+function resetReport() {
+  stats.value = { ...empty };
+  trend.value = { granularity: "day", points: [] };
+  facets.value = { ...emptyFacets };
+  page.value = { tasks: [], total: 0, page: 1, pageSize: pageSize.value };
+  breakdown.value = { rows: [], total: 0, page: 1, pageSize: pageSize.value };
+}
+function resetViewer(admin) {
+  resetReport();
+  isAdmin.value = !!admin;
+  for (const target of Object.values(filterRefs)) target.value = [];
+  if (!isAdmin.value && dimension.value === "user") dimension.value = "task";
+}
+function checkViewer(result) {
+  if (result.self !== props.selfId || !!result.admin !== !!props.admin) {
+    resetViewer(false);
+    throw Error("账号或权限已变化，请重新加载页面");
+  }
+}
+async function load(number = 1, paginate = false) {
   const requestId = ++latestRequest, label = rangeLabel.value;
   busy.value = true;
   error.value = "";
   try {
     const query = buildQuery(number);
+    // Only paging may reuse a report. A changed scope (including midnight)
+    // or an older server returns a full report instead.
+    const pageOf = paginate && stats.value.reportKey;
+    if (pageOf) query.set("pageOf", pageOf);
     const result = await props.api("/usage?" + query.toString());
     if (requestId !== latestRequest) return;
-    displayedRange.value = label;
-    stats.value = {
-      ...empty,
-      ...result,
-      cost: result.cost ? { ...emptyCost, ...result.cost } : emptyCost,
-      users: result.users || [],
-      byProviderScope: result.byProviderScope || null,
-    };
-    isAdmin.value = !!result.admin;
+    checkViewer(result);
+    if (result.pageOnly) {
+      if (!pageOf) throw Error("未收到完整统计，请刷新重试");
+      if (result.reportKey !== pageOf || result.dimension !== dimension.value) {
+        return await load(number);
+      }
+    } else {
+      isAdmin.value = !!result.admin;
+      displayedRange.value = label;
+      stats.value = {
+        ...empty,
+        ...result,
+        cost: result.cost ? { ...emptyCost, ...result.cost } : emptyCost,
+        users: result.users || [],
+        byProviderScope: result.byProviderScope || null,
+      };
+      trend.value = result.trend || { granularity: "day", points: [] };
+      facets.value = result.facets ? { ...emptyFacets, ...result.facets } : { ...emptyFacets };
+    }
     page.value = result.taskPage || { tasks: [], total: 0, page: 1, pageSize: pageSize.value };
     breakdown.value = result.breakdown || { rows: [], total: 0, page: 1, pageSize: pageSize.value };
-    trend.value = result.trend || { granularity: "day", points: [] };
-    facets.value = result.facets ? { ...emptyFacets, ...result.facets } : { ...emptyFacets };
     const current = dimension.value === "task" ? page.value : breakdown.value;
     const items = dimension.value === "task" ? current.tasks : current.rows;
     const maxPages = Math.max(1, Math.ceil((current.total || 0) / (current.pageSize || pageSize.value)));
-    if (!items.length && current.page > maxPages) return await load(maxPages);
+    if (!items.length && current.page > maxPages) return await load(maxPages, true);
   } catch (e) {
-    if (requestId === latestRequest) error.value = e.message;
+    if (requestId !== latestRequest) return;
+    if ([401, 403].includes(e.status || e.statusCode)) resetViewer(false);
+    else resetReport();
+    error.value = e.message;
   } finally {
     if (requestId === latestRequest) busy.value = false;
   }
@@ -308,12 +342,15 @@ function csvEscape(value) {
 }
 async function exportCsv() {
   if (exporting.value) return;
+  const exportRequest = latestRequest;
   exporting.value = true;
   error.value = "";
   try {
     const query = buildQuery(1, 500, "none");
     const dim = dimension.value, col = activeDimMeta.value.col;
     const result = await props.api("/usage?" + query.toString());
+    if (exportRequest !== latestRequest) return;
+    checkViewer(result);
     const isTask = dim === "task";
     const rows = isTask ? (result.taskPage?.tasks || []) : (result.breakdown?.rows || []);
     const header = isTask
@@ -377,13 +414,18 @@ async function exportCsv() {
     a.remove();
     URL.revokeObjectURL(url);
   } catch (e) {
-    error.value = "导出失败：" + (e?.message || String(e));
+    if (exportRequest === latestRequest) error.value = "导出失败：" + (e?.message || String(e));
   } finally {
     exporting.value = false;
   }
 }
 
-onMounted(() => load(1));
+onMounted(() => {
+  watch([() => props.selfId, () => props.admin], () => {
+    resetViewer(props.admin);
+    load(1);
+  }, { immediate: true });
+});
 </script>
 <template>
   <PageHeader title="Token 统计" subtitle="按任务、Bot、用户、群聊、模型与场景多维度统计模型用量、缓存命中率与费用" />
@@ -638,8 +680,8 @@ onMounted(() => load(1));
 
       <div class="pager">
         <span class="hint">第 {{ activePageState.page }} / {{ pageCount }} 页 · 共 {{ formatTokens(activePageState.total) }} 项</span>
-        <button type="button" class="sm" :disabled="busy || activePageState.page <= 1" @click="load(activePageState.page - 1)">上一页</button>
-        <button type="button" class="sm" :disabled="busy || activePageState.page >= pageCount" @click="load(activePageState.page + 1)">下一页<Icon name="right" :size="14" /></button>
+        <button type="button" class="sm" :disabled="busy || activePageState.page <= 1" @click="load(activePageState.page - 1, true)">上一页</button>
+        <button type="button" class="sm" :disabled="busy || activePageState.page >= pageCount" @click="load(activePageState.page + 1, true)">下一页<Icon name="right" :size="14" /></button>
       </div>
     </section>
   </div>

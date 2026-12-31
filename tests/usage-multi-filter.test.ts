@@ -81,6 +81,31 @@ test("authorized real H3 usage report: OR within six dimensions, AND across, wei
  const opaque=mixed.breakdown.rows.find((x:any)=>x.key==="__admin_opaque__");assert.equal(opaque.cost.estimatedUsd,null);assert.equal(opaque.cacheHitInput,100);assert.equal(opaque.cacheHitRead,80);
  assert.equal(mixed.facets.models.find((x:any)=>x.id===sys),undefined);assert.equal(mixed.users.length,1);
  assert.equal((await request("/usage?model=__admin_opaque__&providerScope=user",undefined,200,ah)).total,0);
+ await t.test("pagination skips aggregate SQL, retains masking and falls back across report scopes",async t=>{
+  const all=t.mock.method(store,"all"),one=t.mock.method(store,"one");
+  const usageSql=()=>[...all.mock.calls,...one.mock.calls].filter(c=>/FROM token_usage\b/i.test(c.arguments[0])).length;
+  const path="/usage?"+q+"&pageSize=1";
+  const full=await request(path+"&page=2",undefined,200,adminHeaders);
+  assert.equal(usageSql(),10);
+  all.mock.resetCalls();one.mock.resetCalls();
+  const page=await request(path+"&page=2&pageOf="+full.reportKey,undefined,200,adminHeaders);
+  assert.equal(usageSql(),2);
+  assert.equal(page.pageOnly,true);
+  assert.deepEqual(page.taskPage,full.taskPage);
+  for(const k of ["n","total","trend","facets","users","cost","byProviderScope"])assert(!(k in page),k);
+  for(const change of ["&dimension=model","&model=other","&trend=none"]){
+   const fresh=await request(path+change+"&pageOf="+full.reportKey,undefined,200,adminHeaders);
+   assert(fresh.facets&&!fresh.pageOnly&&fresh.reportKey!==full.reportKey);
+  }
+  await request(path+"&pageOf="+full.reportKey,undefined,403,ah);
+  const narrowed=await request("/usage?pageOf="+(await request("/usage",undefined,200,adminHeaders)).reportKey,undefined,200,ah);
+  assert(!narrowed.pageOnly&&narrowed.facets&&!narrowed.admin);
+  const model="/usage?dimension=model&sort=cacheRate&model=__admin_opaque__&model="+encodeURIComponent(personal)+"&from="+(now-100);
+  const masked=await request(model+"&pageOf="+mixed.reportKey,undefined,200,ah);
+  assert(masked.pageOnly&&!JSON.stringify(masked).includes(sys));
+  assert.deepEqual(masked.breakdown,mixed.breakdown);
+ });
+ for(let i=0;i<20;i++)await put(alice.id,botA.id,groupA.id,sys,"coding","system",usageCounts("openai-completions",{prompt_tokens:10,completion_tokens:1}),now-11*86400000-i);
  assert.equal(calls,0);
  await t.test("actual TokenStatsView browser multiselect keyboard, compact layout, query and CSV",{skip:process.env.VEGA_TEST_CHROME!=="1",timeout:120000},async()=>{
   const entry=resolve("tests/usage-multi-filter.browser-fixture.js");

@@ -2885,8 +2885,18 @@ export default defineEventHandler(async (event) => {
       // Keep selection choices within the time/authorized-user scope, not narrowed by a selected dimension.
       const facetFilter = { userId: isAdmin ? undefined : user.id, from, to };
 
-      const [summary, tasks, rawBreakdown, trendPoints, facets, allGroups, empMetaRows] = await Promise.all([
-        store.tokenUsageSummary({ ...filter, includeScopeBreakdown: true }),
+      // A matching report lets the client retain its aggregates. It is not a
+      // credential: always apply the current viewer's filters and row masking.
+      const allGroups = await engine.groups.all().catch(() => []);
+      const visibleGroups = isAdmin ? allGroups : allGroups.filter(g => g.users.includes(user.id));
+      const reportKey = createHash("sha256").update(JSON.stringify([
+        user.id, isAdmin, filter, dimension, sort, pageSize, trendGranularity,
+        visibleGroups.map(g => g.id).sort(),
+      ])).digest("base64url");
+      const pageOnly = query.get("pageOf") === reportKey;
+
+      const [summary, tasks, rawBreakdown, trendPoints, facets, empMetaRows] = await Promise.all([
+        pageOnly ? undefined : store.tokenUsageSummary({ ...filter, includeScopeBreakdown: true }),
         dimension === "task"
           ? store.tokenUsageTasks({ ...filter, page: pageNum, pageSize, sort, includeProviderScopes: !isAdmin })
           : Promise.resolve({ tasks: [] as Awaited<ReturnType<typeof store.tokenUsageTasks>>["tasks"], total: 0, page: 1, pageSize }),
@@ -2899,18 +2909,17 @@ export default defineEventHandler(async (event) => {
               includeProviderScopes: !isAdmin,
             })
           : Promise.resolve(undefined),
-        trendGranularity !== "none"
+        !pageOnly && trendGranularity !== "none"
           ? store.tokenUsageTrend({ ...filter, granularity: trendGranularity, includeProviderScopes: !isAdmin })
           : Promise.resolve([]),
-        store.tokenUsageFacets(facetFilter),
-        engine.groups.all().catch(() => []),
+        pageOnly ? undefined : store.tokenUsageFacets(facetFilter),
         store.listEmployeeMeta().catch(() => []),
       ]);
 
       const empMetaMap = new Map(empMetaRows.map((m) => [m.id, m]));
       const neededUserIds = [...new Set([
         user.id,
-        ...(isAdmin ? summary.users : []),
+        ...(isAdmin && summary ? summary.users : []),
         ...tasks.tasks.map((row) => row.user),
         ...(dimension === "user" && rawBreakdown ? rawBreakdown.rows.map((row) => row.key) : []),
         ...(isAdmin ? empMetaRows.map((m) => m.ownerId) : []),
@@ -2918,7 +2927,7 @@ export default defineEventHandler(async (event) => {
       const allNeededEmpIds = [...new Set([
         ...tasks.tasks.map((row) => row.employee),
         ...(dimension === "employee" && rawBreakdown ? rawBreakdown.rows.map((row) => row.key) : []),
-        ...facets.employees,
+        ...(facets?.employees ?? []),
       ].filter((id) => Boolean(id) && !empMetaMap.has(id)))];
       const taskIds = [...new Set(tasks.tasks.map((row) => row.task).filter((id) => Boolean(id) && !isSystemUsageTask(id)))];
 
@@ -2936,8 +2945,7 @@ export default defineEventHandler(async (event) => {
       for (const [id, info] of fallbackEmployeeEntries) if (info) employees.set(id, info);
 
       const groupMap = new Map<string, { name: string; memberCount: number; userCount: number }>();
-      for (const g of allGroups) {
-        if (!isAdmin && !g.users.includes(user.id)) continue;
+      for (const g of visibleGroups) {
         groupMap.set(g.id, { name: g.name, memberCount: g.employees.length, userCount: g.users.length });
       }
 
@@ -3075,6 +3083,12 @@ export default defineEventHandler(async (event) => {
       };
 
       const breakdown = formatBreakdown();
+      const details = {
+        reportKey, self: user.id, admin: isAdmin, dimension, sort,
+        taskPage: { tasks: rows, total: tasks.total, page: tasks.page, pageSize: tasks.pageSize },
+        ...(breakdown ? { breakdown } : {}),
+      };
+      if (!summary || !facets) return { ...details, pageOnly: true };
 
       const trend = {
         granularity: trendGranularity,
@@ -3141,10 +3155,7 @@ export default defineEventHandler(async (event) => {
         cost: topCost,
         ...(byProviderScope ? { byProviderScope } : {}),
         users: (isAdmin ? summary.users : [user.id]).map((id) => ({ id, name: userDisplayName(id) })),
-        dimension,
-        sort,
-        taskPage: { tasks: rows, total: tasks.total, page: tasks.page, pageSize: tasks.pageSize },
-        ...(breakdown ? { breakdown } : {}),
+        ...details,
         trend,
         facets: {
           employees: facetEmployees,
@@ -3152,7 +3163,6 @@ export default defineEventHandler(async (event) => {
           models: facetModels,
           scenes: facetScenes,
         },
-        self: user.id, admin: isAdmin,
       };
     }
     if (path[0] === "config" && path.length === 1 && method === "POST")
