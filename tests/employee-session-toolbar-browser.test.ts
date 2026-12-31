@@ -40,6 +40,7 @@ test("real stage and execution record toolbars stay fully visible and usable at 
           return `
             import {createApp, h, nextTick, vaporInteropPlugin} from "vue";
             import EmployeeSessionView from "../web/src/EmployeeSessionView.vue";
+            import DebugSessions from "../web/src/DebugSessions.vue";
             import "../web/src/style.css";
             const check = (ok, reason) => { if (!ok) throw Error(reason); };
             const q = s => document.querySelector(s);
@@ -65,6 +66,42 @@ test("real stage and execution record toolbars stay fully visible and usable at 
               await settle();
             };
             (async () => {
+              if (mode === "shared") {
+                const row = {id:"shared-fixture",employeeId:"example",employeeName:"示例",kind:"chat",
+                  sharedDialog:true,speakerName:"Alice",ownerName:"Owner",title:"示例 · 共享沟通 · Alice",createdAt:Date.now()};
+                let denied = false;
+                const api = async path => {
+                  if(path.startsWith("/debug/sessions?")){
+                    const offset=Number(new URL(path,"https://fixture.test").searchParams.get("offset"));
+                    return offset===0 ? {sessions:[],nextOffset:200,hasMore:true,total:201}
+                      : {sessions:offset===200?[row]:[],nextOffset:201,hasMore:false,total:201};
+                  }
+                  check(path.startsWith("/debug/sessions/shared-fixture?"), "unexpected shared route");
+                  if(denied) throw Object.assign(new Error("unavailable"),{status:404});
+                  return {session:row,messages:[{seq:1,role:"user",text:"hello"},{seq:2,role:"assistant",error:true,
+                    at:Date.parse("2026-12-31T12:28:00+08:00"),text:"长段机械重复"}]};
+                };
+                const app=createApp({render:()=>h(DebugSessions,{api})}).use(vaporInteropPlugin);
+                app.config.errorHandler=fail;
+                app.mount("#app");
+                await until(()=>q(".debug-load-more button"),"missing continuation for hidden rows");
+                await click(q(".debug-load-more button"),"next shared page");
+                await until(()=>q(".debug-session"),"missing shared card");
+                const input=q(".search input");
+                input.value="aliCE";input.dispatchEvent(new Event("input",{bubbles:true}));await settle();
+                check(q(".debug-session")?.textContent.includes("Alice"),"speaker search");
+                await click(q(".debug-session"),"open shared dialog");
+                await until(()=>q(".message.error"),"no shared error detail");
+                check(q(".debug-detail-pane").textContent.includes("Alice") && q(".message.error").textContent.includes("12:28"),"speaker/time");
+                check(!q("[aria-label=原始消息]")&&!q("[aria-label*=导出会话]"),"shared raw action");
+                check(document.documentElement.scrollWidth<=innerWidth+1,"shared view overflows");
+                denied=true;
+                await click(q("[aria-label=刷新记录]"),"recheck grant");
+                await until(()=>q(".debug-detail-pane .banner.error"),"missing rejection");
+                check(!q(".message.error"),"stale message after revoke");
+                result.textContent="PASS";
+                return;
+              }
               const title = params.get("short")==="1" ? "执行记录" : phase ? "[浏览器阶段] 调查 MiniMax 官网套餐、模型与长期使用限制 OpenDesignPublicCatalogWithAnUnbrokenLongEnglishIdentifier" : "执行记录：这是一条长中文任务说明 LongEnglishIdentifierWithoutBreaksAndALotOfText";
               const messages = [
                 {seq:1,role:"user",text:"正常观察摘要-独立轮次"},
@@ -200,6 +237,7 @@ test("real stage and execution record toolbars stay fully visible and usable at 
     await new Promise<void>(r=>server.listen(0, "127.0.0.1", r));
     const addr=server.address(); assert(addr && typeof addr!=="string");
     const cases=[
+      [390,844,"shared","root",false,true], [1280,900,"shared","root",false,false],
       [320,844,"admin","stage",false,true], [360,800,"admin","stage",true,true],
       [390,844,"admin","stage",false,true], [320,844,"debug","stage",false,true],
       [360,800,"guest","root",false,true], [844,390,"admin","stage",false,true],

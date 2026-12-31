@@ -63,10 +63,13 @@ test("tag sections and filter options use label creation, not open work or lates
 
 test("BOT tag catalog persists first creation and stable legacy order, including empty and reused labels", async t => {
   const dir=await mkdtemp(join(tmpdir(),"vega-tag-order-"));
-  t.after(()=>rm(dir,{recursive:true,force:true}));
   const file=join(dir,"tags.sqlite");
   let store=await Store.open(file);
-  t.after(async()=>store.close());
+  // Windows cannot remove the SQLite files until the reopened worker has closed.
+  t.after(async()=>{
+    try { await store.close(); }
+    finally { await rm(dir,{recursive:true,force:true,maxRetries:3}); }
+  });
   const bot={id:"bot",ownerId:"alice"}, sibling={id:"sibling",ownerId:"alice"};
   const put=(id:string, tag:string, at:number, owner=bot)=>store.putEmployeeTask(owner.id,id,false,at,JSON.stringify({id,tag,createdAt:at,status:"done",finishedAt:at+1}));
   await put("old-1","Legacy",10);await put("old-2","Other old",20);
@@ -1454,6 +1457,78 @@ test("shared BOT permissions, migration, private chat, task routing and tags ove
     headers=aliceHeaders;await get(page(first.id,first.ref),404);
     const revoked=await fetch(origin+"/api"+versionPath(first.id),{headers});assert.notEqual(revoked.status,200);
     headers=owner;
+  });
+
+  await t.test("shared communication debug shows visible errors only to the bot admin-owner or admin-speaker", async () => {
+    const previous = headers;
+    try {
+      headers = owner;
+      const example = await post("/employees", {name:"Debug example",cwd:dir});
+      const url = "/employees/" + example.id;
+      const shareWith = (userId:string,access="use") => post(url+"/sharing",{userId,access});
+      const auditor = await instance.auth.add({username:"debugguest",role:"admin",password});
+      const ownerChat = (await get(url+"/chat")).session.id;
+      await shareWith(alice.id);
+      await shareWith(auditor.id);
+      headers = aliceHeaders;
+      const source = (await get(url+"/chat")).session.id;
+      const adminSpeaker = await login(auditor.username);
+      const peer = (await get(url+"/chat")).session.id;
+      await store.append(ownerChat,{role:"user",text:"OWNER-ONLY"});
+      await store.append(peer,{role:"user",text:"PEER-ONLY"});
+      await store.append(source,{role:"user",text:"Visible question"});
+      await store.append(source,{role:"assistant",thinking:"HIDDEN-THOUGHT",calls:[{id:"test",name:"read",arguments:{path:"HIDDEN-PATH"}}]});
+      await store.append(source,{role:"tool",name:"read",callId:"test",text:"HIDDEN-RESULT"});
+      await store.append(source,{role:"assistant",text:"长段机械重复",error:true,thinking:"HIDDEN-THOUGHT"});
+      const receiptKey = alice.id+"/"+source;
+      const readBefore = await store.object("read",receiptKey);
+      headers = owner;
+      const list = await get("/debug/sessions");
+      const cards = list.filter((s:any)=>s.employeeId===example.id && s.sharedDialog);
+      assert.equal(cards.length,2);
+      assert(list.some((s:any)=>s.id===ownerChat && s.kind==="chat"));
+      const row = cards.find((s:any)=>s.speakerName===alice.username);
+      assert(row && row.id.startsWith("shared-") && row.kind==="chat" && row.ownerName===user.username);
+      assert(!JSON.stringify(cards).includes(source));
+      const route = "/debug/sessions/"+row.id;
+      const page = await get(route+"?limit=1");
+      assert(page.hasMore && !page.canWrite && page.session.sharedDialog);
+      assert(page.messages[0].error);
+      assert.equal(page.messages[0].text,"长段机械重复");
+      const before = await get(route+"?limit=1&before="+page.messages[0].seq);
+      assert.deepEqual(before.messages.map((m:any)=>m.text),["Visible question"]);
+      assert.equal(before.hasMore,false);
+      const after = await get(route+"?after=1");
+      assert.equal(after.messages.length,1);
+      for(const secret of [source,peer,"HIDDEN-THOUGHT","HIDDEN-PATH","HIDDEN-RESULT","OWNER-ONLY","PEER-ONLY","frozenSystem","botUserId","cwd"])
+        assert(!JSON.stringify({page,before,after}).includes(secret),secret);
+      assert.deepEqual(await store.object("read",receiptKey),readBefore);
+      await get("/debug/sessions/"+source,404);
+      await get("/debug/sessions/"+source+"/export?check=1",404);
+      for(const suffix of ["/export?check=1","/export?diagnostics=include","?flowCall=x","?auditInput=manifest"])
+        await get(route+suffix,404);
+      headers=aliceHeaders; await get(route,403);
+      headers=adminSpeaker; await get(route,404);
+      const own = (await get("/debug/sessions")).filter((s:any)=>s.employeeId===example.id);
+      assert.equal(own.length,1);
+      assert.equal(own[0].speakerName,auditor.username);
+      assert.equal((await get("/debug/sessions/"+own[0].id)).messages[0].text,"PEER-ONLY");
+      headers=owner; await shareWith(alice.id,"revoked");
+      await get(route+"?after=1",404);
+      const seen = new Set<string>();
+      for (let offset=0;offset<100;) {
+        const p = await get("/debug/sessions?limit=1&offset="+offset);
+        for(const card of p.sessions) { assert(!seen.has(card.id)); seen.add(card.id); }
+        if(!p.hasMore)break;
+        assert(p.nextOffset>offset); offset=p.nextOffset;
+      }
+      assert(!seen.has(row.id) && seen.has(ownerChat) && seen.has(own[0].id));
+      await shareWith(alice.id);
+      await get(route,404);
+      assert((await get("/debug/sessions")).some((s:any)=>s.employeeId===example.id && s.speakerName===alice.username && s.id!==row.id));
+    } finally {
+      headers = previous;
+    }
   });
 
 });

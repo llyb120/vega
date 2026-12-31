@@ -217,6 +217,7 @@ jobs:
           node --import tsx --test --test-concurrency=1 --test-timeout=30000
           tests/expert-export.test.ts
           tests/debug-session-export.test.ts
+          tests/debug-sessions-ui.test.ts
       - name: ACP budget, folding, recovery and cache regressions
         run: >-
           node --import tsx --test --test-timeout=30000

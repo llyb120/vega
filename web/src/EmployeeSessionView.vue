@@ -32,7 +32,7 @@ const recordKey = () => JSON.stringify([sessionPath(), props.employeeId || "", p
 const unavailableRecord = "这条执行记录暂时无法查看，可能已失效或没有查看权限。请返回事项后重新打开，或重试原记录。";
 const deniedRecord = e => [401,403,404,410].includes(e?.status);
 const scopeError = () => Object.assign(Error(unavailableRecord), {status:404});
-const canExport = () => !!(props.debug || props.admin);
+const canExport = () => !!(props.debug || props.admin) && !session.value?.sharedDialog && !props.sessionId?.startsWith("shared-");
 
 // The generic raw-session endpoint deliberately checks the viewer's access,
 // not the Bot named in the page URL. An authorized session from another
@@ -671,10 +671,12 @@ onBeforeUnmount(() => { sessionReads.cancel(); flowDetailAbort?.abort(); version
       <button v-if="selectedFlowCallId || messages.length" type="button" class="sm" :aria-pressed="expandAll" :aria-label="expandAll ? '全部收起' : '全部展开'" :title="expandAll ? '收起全部过程与工具步骤' : '展开全部过程与工具步骤'" @click="toggleExpandAll"><span class="record-expand-label" :data-short="expandAll ? '全收起' : '全展开'"><span>{{ expandAll ? "全部收起" : "全部展开" }}</span></span></button>
       <button v-if="!selectedFlowCallId && messages.length" type="button" class="sm" :class="{ active: errorsOnly }" :aria-pressed="errorsOnly" :aria-label="errorCount ? `仅看错误（${errorCount}）` : '仅看错误'" :title="errorSummary || '仅显示失败/报错项'" @click="errorsOnly = !errorsOnly"><span class="record-wide-label">仅看错误</span><span class="record-mobile-label">错误</span><span v-if="errorCount" class="stage-badge err">{{ errorCount }}</span></button>
       <button v-if="stages.length > 1" type="button" class="sm" :aria-pressed="flowOpen" title="切换右侧执行流程树" aria-label="切换执行流程树" @click="flowOpen = !flowOpen"><Icon name="graph" :size="14" class="record-detail-icon" /><span class="record-wide-label">流程树</span><span class="record-mobile-label">流程</span><span class="stage-badge">{{ stages.length }}</span></button>
-      <button v-if="debug && !selectedFlowCallId" type="button" class="sm" :aria-pressed="raw" :aria-label="raw ? '整理视图' : '原始消息'" @click="raw = !raw"><Icon name="code" :size="14" class="record-detail-icon" /><span class="record-raw-label" :data-short="raw ? '整理' : '原始'"><span>{{ raw ? '整理视图' : '原始消息' }}</span></span></button>
+      <button v-if="debug && !session?.sharedDialog && !selectedFlowCallId" type="button" class="sm" :aria-pressed="raw" :aria-label="raw ? '整理视图' : '原始消息'" @click="raw = !raw"><Icon name="code" :size="14" class="record-detail-icon" /><span class="record-raw-label" :data-short="raw ? '整理' : '原始'"><span>{{ raw ? '整理视图' : '原始消息' }}</span></span></button>
     </div>
     <div class="record-utilities" role="group" aria-label="执行记录操作">
-      <button v-if="debug || admin" type="button" class="sm" :disabled="exporting || !record" :aria-busy="exporting" title="导出会话（JSON）；根会话含专家诊断，分享前请检查" aria-label="导出会话（JSON）" @click="exportSession"><Icon name="download" :size="14" :class="{ 'record-exporting-icon': exporting }" /><span v-if="exporting" class="spinner record-export-spinner" aria-hidden="true"></span><span class="record-wide-label">{{ exporting ? '导出中…' : '导出会话' }}</span><span class="record-mobile-label">导出</span></button>
+      <template v-if="!session?.sharedDialog && !sessionId?.startsWith('shared-')">
+        <button v-if="debug || admin" type="button" class="sm" :disabled="exporting || !record" :aria-busy="exporting" title="导出会话（JSON）；根会话含专家诊断，分享前请检查" aria-label="导出会话（JSON）" @click="exportSession"><Icon name="download" :size="14" :class="{ 'record-exporting-icon': exporting }" /><span v-if="exporting" class="spinner record-export-spinner" aria-hidden="true"></span><span class="record-wide-label">{{ exporting ? '导出中…' : '导出会话' }}</span><span class="record-mobile-label">导出</span></button>
+      </template>
       <button type="button" class="sm" :disabled="busy || flowCallBusy" title="刷新记录" aria-label="刷新记录" @click="onRefreshClick"><Icon name="refresh" :size="14" /><span class="record-wide-label">刷新记录</span><span class="record-debug-refresh">刷新</span></button>
     </div>
   </PageHeader>
@@ -707,8 +709,9 @@ onBeforeUnmount(() => { sessionReads.cancel(); flowDetailAbort?.abort(); version
     />
     <template v-else>
     <p v-if="errorsOnly && errorSummary" class="callout info session-note" role="status">已加载记录中有{{ errorSummary }}</p>
-    <p class="callout info session-note"><Icon name="lock" :size="14" /><span>只读执行记录；如需补充、审批或续做，请返回这位热心市民的工作区。这里不能输入或重放操作。<template v-if="debug || admin">导出含原始消息、工具参数与本地路径，图片仅保留引用。根会话还包含脱敏的专家诊断；文件仍可能含业务内容，分享前请检查。</template></span></p>
-    <dl v-if="debug && session" class="debug-metadata"><dt>Session ID</dt><dd>{{ session.id }}</dd><dt>热心市民 / 任务</dt><dd>{{ session.employeeId }} / {{ session.taskId || '沟通会话' }}</dd><dt>会话场景</dt><dd>{{ session.scene || 'lightweight' }}</dd><dt>执行位置</dt><dd>{{ session.localAgent ? (session.clientName || session.clientId) : '服务端' }} · {{ session.cwd }}</dd></dl>
+    <p v-if="session?.sharedDialog" class="callout info session-note"><Icon name="lock" :size="14" /><span>共享沟通 · {{ session.speakerName }} · 只读，仅显示对话和报错，不含原始工具参数。</span></p>
+    <p v-else class="callout info session-note"><Icon name="lock" :size="14" /><span>只读执行记录；如需补充、审批或续做，请返回这位热心市民的工作区。这里不能输入或重放操作。<template v-if="debug || admin">导出含原始消息、工具参数与本地路径，图片仅保留引用。根会话还包含脱敏的专家诊断；文件仍可能含业务内容，分享前请检查。</template></span></p>
+    <dl v-if="debug && session && !session.sharedDialog" class="debug-metadata"><dt>Session ID</dt><dd>{{ session.id }}</dd><dt>热心市民 / 任务</dt><dd>{{ session.employeeId }} / {{ session.taskId || '沟通会话' }}</dd><dt>会话场景</dt><dd>{{ session.scene || 'lightweight' }}</dd><dt>执行位置</dt><dd>{{ session.localAgent ? (session.clientName || session.clientId) : '服务端' }} · {{ session.cwd }}</dd></dl>
     <div v-if="error" class="banner error" role="alert">
       <span>{{ error }}</span>
       <button type="button" class="sm ghost" :disabled="busy" @click="onRefreshClick">重试</button>

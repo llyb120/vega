@@ -10,6 +10,7 @@ import FileCard from "./FileCard.vue";
 import { conversationTurns, toolCaption } from "./conversation";
 import { openImageFromEvent } from "./image-lightbox.js";
 import { archiveURL } from "./markdown.js";
+import { formatBeijing } from "../../shared/time";
 import { formatSessionConclusionMarkdown } from "./task-result-format.js";
 
 const props = defineProps({
@@ -177,6 +178,7 @@ function onImageClick(event) {
       <template v-if="!errorsOnly || entry.message?.error">
         <p v-if="entry.kind === 'model'" class="turn-model">当前模型 · <code>{{ entry.model }}</code></p>
         <article v-else :class="['message', entry.message.role, { continuation: entry.continuation, error: !!entry.message.error }]" :data-msg-seq="entry.message.seq || undefined" :role="entry.message.error ? 'alert' : undefined">
+          <time v-if="debug && entry.message.error && entry.message.at" class="debug-error-at">{{ formatBeijing(entry.message.at) }}</time>
           <MessageText v-if="entry.message.text" :text="formatConclusionText(entry.message)" :archive-base="archiveBase" :debug="debug" />
           <img v-for="(image, n) in entry.message.images || []" :key="n" :src="archiveURL(image.url || (image.blobId ? `/api/blobs/${image.blobId}` : `data:${image.mime};base64,${image.data}`), debug)" alt="助手附图" title="点击查看大图" loading="lazy" decoding="async" @click="onImageClick" />
         </article>
@@ -187,6 +189,7 @@ function onImageClick(event) {
   <p v-if="errorsOnly && turns.length && !displayedTurns.length" class="empty-card">当前已加载记录中没有错误项</p>
 </template>
 <style scoped>
+.debug-error-at { display: block; font-size: 11px; margin-bottom: 4px; font-variant-numeric: tabular-nums; }
 .turn-model { margin: 4px 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .message img { max-width: 100%; max-height: 360px; object-fit: contain; cursor: zoom-in; }
 </style>

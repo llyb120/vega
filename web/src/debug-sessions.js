@@ -8,6 +8,8 @@
  * @property {string} [employeeName]
  * @property {string} [ownerId]
  * @property {string} [ownerName]
+ * @property {string} [speakerName]
+ * @property {boolean} [sharedDialog]
  * @property {string} [taskId]
  * @property {string} [taskText]
  * @property {string} [taskStatus]
@@ -39,7 +41,7 @@ const UNLINKED = {
   narrator: "旁白会话",
 };
 
-const SEARCH_FIELDS = ["id", "title", "taskId", "taskText", "employeeName", "ownerId", "ownerName"];
+const SEARCH_FIELDS = ["id", "title", "taskId", "taskText", "employeeName", "ownerId", "ownerName", "speakerName"];
 
 function looseKind(session) {
   return Object.hasOwn(UNLINKED, session?.kind) ? session.kind : "other";
