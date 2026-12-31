@@ -7302,7 +7302,7 @@ export class Engine {
     const priorReads = [...(coordinator?.pendingReads ?? [])];
     // A planner plus independent reads used to make the slowest lookup a
     // barrier for the next turn. Only reuse normal streaming for one explicit
-    // planner + at least two public reads. Never move the gate itself, writes,
+    // planner call + at least two public reads. Never move the gate itself, writes,
     // inferred plans, or reads with explicit dependencies into this path.
     const fanout = planningLine?.singleDesignConsult && calls.length >= 3 &&
       calls.every(c => !c.arguments._after && (c.name === "consult" || backgroundRead(c, conflictOpts)));
@@ -7827,7 +7827,10 @@ function independentPlanningLine(calls: Call[], adviser: CodingAdviserGate, wind
   let pending: Promise<Outcome | undefined> | undefined;
   let reported = false;
   return {
-    singleDesignConsult: group.length === 1 && group[0].name === "consult" && group[0].arguments.mode === "design",
+    // An explicit planner call without mode already means formal design in
+    // CodingAdviserGate. Do not include advice, unknown modes or inferred plans.
+    singleDesignConsult: group.length === 1 && group[0].name === "consult" &&
+      (group[0].arguments.mode === "design" || group[0].arguments.mode === undefined),
     separateConsult: (a,b) => (a.name === "consult" || b.name === "consult") && gated.has(a) !== gated.has(b),
     async before(c, enqueue, signal) {
       if (!gated.has(c)) {

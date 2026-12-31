@@ -102,7 +102,7 @@ test("pinned exports cannot switch versions, follow links, escape scratch or rep
   } finally { await rm(cwd,{recursive:true,force:true}); }
 });
 
-async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"updated"|"scope"|"publish" = "auto", fanout?:"fast"|"late") {
+async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"updated"|"scope"|"publish" = "auto", fanout?:"fast"|"late"|"legacy") {
   const store=await Store.open(":memory:");
   const dir=await mkdtemp(join(tmpdir(),"workline-engine-"));
   const engine=await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(),""));
@@ -185,7 +185,7 @@ async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"up
         const write=call("copy","write",{path:output,fromStep:{taskId:old,step:6,version}});
         if(!mixed)return reply(write);
         if(fanout)return reply(
-          call("question","consult",{role:"planner",mode:"design",question:"修复入口，如何复用接口？"}),
+          call("question","consult",{role:"planner",...(fanout==="legacy"?{}:{mode:"design"}),question:"修复入口，如何复用接口？"}),
           call("slow","mcp",{op:"call",server:"fixture",tool:"lookup",arguments:{}}),
           fanout==="late"?call("trigger","mcp",{op:"call",server:"fixture",tool:"lookup",arguments:{trigger:true}}):
             call("trigger","read",{path:trigger}));
@@ -295,6 +295,7 @@ test("real task: only the engineering line waits, one plan, no replay, verificat
 test("slow planner yields across main turns; write retries stay held until the observation is delivered",()=>worker(true,true));
 test("formal consult plus independent work also yields across turns",()=>worker(true,true,"explicit"));
 test("a fast read drives another real turn before the planner and a slow public lookup finish",()=>worker(true,true,"explicit","fast"));
+test("an omitted planner mode advances a fast independent read just like explicit design",()=>worker(true,true,"explicit","legacy"));
 test("an all-pending wave waits for the first observation, not another empty turn",()=>worker(true,true,"explicit","late"));
 test("a superseded reference does not silently switch to new bytes",()=>worker(false,false,"updated"));
 test("changing the audience after selection invalidates a transfer",()=>worker(false,false,"scope"));
