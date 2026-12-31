@@ -12995,6 +12995,7 @@ export class Employee {
           ...(planned.novaVerify && { novaChecks: planned.novaVerify.checks }),
           ...(computer ? { relayComputer: true } : {
             asyncCoordinator: true, codingAdvisersV1: true, codingDesignV2: true, modelTextV1: true,
+            ...(!planned.novaVerify && !cli && planned.rsi?.kind !== "scan" && { workLinesV1: true as const }),
             ...(cli && { codingCli: cli }),
             ...(!scheduled && !planned.novaVerify && !planned.rsi && !cli && !prior && { explicitReportBodyV1: true }),
             ...(!scheduled && !planned.novaVerify && !cli && !prior && alignmentEnabled(initial) && { alignmentV1: true }),

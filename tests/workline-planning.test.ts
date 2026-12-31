@@ -1,0 +1,261 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtemp, mkdir, readFile, rm, symlink } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { Catalog } from "../server/core/catalog";
+import { Chrome } from "../server/core/chrome";
+import { ChromeBridge } from "../server/core/chrome-bridge";
+import { Engine } from "../server/core/engine";
+import { CODING_ADVISER_GATE_KIND, Store, type Call } from "../server/core/store";
+import { Subscriptions } from "../server/core/subscriptions";
+import { CodingAdviserGate, currentCodingDesign } from "../server/core/coding-adviser-gate";
+import { Redactor } from "../server/core/util";
+import { stepVersions, transferStep } from "../server/core/step-transfer";
+import type { Task } from "../server/core/employee";
+
+const call = (id:string, name:string, args:Record<string,unknown>): Call => ({id,name,arguments:args});
+const doc = "# 详版改动方案\r\n根因：src/export.ts 的 exportRows()。修改 server/api.ts，加回归测试。\r\n";
+const design = "实现方案\n复用 existingApi()，不创建平行实现。\n验收标准：入口返回 7。";
+const signal = new AbortController().signal;
+
+test("advice is optional, research and existing reports don't plan, a new design does", async () => {
+  const store = await Store.open(":memory:");
+  try {
+    const root = await store.newSession({taskId:"t",employeeId:"bot",asyncCoordinator:true,codingAdvisersV1:true,codingDesignV2:true,workLinesV1:true});
+    const task = {id:"t",status:"running",workKind:"general",workSession:root.id,text:"参考 https://example.test/spec 核对需求",cwd:"/repo",createdAt:1,profile:"lightweight",owner:{token:"",name:"example"}} as Task;
+    store.employeeTask = async () => ({task} as any);
+    const prompts:string[]=[];
+    const make = () => new CodingAdviserGate(store,root,async (role,q)=>{
+      assert.equal(role,"planner"); prompts.push(q);
+      return q.includes("只读局部咨询") ? "直接用已有接口即可" : design;
+    },new Redactor(),p=>p.endsWith(".ts"));
+    const gate = make();
+    const ask = call("a","consult",{role:"planner",mode:"advice",question:"能精简吗？"});
+    assert.equal(await gate.before(task,[ask],signal,true),undefined);
+    assert.equal((await gate.consult(task,ask,signal)).value.advice,"直接用已有接口即可");
+    assert(!await store.object(CODING_ADVISER_GATE_KIND,root.id));
+    const ordinary = [
+      call("r","read",{path:"/repo/src/api.ts"}),
+      call("w","write",{path:"/repo/.tmp/plan.md",content:doc}),
+      call("e","edit",{path:"/repo/plan.md",edits:[{newText:doc}],_workKind:"general"}),
+      call("s","task_progress",{stepOutput:{step:1,text:doc}}),
+      call("p","task_complete",{summary:doc,evidence:"来自已有记录",files:["/repo/plan.md"]}),
+    ];
+    for (const c of ordinary) assert.equal(await gate.before(task,[c],signal),undefined);
+    assert.equal(prompts.length,1);
+    const formal = call("d","write",{path:"/repo/notes.md",content:"x",_intent:"design"});
+    assert.equal((await gate.before(task,[formal],signal))?.value.code,"coding_plan_ready");
+    assert.equal(prompts.length,2,"no extra context nudge");
+    assert(await currentCodingDesign(store,root,task));
+    assert.equal(await make().before(task,[ordinary.at(-1)!],signal),undefined);
+    const change = () => call("w","write",{path:"/repo/api.ts",content:"x",_intent:"operate",_workKind:"general"});
+    assert.equal(await make().before(task,[change()],signal),undefined);
+    const closed = call("finish","task_complete",{summary:"同步好了",evidence:"检查完毕",_intent:"operate"});
+    assert.equal((await make().before(task,[closed],signal,true))?.value.code,"coding_verify_pending");
+    task.cwd="/different";
+    assert(!await currentCodingDesign(store,root,task));
+    assert.equal((await make().before(task,[change()],signal))?.value.code,"coding_plan_ready");
+    assert.equal(prompts.length,3);
+    const designCall=call("revise","consult",{role:"planner",mode:"design",question:"加入新边界"});
+    assert.equal((await make().consult(task,designCall,signal)).value.designRevision,3);
+    assert.equal((await make().consult(task,designCall,signal)).value.reused,true);
+    assert.equal(prompts.length,4);
+    const other=call("free","consult",{role:"planner",mode:"advice",question:"有没有别的办法？"});
+    const before=await store.object(CODING_ADVISER_GATE_KIND,root.id);
+    await make().consult(task,other,signal);
+    assert.deepEqual(await store.object(CODING_ADVISER_GATE_KIND,root.id),before);
+  } finally { await store.close(); }
+});
+
+test("multi-output selection is explicit, byte-preserving and pinned to the ordered group",()=>{
+  const stepOutputs=Array.from({length:5},(_,i)=>({step:6,ref:7+i,label:"section"+i,text:doc+i}));
+  const t:Task={id:"t",cwd:"/repo",text:"archive",status:"done",profile:"lightweight",createdAt:1,owner:{token:"",name:"sample"},stepOutputs};
+  const items=stepVersions(t,6);
+  assert.equal(items.length,6);
+  assert.equal(items[5].body,stepOutputs.map(x=>x.text).join("\n\n"));
+  stepOutputs.reverse();
+  assert.notEqual(stepVersions(t,6)[5].version,items[5].version);
+});
+
+test("pinned exports cannot switch versions, follow links, escape scratch or replace another file",async()=>{
+  const cwd=await mkdtemp(join(tmpdir(),"workline-"));
+  const endpoint={cwd,side:"cloud",platform:"linux",windows:false,explicit:false} as const;
+  const out=join(cwd,".tmp","note.md");
+  try {
+    let n=0;
+    await assert.rejects(transferStep(endpoint,out,async()=>String(++n),signal),/版本/);
+    await assert.rejects(readFile(out),{code:"ENOENT"});
+    await assert.rejects(transferStep(endpoint,join(cwd,"plan.md"),async()=>doc,signal),/\.tmp/);
+    await assert.rejects(transferStep(endpoint,out+".ts",async()=>doc,signal),/\.tmp/);
+    const put=async(body:string)=>transferStep(endpoint,out,async()=>body,signal);
+    assert.equal((await put(doc)).reused,false);
+    assert.equal((await put(doc)).reused,true);
+    await assert.rejects(put("other"),/未覆盖/);
+    assert.equal(await readFile(out,"utf8"),doc);
+    if(process.platform!=="win32"){
+      const dir=join(cwd,"links"); await mkdir(dir);
+      await symlink(join(cwd,".tmp"),join(dir,".tmp"));
+      await assert.rejects(transferStep({...endpoint,cwd:dir},join(dir,".tmp","fake.md"),async()=>doc,signal),/临时目录/);
+    }
+  } finally { await rm(cwd,{recursive:true,force:true}); }
+});
+
+async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"updated"|"scope"|"publish" = "auto") {
+  const store=await Store.open(":memory:");
+  const dir=await mkdtemp(join(tmpdir(),"workline-engine-"));
+  const engine=await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(),""));
+  engine.employee.closed=true;
+  try {
+    await store.put("models.dev",{at:Date.now(),data:{}});
+    await store.put("config",{model:"p/main",scenes:{scheduler_main:["p/main"],lightweight:["p/main"],planner:["p/main"],verifier:["p/main"]},
+      provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:{main:{modalities:{input:["text"]},limit:{context:128000,output:8192}}}}}});
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
+    const emp=await engine.employee.for((await engine.employee.create({name:"样例",cwd:dir},"owner")).id);
+    await emp.updateProfile(p=>{p.experimentalAlignment=false;});
+    const add=async(text:string)=>(await emp.execute("",{action:"add",kind:"todo",text,workKind:"general"})).value.id;
+    const old=await add("归档样例");
+    const body=(doc+"历史原文🟢\n").repeat(400);
+    await emp.update(s=>{
+      const t=emp.task(s,old); t.status="done"; t.finishedAt=Date.now();
+      t.stepOutputs=[{step:6,label:"旧版本",text:"旧版"},{step:6,label:"版本二",text:body,ref:12}];
+    });
+    const id=await add(mixed?"修复并同步历史方案":"只转存已有方案");
+    const output=join(dir,".tmp","plan.md"), file=join(dir,"entry.ts");
+    const dependent=join(dir,".tmp","dependent.md");
+    const roles:string[]=[];
+    const note=join(dir,".tmp","next.md");
+    let n=0, overlap=false, version="", continued=false;
+    engine.providers.chat=async (_model,_sys,rows,defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      if(scene==="planner"){
+        roles.push(scene);
+        // The planner cannot finish before the other line produces its real file.
+        for(let i=0;i<150;i++){
+          if(await readFile(output,"utf8").catch(()=>"")===body){overlap=true;break;}
+          await new Promise(r=>setTimeout(r,10));
+        }
+        if(slow) for(let i=0;i<250;i++){
+          if(await readFile(note,"utf8").catch(()=>"")==="second wave"){continued=true;break;}
+          await new Promise(r=>setTimeout(r,10));
+        }
+        return {role:"assistant",text:design};
+      }
+      if(scene==="verifier"){
+        roles.push(scene);
+        return {role:"assistant",text:"结论：通过\n当前实现复用 existingApi()。"};
+      }
+      const reply=(...calls:Call[])=>({role:"assistant" as const,calls});
+      if(++n===1){
+        assert(defs.find(d=>d.name==="write")?.parameters.properties.fromStep);
+        return reply(call("index","employee_task_inspect",{taskId:old,section:"step_output",step:6,indexOnly:true}));
+      }
+      const ts=rows.filter(m=>m.role==="tool");
+      if(n===2){
+        const idx=ts.find(m=>m.callId==="index")!;
+        const keys=idx?.text?.match(/[a-f0-9]{64}/g);
+        assert.equal(keys?.length,3,idx?.text?.slice(0,400));
+        version=keys![1];
+        if (variant==="scope" || variant==="updated") await emp.update(s=>{
+          const target=emp.task(s,old);
+          if(variant==="scope") target.creatorId="other";
+          else target.stepOutputs[1].text="replacement";
+        });
+        const write=call("copy","write",{path:output,fromStep:{taskId:old,step:6,version}});
+        if(!mixed)return reply(write);
+        if(variant==="explicit")return reply(call("question","consult",{role:"planner",mode:"design",question:"修复入口，如何复用接口？"}),write);
+        return reply(call("draft","write",{path:file,content:"NEVER",_workKind:"general",_intent:"operate"}),
+          write,call("dependent","write",{path:dependent,content:"not ready",_after:[1]}),
+          call("second","write",{path:join(dir,"other.ts"),content:"NEVER"}),
+          call("sameFile","read",{path:file}));
+      }
+      if (variant==="updated" || variant==="scope") {
+        assert(n<5);
+        return reply(call("ask","task_ask_user",{question:"历史版本已变化，是否重新确认？"}));
+      }
+      if (slow && n===3) {
+        assert(ts.some(m=>m.asyncPending));
+        return reply(call("independent","write",{path:note,content:"second wave"}));
+      }
+      if (slow && !rows.some(m=>m.backgroundReceipt && m.text?.includes(variant==="explicit"?"规划器已结合":"coding_plan_ready"))) {
+        if(n>6) throw Error("missing background plan");
+        return reply(call("early"+n,"write",{path:file,content:"NEVER"}));
+      }
+      if(mixed && !ts.some(m=>m.callId==="approved")){
+        assert.equal(await readFile(output,"utf8"),body);
+        await assert.rejects(readFile(file),{code:"ENOENT"});
+        await assert.rejects(readFile(dependent),{code:"ENOENT"});
+        return reply(call("approved","write",{path:file,content:"export function run() { return existingApi(); }"}));
+      }
+      if(mixed && !ts.some(m=>m.callId==="back"))return reply(call("back","read",{path:file}),
+        ...(slow?[call("noteCheck","read",{path:note})]:[]));
+      if(variant==="publish"){
+        const publish=()=>call("publish"+n,"write",{path:note,content:"release note",_intent:"publish"});
+        const attempts=ts.filter(m=>m.callId?.startsWith("publish"));
+        if(attempts.length===0)return reply(publish());
+        if(attempts.length===1 && !ts.some(m=>m.callId==="change")){
+          assert(attempts[0].error && attempts[0].text?.includes("coding_verified"),attempts[0].text);
+          await assert.rejects(readFile(note),{code:"ENOENT"});
+          return reply(call("change","write",{path:file,content:"export function updated() { return existingApi(); }"}));
+        }
+        if(attempts.length===2){
+          assert(attempts[1].error && attempts[1].text?.includes("coding_verified"),attempts[1].text);
+          await assert.rejects(readFile(note),{code:"ENOENT"});
+        }
+        if(attempts.length<3)return reply(publish());
+        assert(!attempts[2].error,attempts[2].text);
+        return reply(call("ask","task_ask_user",{question:"确认下一项范围？"}));
+      }
+      if(n>10) throw Error("unexpected retry");
+      return reply(call("done"+n,"task_complete",{summary:"已转存选定版本。",evidence:"已在工作区核对。",_intent:"operate"}));
+    };
+    await emp.update(s=>{emp.task(s,id).status="running";});emp.busy.set(id,{session:"",computer:false});
+    await emp.run(emp.task(await emp.state(),id));
+    const t=(await emp.findTask(id))!;
+    const log=await store.messages(t.workSession);
+    const tools=log.filter(m=>m.role==="tool");
+    const debug=JSON.stringify(tools.map(m=>[m.callId,m.error,m.text?.slice(0,200)])).slice(0,2200);
+    if(variant==="updated" || variant==="scope"){
+      assert.equal(t.status,"waiting",debug);
+      assert(tools.find(m=>m.callId==="copy")?.error,debug);
+      assert(!JSON.stringify(log).includes("历史原文🟢"));
+      await assert.rejects(readFile(output),{code:"ENOENT"});
+      assert.deepEqual(roles,[]);
+      return;
+    }
+    if(variant==="publish"){
+      assert.equal(t.status,"waiting",debug);
+      assert.equal(await readFile(note,"utf8"),"release note");
+      assert.deepEqual(roles,["planner","verifier","verifier"]);
+      return;
+    }
+    assert.equal(t.status,"done",debug+" "+t.result?.slice(0,250));
+    assert.equal(await readFile(output,"utf8"),body);
+    assert.equal(tools.filter(m=>m.callId==="copy"&&!m.error&&m.historicalRead).length,1,debug);
+    assert(!JSON.stringify(log).includes("历史原文🟢"));
+    assert.deepEqual(roles,mixed?["planner","verifier"]:[],debug);
+    if(mixed){
+      assert(overlap,debug);
+      if(variant!=="explicit"){
+        const same=tools.find(m=>m.callId==="sameFile");
+        assert(same?.error && /前置|共享资源/.test(same.text||""),debug);
+        assert.deepEqual(tools.slice(1,5).map(m=>m.callId),["draft","copy","dependent","second"]);
+        assert(tools.slice(1,5).filter(m=>m.callId!=="copy").every(m=>m.error || m.asyncPending),debug);
+      }
+      if(slow){
+        assert(continued,"the second wave must make progress before the planner returns");
+        assert.equal(tools.filter(m=>m.asyncObservation).length,1);
+        assert(tools.filter(m=>m.callId?.startsWith("early")).every(m=>m.error));
+      }
+      assert.equal(tools.filter(m=>m.codingAdvice?.status==="planned").length,1);
+      assert.match(await readFile(file,"utf8"),/existingApi/);
+      await assert.rejects(readFile(join(dir,"other.ts")),{code:"ENOENT"});
+    }
+  } finally {await engine.close();await store.close();await rm(dir,{recursive:true,force:true});}
+}
+test("real task: a long historical source travels by pinned reference, not generated content",()=>worker(false));
+test("real task: only the engineering line waits, one plan, no replay, verification survives intent switch",()=>worker(true));
+test("slow planner yields across main turns; write retries stay held until the observation is delivered",()=>worker(true,true));
+test("formal consult plus independent work also yields across turns",()=>worker(true,true,"explicit"));
+test("a superseded reference does not silently switch to new bytes",()=>worker(false,false,"updated"));
+test("changing the audience after selection invalidates a transfer",()=>worker(false,false,"scope"));
+test("publishing requires an aligned current revision; edits invalidate it and no draft is replayed",()=>worker(true,false,"publish"));
