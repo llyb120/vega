@@ -221,6 +221,8 @@ export type Message = {
   assistChoice?: import("../../shared/task-assist").ChoiceReceipt;
   /** Host-owned provenance; API inputs never set it. Dynamic context exists only in request views. */
   runtime?: "dynamic" | "steer" | "turn_aborted";
+  /** Host-only DM failure marker. No output fragments or provider identifiers. */
+  dmRepetition?: import("./dm-repetition").DmRepetition;
   actorId?: string;
   clientMessageId?: string;
   clientMessageHash?: string;

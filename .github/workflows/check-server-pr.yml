@@ -195,6 +195,7 @@ jobs:
           tests/events-socket.test.ts
           tests/weak-network.test.ts
           tests/dm-route-intake.test.ts
+          tests/dm-repetition.test.ts
           tests/chat-history-cache.test.ts
           tests/conversation-ui.test.ts
           tests/employee-chat-topic.test.ts
