@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { hasDsmlArguments, hasDsmlLeak, normalizeDsmlArguments, projectDsmlHistory } from "./dsml";
 import { ProtocolTextGate, protocolOnly, leadingReasoningBody, PROTOCOL_BLOCKER } from "./assistant-output-protocol";
 import type { Message, Call, Store, EmptyKind } from "./store";
 import { historyImages, type HistoryProjectionOptions } from "./history";
@@ -52,6 +53,12 @@ export class RepetitionGuard {
     }
     return false;
   }
+}
+
+type ProtocolGuard = boolean | "isolate" | "dsml";
+
+function toolArguments(raw: string, deferToolErrors: boolean) {
+  return nativeArguments(deferToolErrors ? normalizeDsmlArguments(raw) : raw, deferToolErrors);
 }
 
 export type Emit = (type: string, data?: any) => void;
@@ -1321,7 +1328,7 @@ export class Providers {
     historyOptions?: HistoryProjectionOptions | number,
     calibration?: number,
     ephemeralTail?: string,
-    protocolGuard: boolean | "isolate" = false,
+    protocolGuard: ProtocolGuard = false,
   ): Promise<Message> {
     if (this.beforeChat) await this.beforeChat();
     const resolvedHistoryOptions = typeof historyOptions === "number" ? undefined : historyOptions;
@@ -1370,7 +1377,7 @@ export class Providers {
   private async generate(
     model: Model, system: string, messages: Message[], tools: Tool[], signal: AbortSignal,
     emit: Emit, session: string, cacheKey: string | undefined, deferToolErrors: boolean, meter: RequestMeter, scene?: string,
-    historyOptions?: HistoryProjectionOptions, calibration?: number, ephemeralTail?: string, protocolGuard: boolean | "isolate" = false,
+    historyOptions?: HistoryProjectionOptions, calibration?: number, ephemeralTail?: string, protocolGuard: ProtocolGuard = false,
   ): Promise<Message> {
     const promptCacheKey = cacheKey || session;
     const headers: Obj = {
@@ -1398,6 +1405,7 @@ export class Providers {
         .filter(Boolean)
         .join(",");
     }
+    if (protocolGuard) messages = messages.map(projectDsmlHistory);
     const resumable = !!session && responsesContinuationAllowed(model);
     const scope = resumable && hash({
         providerScope: model.providerScope || (isUserScopedSelection(model.selection) ? "user" : "system"),
@@ -1646,7 +1654,7 @@ export class Providers {
         throw new ProviderError(REPETITIVE_OUTPUT_ERROR, 0, "repetitive", { repetitionStream: "tool_args" });
       }
     };
-    const protocolText = protocolGuard ? new ProtocolTextGate() : undefined;
+    const protocolText = protocolGuard ? new ProtocolTextGate(protocolGuard === "dsml") : undefined;
     const delta = (kind: string, value: string) => {
       if (!value) return;
       const hit = kind === "thinking_delta" ? thinkingGuard.push(value) : textGuard.push(value);
@@ -1950,7 +1958,7 @@ export class Providers {
           f.id = callID("duplicate|" + f.id + "|" + index);
         assert(!seen.has(f.id), "Duplicate tool call");
         seen.add(f.id);
-        const args = nativeArguments(f.args, deferToolErrors);
+        const args = toolArguments(f.args, deferToolErrors);
         assert(
           args && typeof args === "object" && !Array.isArray(args),
           "Tool arguments must be a complete JSON object",
@@ -1988,8 +1996,16 @@ export class Providers {
       seenCalls.add(call.id);
     }
     signal.throwIfAborted();
-    if (protocolText && protocolText.withheld()) {
-      const anomaly = protocolOnly(result.text || "");
+    // Unlike a redundant printed call, leaked DSML can be the missing half
+    // of a native argument. Never dispatch even a syntactically valid sibling.
+    if (protocolText && (hasDsmlLeak(result.text) || result.calls?.some(c => hasDsmlLeak(c.name) || hasDsmlArguments(c.arguments)))) {
+      if (session) this.resetCheckpoints(session);
+      if (protocolGuard !== "isolate") throw new ProviderError(PROTOCOL_BLOCKER, 0, "protocol_output");
+      result.calls = [];
+      result.text = "[BLOCKED] " + PROTOCOL_BLOCKER;
+      if (classified.kind === "sse") emit("text_delta", result.text);
+    } else if (protocolText?.withheld()) {
+      const anomaly = protocolGuard !== "dsml" && protocolOnly(result.text || "");
       if (anomaly && (result.calls?.length || /^(stop|end_turn|complete|completed)$/i.test(result.finishReason || ""))) {
         if (!result.calls?.length) {
           // No formal proposal exists. Never convert printed data into Call.
@@ -2003,12 +2019,13 @@ export class Providers {
         if (result.calls?.length) result.text = "";
         if (session) this.resetCheckpoints(session);
       } else {
-        const body = leadingReasoningBody(result.text || "");
+        const body = protocolGuard === "dsml" ? undefined : leadingReasoningBody(result.text || "");
         if (body !== undefined) {
           result.text = body;
           if (session) this.resetCheckpoints(session);
         }
-        if (classified.kind === "sse" && result.text) emit("text_delta", result.text);
+        const remaining = protocolText.remaining(result.text || "");
+        if (classified.kind === "sse" && remaining) emit("text_delta", remaining);
       }
     }
     usableReply(result);
@@ -2068,7 +2085,7 @@ export class Providers {
           r.calls!.push({
             id: p.call_id,
             name: p.name,
-            arguments: nativeArguments(p.arguments, deferToolErrors),
+            arguments: toolArguments(p.arguments, deferToolErrors),
           });
         for (const c of p.content || [])
           if (c.type === "output_text") r.text += c.text;
@@ -2085,7 +2102,7 @@ export class Providers {
       r.calls = (m.tool_calls || []).map((c: Obj) => ({
         id: c.id,
         name: c.function.name,
-        arguments: nativeArguments(c.function.arguments, deferToolErrors),
+        arguments: toolArguments(c.function.arguments, deferToolErrors),
       }));
     }
     const finishReason =
