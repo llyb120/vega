@@ -7300,9 +7300,15 @@ export class Engine {
     const runtimeBatch=tools.tabStageLease?.forSession(tools.session)?.batch(calls.length);
     const done: Promise<void>[] = [];
     const priorReads = [...(coordinator?.pendingReads ?? [])];
-    const canStream = !planningLine && !!coordinator && !!commitObservation && !runtimeBatch && calls.length > 1 && !standalone &&
-      calls.every(c => ["read", "polaris", "mcp", "workspace_probe", "bash", "bash_poll", "write", "edit",
-        "delegate", "send_message", "task_brief", "task_progress"].includes(c.name));
+    // A planner plus independent reads used to make the slowest lookup a
+    // barrier for the next turn. Only reuse normal streaming for one explicit
+    // planner + at least two public reads. Never move the gate itself, writes,
+    // inferred plans, or reads with explicit dependencies into this path.
+    const fanout = planningLine?.singleDesignConsult && calls.length >= 3 &&
+      calls.every(c => !c.arguments._after && (c.name === "consult" || backgroundRead(c, conflictOpts)));
+    const canStream = !!coordinator && !!commitObservation && !runtimeBatch && calls.length > 1 && !standalone &&
+      (planningLine ? fanout : calls.every(c => ["read", "polaris", "mcp", "workspace_probe", "bash", "bash_poll", "write", "edit",
+        "delegate", "send_message", "task_brief", "task_progress"].includes(c.name)));
     const movable = calls.map(c => canStream && offered.has(c.name) && backgroundRead(c, conflictOpts));
     const shellSteps = calls.map(c => projectStep(c, tools.session, conflictOpts));
     const detached = new Set<number>();
@@ -7325,6 +7331,7 @@ export class Engine {
       } catch { /* Report malformed edges only on the issuing call below. */ }
     }
     const readSignal = coordinator?.signal ? AbortSignal.any([tools.signal, coordinator.signal]) : tools.signal;
+    const fanoutDeadline = fanout ? performance.now() + 250 : undefined;
     const report = (i: number, outcome: Outcome) => {
       if (detached.has(i)) return;
       onSettled?.(i, outcome);
@@ -7533,7 +7540,10 @@ export class Engine {
             calls.some((_, i) => movable[i] && !output[i])) {
           let timer: NodeJS.Timeout | undefined;
           try {
-            await Promise.race([all, new Promise<void>(resolve => { timer = setTimeout(resolve, 250); })]);
+            // The planner already coalesces for 250ms. Do not stack two windows.
+            const remaining = fanoutDeadline === undefined ? 250 : fanoutDeadline - performance.now();
+            if (remaining > 0)
+              await Promise.race([all, new Promise<void>(resolve => { timer = setTimeout(resolve, remaining); })]);
           } finally { clearTimeout(timer); }
           if (!budgetTrippedError && !tools.signal.aborted) {
             const snapshot = output.slice();
@@ -7549,6 +7559,9 @@ export class Engine {
                 return output[i];
               });
             }
+            // No usable reply yet: resume on the first real event, not an empty model turn.
+            if (fanout && detached.size && snapshot.every(o => o.asyncPending))
+              snapshot[0] = { ...snapshot[0], awaitCoordinator: true };
             if (detached.size) return snapshot;
           }
         }
@@ -7781,6 +7794,7 @@ function lineReceipt(result:Outcome) {
 }
 type EnqueuePlan = (prepare: () => Promise<Outcome>) => Promise<Outcome>;
 type PlanningLine = {
+  singleDesignConsult: boolean;
   before(call: Call, enqueue: EnqueuePlan, signal:AbortSignal): Promise<Outcome | undefined>;
   separateConsult(a: Call, b: Call): boolean;
 };
@@ -7813,6 +7827,7 @@ function independentPlanningLine(calls: Call[], adviser: CodingAdviserGate, wind
   let pending: Promise<Outcome | undefined> | undefined;
   let reported = false;
   return {
+    singleDesignConsult: group.length === 1 && group[0].name === "consult" && group[0].arguments.mode === "design",
     separateConsult: (a,b) => (a.name === "consult" || b.name === "consult") && gated.has(a) !== gated.has(b),
     async before(c, enqueue, signal) {
       if (!gated.has(c)) {

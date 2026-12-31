@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { MCP } from "../server/core/mcp";
 import { Catalog } from "../server/core/catalog";
 import { Chrome } from "../server/core/chrome";
 import { ChromeBridge } from "../server/core/chrome-bridge";
@@ -101,11 +102,12 @@ test("pinned exports cannot switch versions, follow links, escape scratch or rep
   } finally { await rm(cwd,{recursive:true,force:true}); }
 });
 
-async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"updated"|"scope"|"publish" = "auto") {
+async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"updated"|"scope"|"publish" = "auto", fanout?:"fast"|"late") {
   const store=await Store.open(":memory:");
   const dir=await mkdtemp(join(tmpdir(),"workline-engine-"));
   const engine=await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(),""));
   engine.employee.closed=true;
+  const original = MCP.prototype.execute;
   try {
     await store.put("models.dev",{at:Date.now(),data:{}});
     await store.put("config",{model:"p/main",scenes:{scheduler_main:["p/main"],lightweight:["p/main"],planner:["p/main"],verifier:["p/main"]},
@@ -126,6 +128,26 @@ async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"up
     const roles:string[]=[];
     const note=join(dir,".tmp","next.md");
     let n=0, overlap=false, version="", continued=false;
+    const trigger=join(dir,"trigger.txt");
+    let queries=0, copiedBeforeLookup=false;
+    if(fanout){
+      await store.save("employee-capabilities",emp.employeeId,{mcp:{fixture:{readOnlyTools:["lookup"]}}});
+      await writeFile(trigger,"copy the selected version");
+      MCP.prototype.execute=(async(a)=>{
+        if(a.arguments?.trigger){
+          await new Promise(r=>setTimeout(r,500));
+          return {content:[{type:"text",text:"copy the selected version"}]};
+        }
+        queries++;
+        // Handshake, not a speed assertion. The timeout prevents a regression
+        // from hanging the suite when the engine waits for the entire batch.
+        for(let i=0;i<200;i++){
+          if(await readFile(note,"utf8").catch(()=>"")==="second wave"){copiedBeforeLookup=true;break;}
+          await new Promise(r=>setTimeout(r,10));
+        }
+        return {content:[{type:"text",text:"Fixture record."}]};
+      }) as typeof MCP.prototype.execute;
+    }
     engine.providers.chat=async (_model,_sys,rows,defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
       if(scene==="planner"){
         roles.push(scene);
@@ -162,6 +184,11 @@ async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"up
         });
         const write=call("copy","write",{path:output,fromStep:{taskId:old,step:6,version}});
         if(!mixed)return reply(write);
+        if(fanout)return reply(
+          call("question","consult",{role:"planner",mode:"design",question:"修复入口，如何复用接口？"}),
+          call("slow","mcp",{op:"call",server:"fixture",tool:"lookup",arguments:{}}),
+          fanout==="late"?call("trigger","mcp",{op:"call",server:"fixture",tool:"lookup",arguments:{trigger:true}}):
+            call("trigger","read",{path:trigger}));
         if(variant==="explicit")return reply(call("question","consult",{role:"planner",mode:"design",question:"修复入口，如何复用接口？"}),write);
         return reply(call("draft","write",{path:file,content:"NEVER",_workKind:"general",_intent:"operate"}),
           write,call("dependent","write",{path:dependent,content:"not ready",_after:[1]}),
@@ -172,7 +199,12 @@ async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"up
         assert(n<5);
         return reply(call("ask","task_ask_user",{question:"历史版本已变化，是否重新确认？"}));
       }
-      if (slow && n===3) {
+      if(fanout && n===3){
+        assert(rows.some(m=>(m.callId==="trigger" || m.backgroundReceipt) && m.text?.includes("copy the selected version")),
+          "an all-pending batch must wait for a real result");
+        return reply(call("copy","write",{path:output,fromStep:{taskId:old,step:6,version}}));
+      }
+      if (slow && n===(fanout?4:3)) {
         assert(ts.some(m=>m.asyncPending));
         return reply(call("independent","write",{path:note,content:"second wave"}));
       }
@@ -243,19 +275,27 @@ async function worker(mixed:boolean, slow = false, variant:"auto"|"explicit"|"up
       }
       if(slow){
         assert(continued,"the second wave must make progress before the planner returns");
-        assert.equal(tools.filter(m=>m.asyncObservation).length,1);
+        assert.equal(tools.filter(m=>m.asyncObservation).length,fanout==="late"?3:fanout?2:1);
+        if(fanout){
+          assert(copiedBeforeLookup,"second wave did not run until the slow read finished");
+          assert.equal(queries,1);
+          assert.equal(tools.filter(m=>m.callId==="slow" && m.asyncPending).length,1);
+          assert.equal(tools.filter(m=>m.callId==="slow" && m.asyncObservation && !m.error).length,1);
+        }
         assert(tools.filter(m=>m.callId?.startsWith("early")).every(m=>m.error));
       }
       assert.equal(tools.filter(m=>m.codingAdvice?.status==="planned").length,1);
       assert.match(await readFile(file,"utf8"),/existingApi/);
       await assert.rejects(readFile(join(dir,"other.ts")),{code:"ENOENT"});
     }
-  } finally {await engine.close();await store.close();await rm(dir,{recursive:true,force:true});}
+  } finally {if(fanout) MCP.prototype.execute=original;await engine.close();await store.close();await rm(dir,{recursive:true,force:true});}
 }
 test("real task: a long historical source travels by pinned reference, not generated content",()=>worker(false));
 test("real task: only the engineering line waits, one plan, no replay, verification survives intent switch",()=>worker(true));
 test("slow planner yields across main turns; write retries stay held until the observation is delivered",()=>worker(true,true));
 test("formal consult plus independent work also yields across turns",()=>worker(true,true,"explicit"));
+test("a fast read drives another real turn before the planner and a slow public lookup finish",()=>worker(true,true,"explicit","fast"));
+test("an all-pending wave waits for the first observation, not another empty turn",()=>worker(true,true,"explicit","late"));
 test("a superseded reference does not silently switch to new bytes",()=>worker(false,false,"updated"));
 test("changing the audience after selection invalidates a transfer",()=>worker(false,false,"scope"));
 test("publishing requires an aligned current revision; edits invalidate it and no draft is replayed",()=>worker(true,false,"publish"));
