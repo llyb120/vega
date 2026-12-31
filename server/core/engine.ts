@@ -4249,7 +4249,12 @@ export class Engine {
         const MAX_EMPTY_RETRIES = 2;
         const protocolProjection = Boolean(session.taskId || session.phaseRole);
         const protocolGuard = protocolProjection && !phaseOpts?.advisorModel && !wrapUpTurn && !session.readOnly;
-        const executionScope = protocolExecution(session,assigned,historyGeneration);
+        // Chats use only the DSML guard. Resolve the current human turn lazily
+        // on a leak, so ordinary replies keep their existing protocol and cost.
+        const chatDsml = !protocolProjection && !session.readOnly && !wrapUpTurn;
+        const repairScope = async (live: Session, task?: Task) => protocolExecution(live, task, historyGeneration,
+          chatDsml ? (await latestUserInput(this.store, key, !!historyGeneration))?.seq : undefined);
+        let executionScope = protocolExecution(session,assigned,historyGeneration);
         const recovery = assigned?.recovery;
         const protocolSpent = !protocolRecoveryInitialized && protocolGuard && executionScope
           ? await this.store.object<ProtocolExecution>(PROTOCOL_REPAIR_BUDGET_KIND,key):undefined;
@@ -4277,7 +4282,7 @@ export class Engine {
           ? "[运行提示：上一段生成未返回正文或工具调用，不能算完成。请继续执行本阶段委派任务中尚未完成的必要工具调用与核验；已执行的操作以历史工具结果为准，不得重放；仅当全部目标完成或遇到真实阻塞需以 [BLOCKED] 交回时再汇报结论。]"
           : "[运行提示：上一段生成未返回正文或工具调用，不能算完成。根据原始授权继续：回复用户，或调用尚未执行且必要的工具；已执行的操作以历史工具结果为准，不得重放。]";
         const lengthRecoveryEligible = Boolean(session.taskId && !session.phaseRole && !phaseOpts?.advisorModel && !wrapUpTurn);
-        const lengthRecoveryHint = "[运行提示：输出长度恢复。先前生成因输出上限或本恢复约束被中止，截断或被拒绝的工具未派发。沿用原授权、用户最新意图与已保存回执；本轮只完成一个尚未完成的最小必要动作，若调用工具只生成一条完整合法的调用，不展开长篇计划或复述材料，引用已有文件和事实。已成功或结果不明的写入、发送、提交等副作用不重放；先核验实际状态，不能核验或需审批则等待用户。遵守停止、权限和交付要求，不降低任务标准，不凭空补证。]";
+        const lengthRecoveryHint = "[运行提示：输出长度恢复。先前生成因输出上限或本恢复约束被中止，截断或被拒绝的工具未派发。沿用原授权、用户最新意图与已保存回执；本轮只完成一个尚未完成的最小必要动作，若调用工具只生成一条完整合法的原生调用，参数用 JSON，不在正文或参数中输出 DSML 协议标记，不展开长篇计划或复述材料，引用已有文件和事实。已成功或结果不明的写入、发送、提交等副作用不重放；先核验实际状态，不能核验或需审批则等待用户。遵守停止、权限和交付要求，不降低任务标准，不凭空补证。]";
         let lengthRecovery = !lengthRecoveryInitialized && lengthRecoveryEligible && assigned?.recovery?.outputLength === true;
         let lengthAttempt: LengthAttemptBudget | undefined;
         lengthRecoveryInitialized = true;
@@ -4366,7 +4371,7 @@ export class Engine {
               ctxCalibration,
               lengthRecovery ? lengthRecoveryHint : (protocolRetried || protocolResume) ? PROTOCOL_REPAIR_HINT :
                 repair?.hint ?? (reactionKey ? stickerTurnHint(reactionKey) : undefined),
-              protocolProjection ? (protocolGuard ? true : "isolate") : false,
+              protocolProjection ? (protocolGuard ? true : "isolate") : chatDsml && definitions.length ? "dsml" : false,
             ).finally(() => { streamOpen = false; });
             if (protocolRetried || protocolResume) {
               this.providers.resetCheckpoints(key);
@@ -4379,7 +4384,7 @@ export class Engine {
                 const liveRow = session.taskId ? await this.store.employeeTask(session.taskId) : undefined;
                 const liveSession = await this.store.session(key);
                 const liveTask = liveRow?.employee===liveSession.employeeId?liveRow?.task:undefined;
-                const liveScope = protocolExecution(liveSession,liveTask,historyGeneration);
+                const liveScope = await repairScope(liveSession,liveTask);
                 const recent = await this.store.messagePage(key,{limit:513});
                 let repeat = liveTask?.protocolRepeat;
                 if(repeat) {
@@ -4471,14 +4476,15 @@ export class Engine {
               reply = undefined;
               this.providers.resetCheckpoints(key);
               if (state.steer.length) continue modelTurn;
-              if (!protocolGuard || !executionScope || protocolRepairUsed || lengthRecovery || attempt >= 5) throw e;
+              if (chatDsml) executionScope = await repairScope(session);
+              if ((!protocolGuard && !chatDsml) || !executionScope || protocolRepairUsed || lengthRecovery || attempt >= 5) throw e;
               // Commit before the additional POST. An empty/network/length
               // failure or crash during that POST cannot mint another repair.
               const spent=await this.store.transaction(async()=>{
                 if(!await tools!.context.retirementUnchanged(historyGeneration))return false;
                 const liveSession=await this.store.session(key);
                 const row=liveSession.taskId?await this.store.employeeTask(liveSession.taskId):undefined;
-                const liveScope=protocolExecution(liveSession,row?.employee===liveSession.employeeId?row?.task:undefined,historyGeneration);
+                const liveScope=await repairScope(liveSession,row?.employee===liveSession.employeeId?row?.task:undefined);
                 if(!sameProtocolExecution(executionScope,liveScope))return false;
                 const previous=await this.store.object<ProtocolExecution>(PROTOCOL_REPAIR_BUDGET_KIND,key);
                 if(sameProtocolGoal(previous,liveScope))return false;

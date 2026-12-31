@@ -1,7 +1,8 @@
+import { hasDsmlLeak } from "./dsml";
+
 // A lexical recognition boundary, never a tool parser or an authority.
-// The grammar is intentionally complete and anchored. A normal report that
-// quotes an example before/after other prose remains byte-for-byte intact.
-export type ProtocolOnly = { kind: "printed_calls" | "misplaced_reasoning"; printedCalls: number };
+// Printed calls require a complete envelope. DSML may leak only a fragment.
+export type ProtocolOnly = { kind: "printed_calls" | "misplaced_reasoning" | "dsml"; printedCalls: number };
 const opener = /^(?:<thinking>|<think>)/i;
 const marker = /^\[Called tool [A-Za-z_][\w.:/-]{0,255}\s+(?:with\s+)?/i;
 
@@ -60,6 +61,7 @@ export function leadingReasoningBody(raw: string): string | undefined {
 }
 
 export function protocolOnly(raw: string): ProtocolOnly | undefined {
+  if (hasDsmlLeak(raw)) return {kind:"dsml",printedCalls:0};
   const body = leadingReasoningBody(raw);
   let text = (body === undefined ? raw : body).trim();
   if (!text) return body !== undefined ? {kind:"misplaced_reasoning",printedCalls:0} : undefined;
@@ -77,28 +79,39 @@ export function protocolOnly(raw: string): ProtocolOnly | undefined {
   return printedCalls ? {kind:"printed_calls",printedCalls} : undefined;
 }
 
-// Only a possible leading protocol prefix is held. Normal text streams as
-// before. For a mixed/literal candidate, the exact authoritative final text
-// is emitted once, rather than discarding an uncertain prefix.
+// Hold leading envelopes as before. DSML can also begin mid-answer, so keep
+// a possible split opener and defer its suffix until the final literal check.
 export class ProtocolTextGate {
   private state: "undecided" | "candidate" | "plain" = "undecided";
+  private pending = "";
+  private emitted = 0;
+  constructor(private dsmlOnly = false) {}
   push(all: string, delta: string): string {
-    if (this.state === "plain") return delta;
     if (this.state === "candidate") return "";
-    const prefix = all.trimStart().toLowerCase();
-    const tokens = ["<thinking>", "<think>", "[called tool "];
-    if (tokens.some(token => prefix.startsWith(token))) {
-      this.state = "candidate";
-      return "";
+    if (this.state === "undecided" && !this.dsmlOnly) {
+      const prefix = all.trimStart().toLowerCase();
+      const tokens = ["<thinking>", "<think>", "[called tool "];
+      if (tokens.some(token => prefix.startsWith(token))) {
+        this.state = "candidate";
+        return "";
+      }
+      if (tokens.some(token => token.startsWith(prefix))) return "";
+      delta = all;
     }
-    if (tokens.some(token => token.startsWith(prefix))) return "";
     this.state = "plain";
-    return all;
+    const chunk = this.pending + delta;
+    const at = chunk.search(/<\/?[｜|]/);
+    if (at >= 0) this.state = "candidate";
+    this.pending = at < 0 ? chunk.match(/<\/?$/)?.[0] || "" : "";
+    const visible = chunk.slice(0, at >= 0 ? at : chunk.length - this.pending.length);
+    this.emitted += visible.length;
+    return visible;
   }
-  withheld() { return this.state !== "plain"; }
+  withheld() { return this.state !== "plain" || !!this.pending; }
+  remaining(text: string) { return text.slice(this.emitted); }
 }
 
-export const PROTOCOL_REPAIR_HINT = "[PROTOCOL_OUTPUT_REPAIR] 上一轮输出了工具调用格式的普通文字或错置的思考标签，并未执行其中的调用。请沿用原授权、原会话和已保存的真实回执，直接发出尚未执行的正式工具调用；不得重放已成功或结果不明的操作。如果是在展示协议/代码示例，请明确以引用或代码块保留原文，不要声称执行。遇到真正阻塞如实说明，不降低交付或授权要求。";
+export const PROTOCOL_REPAIR_HINT = "[PROTOCOL_OUTPUT_REPAIR] 上一轮输出夹带工具协议或错置的思考标签，本批调用均未执行。请通过原生工具通道返回工具名和完整 JSON 参数，不要在正文或参数中输出 DSML 标签。请沿用原授权、原会话和已保存的真实回执，直接发出尚未执行的正式工具调用；不得重放已成功或结果不明的操作。如果是在展示协议/代码示例，请明确以行内代码或代码块保留原文，不要声称执行。遇到真正阻塞如实说明，不降低交付或授权要求。";
 export const PROTOCOL_BLOCKER = "模型未返回可执行的正式工具调用，任务尚未完成。已执行的真实操作仍保留。";
 
 
@@ -121,13 +134,13 @@ const callKey = (c: Call) => digest([c.name, stable(c.arguments)]);
 export type ProtocolExecution = {session:string;task?:string;revision:number;cycle:number;boundary:number;generation?:string;binding:string};
 export type ProtocolRepeatGrant = {task:string;session:string;revision:number;cycle:number;binding:string;generation?:string;actor:string;audience:string;priorSeq:number;priorCallId:string;operation:string};
 
-export function protocolExecution(session:Session, task:Task|undefined, generation?:string): ProtocolExecution|undefined {
+export function protocolExecution(session:Session, task:Task|undefined, generation?:string, chatTurn?:number): ProtocolExecution|undefined {
   if (session.taskId) {
     if (!task || task.id !== session.taskId) return;
     const roots=[task.workSession,task.computerSession].filter(Boolean);
     if (!roots.includes(session.id) && !(session.phaseRole && roots.includes(session.stageSource) && session.phaseParent===session.stageSource)) return;
-  } else if (!session.phaseRole) return;
-  const cycle=Number(task?.cycleBoundarySeq||0), revision=Number(task?.revision||0);
+  } else if (!session.phaseRole && !chatTurn) return;
+  const cycle=Number(task?.cycleBoundarySeq||0), revision=Number(task?.revision ?? chatTurn ?? 0);
   // An inherited predecessor's context is never this execution's effect log.
   // Phase sessions have their own sequence space, not the parent's cycle seq.
   const boundary=Math.max(session.checkpointSeq||0,session.phaseRole?0:cycle);

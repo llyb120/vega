@@ -651,6 +651,138 @@ const splitProtocol = (text: string, calls: any[] = []) => sse([
   { choices: [{ delta: { ...(calls.length ? { tool_calls: calls.map((value, index) => ({ index, ...value })) } : {}) }, finish_reason: calls.length ? "tool_calls" : "stop" }] },
 ]);
 
+const dsmlFragment = "</｜DSML｜ parameter_freeform?: null, ";
+const dsmlReport = "# Report" + dsmlFragment;
+
+test("DSML: only external closing tags on a complete native JSON object heal without another POST", async t => {
+  const args = {tab:"C1", screenshot:false};
+  const wire = JSON.stringify(args) + "\n</｜DSML｜ parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>";
+  const bad = call("cleanable",tool.name,wire);
+  const { url, requests } = await http(t, [
+    sse([{choices:[{delta:{tool_calls:[{index:0,...call("cleanable",tool.name,wire.slice(0,-12))}]}}]},
+      {choices:[{delta:{tool_calls:[{index:0,function:{arguments:wire.slice(-12)}}]},finish_reason:"tool_calls"}]}]),
+    json({choices:[{message:{tool_calls:[bad]},finish_reason:"tool_calls"}]}),
+  ]);
+  const model = resolveModel(config(url),"p/m");
+  model.apiKey = "fixture";
+  const provider = new Providers();
+  for (let i=0; i<2; i++) {
+    const reply = await provider.chat(model,"sys",[],[tool],new AbortController().signal,undefined,"worker",undefined,true,undefined,undefined,undefined,undefined,undefined,true);
+    assert.deepEqual(reply.calls,[{id:"cleanable",name:tool.name,arguments:args}]);
+  }
+  assert.equal(requests.length,2);
+});
+
+test("DSML: ordinary tool-enabled chats regenerate a printed invocation and only dispatch the native reply", {timeout:30000}, async t => {
+  const packets: PacketSource[] = [];
+  const {engine,store,cwd,requests} = await fixture(t,packets);
+  const chat = await store.newSession({cwd,scene:"computer"});
+  const path = join(cwd,"original.txt");
+  await writeFile(path,"verified");
+  const fake = '<｜DSML｜calls>\n<｜DSML｜invoke name="read"><｜DSML｜parameter name="path" string="true">never-read</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜calls>';
+  packets.push(splitProtocol(fake), completion([call("real","read",{path})]), completion([],"Verified."));
+  await engine.run(chat.id,{role:"user",text:"Read original.txt."});
+  assert.deepEqual(requests.map(protocolHint),[false,true,false]);
+  const rows = await store.messages(chat.id);
+  assert(!JSON.stringify(rows).includes("never-read"));
+  assert.deepEqual(rows.filter(m=>m.role==="tool").map(m=>m.callId),["real"]);
+  assert.equal(rows.at(-1)?.text,"Verified.");
+});
+
+test("DSML: an interrupted report heals in the same run and completes without replaying work", {timeout:30000}, async t => {
+  const packets: PacketSource[] = [];
+  const { employee, task, session, store, cwd, requests, recover } = await taskFixture(t, packets);
+  const file = join(cwd, "checked.txt");
+  const output = {step:1,label:"验证报告",text:"验证结果：命令执行一次，已核对文件。"};
+  packets.push(completion([call("once","bash",appendCommand(cwd, "checked.txt","x"))]),
+    completion([call("bad","task_progress",{message:"保存",stepOutput:{...output,text:dsmlReport}})]),
+    body => protocolHint(body) ? completion([call("fixed","task_progress",{
+      message:"保存验证结果",stepOutput:output,plan:[{content:task.plan[0].content,status:"completed"}],
+    })]) : splitProtocol(dsmlReport),
+    completion([call("done","task_complete",{summary:"已完成验证",evidence:"命令执行一次，文件已核对。",deliverableRefs:[]})]));
+  await employee.run(task);
+  const current = await employee.findTask(task.id);
+  assert.equal(requests.length,4);
+  assert.deepEqual(requests.map(protocolHint),[false,false,true,false]);
+  assert.equal(await readFile(file,"utf8"),"x");
+  assert.equal(current?.status,"done");
+  assert.deepEqual(current?.stepOutputs.map((o:any)=>o.text),[output.text]);
+  assert(!JSON.stringify(await store.messages(session.id)).includes(dsmlFragment));
+  assert.equal(recover.mock.callCount(),0);
+});
+
+test("DSML: split prose plus a native proposal rejects the entire batch and repairs once", {timeout:30000}, async t => {
+  const packets: PacketSource[] = [];
+  const { employee, task, engine, store, session, cwd, requests, recover } = await taskFixture(t, packets);
+  const visible: string[] = [];
+  engine.events.on("event", e => { if (e.type === "text_delta") visible.push(String(e.data)); });
+  const leak = "\n<｜DSML｜ invoke name__> broken continuation</｜DSML｜ parameter>\n</｜DSML｜ invoke>";
+  packets.push(splitProtocol(leak, [
+    call("partial-report", "task_progress", {stepOutput:{step:1,label:"report",text:"partial draft"}}),
+    call("sibling", "bash", appendCommand(cwd, "should-not-exist", "x")),
+  ]), completion([call("clean-ask", "task_ask_user", {question:"Fixture question"})]));
+  await employee.run(task);
+  assert.equal(requests.length, 2);
+  assert(protocolHint(requests[1]));
+  assert.deepEqual(requests[1].messages.slice(0,-1), requests[0].messages);
+  assert.equal(recover.mock.callCount(), 0);
+  await assertMissing(join(cwd, "should-not-exist"));
+  const rows = await store.messages(session.id);
+  assert(!/DSML|partial draft|broken continuation/.test(JSON.stringify(rows) + visible.join("")));
+  assert.equal(rows.filter(m => m.callId === "clean-ask").length, 1);
+});
+
+test("DSML: a broken closing tag inside JSON stepOutput is never saved, even on repeated failure", {timeout:30000}, async t => {
+  const bad = call("polluted", "task_progress", {stepOutput:{step:1,label:"report",text:dsmlReport}});
+  const { employee, task, store, session, requests } = await taskFixture(t, [
+    json({choices:[{message:{content:null,tool_calls:[bad]},finish_reason:"tool_calls"}]}),
+    completion([bad]),
+  ]);
+  await employee.run(task);
+  assert.equal(requests.length, 2);
+  assert(protocolHint(requests[1]));
+  assert(!JSON.stringify(requests).includes(dsmlFragment));
+  const rows = await store.messages(session.id);
+  assert(!rows.some(m => m.calls?.length || m.role === "tool" || m.text?.includes(dsmlFragment)));
+  const current = await employee.findTask(task.id);
+  assert(!current?.stepOutputs?.length);
+  assert.notEqual(current?.status,"done");
+});
+
+test("DSML: previously stored fragments stay out of worker requests without changing real receipts", async t => {
+  const { url, requests } = await http(t, [completion([], "OK")]);
+  const model = resolveModel(config(url), "p/m");
+  model.apiKey = "fixture";
+  const rows: Message[] = [
+    {role:"user",text:"Explain <｜DSML｜ calls>."},
+    {role:"assistant",text:"<｜DSML｜ invoke name__>",calls:[{id:"old",name:"task_progress",arguments:{stepOutput:{step:1,label:"report",text:dsmlReport}}}]},
+    {role:"tool",callId:"old",name:"task_progress",text:JSON.stringify({ok:true,base:"original",text:dsmlReport})},
+  ];
+  const original = structuredClone(rows);
+  await new Providers().chat(model, "sys", rows, [tool], new AbortController().signal, undefined, "old-worker", undefined, true, undefined, undefined, undefined, undefined, undefined, true);
+  assert.deepEqual(rows, original);
+  const sent = requests[0].messages;
+  assert(sent.some((m:any) => m.content === rows[0].text));
+  const assistant = sent.find((m:any) => m.role === "assistant");
+  const receipt = sent.find((m:any) => m.role === "tool");
+  assert(!JSON.stringify([assistant,receipt]).includes("DSML"));
+  assert.equal(receipt.tool_call_id, assistant.tool_calls[0].id);
+  assert.equal(JSON.parse(receipt.content).base,"original");
+  assert.equal(JSON.parse(assistant.tool_calls[0].function.arguments).stepOutput.label,"report");
+});
+
+test("DSML: output-length finish keeps its own bounded recovery and never dispatches partial calls", {timeout:30000}, async t => {
+  const bad = call("unfinished","task_progress",{stepOutput:{step:1,text:dsmlReport}});
+  const { employee, task, requests, store, session } = await taskFixture(t, [
+    lengthPacket([bad]), completion([call("ask","task_ask_user",{question:"Fixture question"})]),
+  ]);
+  await employee.run(task);
+  assert.equal(requests.length,2);
+  assert(lengthHint(requests[1]) && !protocolHint(requests[1]));
+  assert(JSON.stringify(requests[1].messages.at(-1)).includes("原生调用"));
+  assert(!(await store.messages(session.id)).some(m => m.callId === "unfinished"));
+});
+
 test("protocol output: one in-session correction of six printed calls, normal real batch and no replay or leakage", { timeout: 30000 }, async t => {
   const packets: PacketSource[] = [];
   const { employee, task, engine, session, store, cwd, requests, recover } = await taskFixture(t, packets);
