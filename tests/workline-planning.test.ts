@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, mkdir, readFile, rm, symlink } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Catalog } from "../server/core/catalog";
@@ -259,3 +259,65 @@ test("formal consult plus independent work also yields across turns",()=>worker(
 test("a superseded reference does not silently switch to new bytes",()=>worker(false,false,"updated"));
 test("changing the audience after selection invalidates a transfer",()=>worker(false,false,"scope"));
 test("publishing requires an aligned current revision; edits invalidate it and no draft is replayed",()=>worker(true,false,"publish"));
+
+test("general work: formal design waits for alignment, advice and source lookup do not", async () => {
+  const store = await Store.open(":memory:");
+  try {
+    const root = await store.newSession({taskId:"t",employeeId:"bot",ownerId:"owner",asyncCoordinator:true,
+      codingAdvisersV1:true,codingDesignV2:true,workLinesV1:true,alignmentV1:true});
+    await store.save("employee","bot",{id:"bot",ownerId:"owner",experimentalAlignment:true});
+    const task = {id:"t",employeeId:"bot",status:"running",workKind:"general",workSession:root.id,
+      text:"核对并整理方案",cwd:"/repo",createdAt:1,profile:"lightweight",owner:{token:"",name:"example"}} as Task;
+    const gate = new CodingAdviserGate(store,root,async()=>assert.fail("no planner before alignment"),new Redactor(),p=>p.endsWith(".ts"));
+    assert.equal(await gate.before(task,[call("r","read",{path:"/repo/src/file.ts"})],signal),undefined);
+    assert.equal(await gate.before(task,[call("a","consult",{role:"planner",mode:"advice",question:"建议？"})],signal),undefined);
+    for (const c of [call("d","consult",{role:"planner",mode:"design",question:"正式方案？"}),
+      call("p","write",{path:"/repo/notes.md",content:doc,_intent:"design"})]) {
+      assert.equal((await gate.before(task,[c],signal))?.value.code,"alignment_needed");
+    }
+    assert.equal((await gate.before({...task,workKind:"coding"},[call("f","task_complete",{summary:"done",evidence:"none"})],signal))?.value.code,"alignment_needed");
+  } finally { await store.close(); }
+});
+
+test("real task: JSON data, shell redirection and a source lookup stay independent; project config still needs a plan", async () => {
+  const store=await Store.open(":memory:");
+  const dir=await mkdtemp(join(tmpdir(),"workline-data-"));
+  const engine=await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(),""));
+  engine.employee.closed=true;
+  try {
+    await store.put("models.dev",{at:Date.now(),data:{}});
+    await store.put("config",{model:"p/main",scenes:{scheduler_main:["p/main"],lightweight:["p/main"],planner:["p/main"],verifier:["p/main"]},
+      provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:{main:{modalities:{input:["text"]},limit:{context:128000,output:8192}}}}}});
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
+    const emp=await engine.employee.for((await engine.employee.create({name:"清单",cwd:dir},"owner")).id);
+    await emp.updateProfile(p=>{p.experimentalAlignment=false;});
+    const {value:{id}}=await emp.execute("",{action:"add",kind:"todo",text:"查询现有实现，记录结果",workKind:"general"});
+    await writeFile(join(dir,"entry.ts"),"export const n = 7");
+    const path=join(dir,"records.json"), manifest=join(dir,"package.json");
+    const content=JSON.stringify([{id:"A",summary:doc}]);
+    let turn=0, plans=0;
+    engine.providers.chat=async (_m,_s,_r,_d,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
+      if(scene==="planner"){assert.equal(turn,4);plans++;return {role:"assistant",text:design};}
+      const reply=(...calls:Call[])=>({role:"assistant" as const,calls});
+      switch(++turn){
+        case 1:return reply(call("source","read",{path:join(dir,"entry.ts")}));
+        case 2:return reply(call("list","write",{path,content,_workKind:"general"}));
+        case 3:return reply(call("copy","bash",{command:"echo '{}' > copy.json",_workKind:"general"}));
+        case 4:return reply(call("project","write",{path:manifest,content:"{}",_workKind:"general",_intent:"operate"}));
+        case 5:return reply(call("pause","task_ask_user",{question:"确认工程修改范围？"}));
+        default:throw Error("unexpected turn");
+      }
+    };
+    await emp.update(s=>{emp.task(s,id).status="running";});emp.busy.set(id,{session:"",computer:false});
+    await emp.run(emp.task(await emp.state(),id));
+    const task=(await emp.findTask(id))!;
+    const tools=(await store.messages(task.workSession!)).filter(m=>m.role==="tool");
+    assert.equal(task.status,"waiting");
+    assert.equal(plans,1);
+    for(const key of ["source","list","copy"]) assert.equal(tools.filter(m=>m.callId===key&&!m.error).length,1,key);
+    assert.match(tools.find(m=>m.callId==="project")?.text||"",/coding_plan_ready/);
+    assert.equal(await readFile(path,"utf8"),content);
+    assert.equal((await readFile(join(dir,"copy.json"),"utf8")).trim(),"{}");
+    await assert.rejects(readFile(manifest),{code:"ENOENT"});
+  } finally {await engine.close();await store.close();await rm(dir,{recursive:true,force:true});}
+});

@@ -337,7 +337,7 @@ const LIGHTWEIGHT_SOURCE_BASENAMES = new Set([
   "dockerfile", "makefile", "cmakelists.txt", "gemfile", "rakefile", "justfile", "procfile",
 ]);
 
-function isLightweightSourceEditPath(rawPath: string, sessionCwd?: string): boolean {
+function isLightweightSourceEditPath(rawPath: string, sessionCwd?: string, workLines = false): boolean {
   const trimmed = rawPath.trim();
   if (!trimmed) return false;
   const resolvedPath = resolve(sessionCwd || ".", trimmed).replace(/\\/g, "/");
@@ -358,6 +358,13 @@ function isLightweightSourceEditPath(rawPath: string, sessionCwd?: string): bool
   if (!base) return false;
   if (LIGHTWEIGHT_SOURCE_BASENAMES.has(base)) return true;
   const ext = extname(base).toLowerCase();
+  // The work-line gate also sees ordinary data writes (including RSI lists).
+  // Do not treat JSON records as source solely because of the extension.
+  // Project manifests, configuration and files in code trees remain gated.
+  if (workLines && ext === ".json") {
+    return /(?:^|\/)(?:src|lib|server|crates|packages|config|\.github|\.vscode)\//i.test(checkTarget) ||
+      /^(?:package(?:-lock)?|npm-shrinkwrap|composer|deno|angular|nx|turbo|lerna|manifest|global|(?:ts|js)config(?:\..+)?|.*(?:config|rc)(?:\..+)?)\.json$/.test(base);
+  }
   return Boolean(ext && LIGHTWEIGHT_SOURCE_EXTS.has(ext));
 }
 
@@ -3172,7 +3179,7 @@ export class Engine {
           }
           return advisors!.consultDetailed(role, question, signal, gatePool, correction, summary);
         }, redact,
-          path => isLightweightSourceEditPath(path, session!.cwd),
+          path => isLightweightSourceEditPath(path, session!.cwd, session!.workLinesV1),
           paths => tools!.implementationCheckout(paths),
           async task => tools!.hostDeliveryGate?.codingPreflight(task));
         tools.codingGate = codingGate;

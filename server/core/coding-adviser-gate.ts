@@ -967,20 +967,25 @@ export class CodingAdviserGate {
       ? await batchPublishesCodeWork(calls, task, coding, async () => (await modelHistoryRows(this.store, this.root.id)).rows, this.sourcePath)
       : false;
     // A planner asking for more evidence must not block the reads that supply it.
-    const research = !lines && !hasPlan && s.pendingRecon?.scope !== scope && s.preparationHint !== scope &&
+    // A declared code review has no mutation to trigger planning. Keep its
+    // alignment and current-frame verification; ordinary lookups stay ungated.
+    const review = !!lines && (known === "coding" || mark === "coding") && !s.implementation;
+    const research = (!lines || review) && !hasPlan && s.pendingRecon?.scope !== scope && s.preparationHint !== scope &&
       calls.some(c => readsCode(c, this.sourcePath));
     // Only the dispatcher can preserve per-call receipts and dependencies.
     // Fetch independent context before spending a planner turn on this batch.
     if (coding && this.root.codingDesignV2 && !hasPlan && calls.length > 1 && splitRecon &&
         writesCode && !research && splitRecon(windows))
       return blocked("coding_recon_first", "本项未执行，尚未调用规划器。先查看同批独立查询的回执，不要重发成功项。取证可拆成只读命令，实施前先完成需求对齐和规划。");
+    const final = calls.find(c=>closeout(c) || task.rsi?.kind==="work" && c.name==="rsi_watch");
+    const formalCloseout = !!(lines && final && (s.implementation || review));
     if (supportsAlignment(this.root)) {
       const multiStep = calls.some(c => c.name === "task_progress" && c.arguments.plan?.length > 1);
-      const needsUnderstanding = !currentUnderstanding(task) && (multiStep || coding || research || publishesCodeWork || task.plan?.length > 1 || task.requirementHistory?.length);
+      const needsUnderstanding = !currentUnderstanding(task) && (multiStep || coding || research || publishesCodeWork || (lines && hasConsult) || task.plan?.length > 1 || task.requirementHistory?.length);
       if ((writesUnderstanding || needsUnderstanding) && await alignmentProfile(this.store, this.root, task)) {
         // A plan can be needed to obtain the very material that defines the task.
         // Staging a deliverable is different from registering that plan.
-        const needsAlignment = hasConsult || publishesCodeWork || writesCode || research;
+        const needsAlignment = hasConsult || publishesCodeWork || writesCode || research || formalCloseout;
         if (writesUnderstanding && needsAlignment)
           return blocked("alignment_batch", "请先单独提交需求理解，再规划代码调研或实施。");
         if (!writesUnderstanding && (needsAlignment || calls.some(c => c.name === "task_progress" && c.arguments.stepOutput)))
@@ -1008,7 +1013,6 @@ export class CodingAdviserGate {
       return blocked("coding_plan_needed", "本批未执行。交付代码调研结论或改动方案前，须先单独调用 consult(role=\"planner\", question=...)，提供需求、源码位置和已确认约束；取得规划器方案后再整理提交。");
     }
     if (!coding && !publishesCodeWork && !research) return;
-    const final = calls.find(c=>closeout(c) || task.rsi?.kind==="work" && c.name==="rsi_watch");
     if (final && closeout(final) && this.root.codingDesignV2) {
       const summary = final.arguments.summary;
       const badSummary = summary !== undefined && !validDeliverySummary(summary);
@@ -1026,7 +1030,7 @@ export class CodingAdviserGate {
     if (final && workPending) return blocked("coding_verify_pending", "还有未交回的专家、问题或后台命令；先等待实际回执，再提交当前版本。");
     const live = () => this.isLive(task, scope, signal);
     if (!hasPlan) {
-      if (!writesCode && !publishesCodeWork && !research && !(lines && final && s.implementation)) return;
+      if (!writesCode && !publishesCodeWork && !research && !formalCloseout) return;
       if (workPending)
         return blocked("coding_plan_pending", "本批尚未执行。请先等待后台结果，再规划代码调研或改动。");
       const prepare = () => this.missingPlan(task, s, scope, signal, research);
