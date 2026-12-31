@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import type { Task } from "./employee";
 import { posix, win32 } from "node:path";
 import { phaseResult } from "./delivery-evidence";
+import { isLoginBlockedPhase } from "./agent-phase";
 import { buildCoverageSummary } from "./coverage";
 import { loadTaskBrief } from "./phase-context";
 import { stepReviews } from "./artifact-annotations";
@@ -20,6 +21,8 @@ import type { Outcome } from "./tools";
 
 export const SCENES = { computer: "browser_agent", ui_polish: "ui_polish_agent" } as const;
 export const MAIN_OWNS_CODING = "主控直接编码、测试和只读复核，不创建或续做编码模型子阶段。";
+// A handoff conveys scope, never the coordinator's secret or new authority.
+export const WEB_LOGIN_HANDOFF = "仅当原任务已授权且确需网页登录时，由操作页面的专家自行核对当前登录页和密码本。主控不代取、不转发账号密码。仅查登录状态或禁止登录时不得登录。";
 const MANUAL_ADVICE = "按需用 consult 咨询已配置的规划器或验证器，提供当前方案和改动位置。建议不能代替工具回执。";
 export const HOST_ADVISER_RULE = [
   '首次执行时按交付目标标注 _workKind。开发、修复、工程构建测试或代码审查用 coding，查询、调研、报告、纯 UI 视觉精调或只交付代码方案用 general。',
@@ -240,7 +243,14 @@ export class AsyncCoordinator {
   accept(call: Call, gap?:GapContinuation, trustedTask?:Task): Outcome {
     const a = gap ? {target:gap.target,message:gap.message,continueWork:call.arguments.continueWork} : call.arguments;
     assert(!this.control.signal.aborted, "任务已停止");
-    assert(this.redact(JSON.stringify(a)) === JSON.stringify(a), "请勿传入临时凭据");
+    const payload = JSON.stringify(a);
+    if (this.redact(payload) !== payload) {
+      if (!gap && (call.name === "delegate" || call.name === "send_message")) {
+        const retry = call.name === "delegate" ? "重新委派" : "用原 workId 续做，答疑保留原 questionId";
+        assert.fail("请勿传入临时凭据。本次未发送；去掉凭据和脱敏占位符，只说明目标与授权范围后" + retry + "。" + WEB_LOGIN_HANDOFF);
+      }
+      assert.fail("请勿传入临时凭据");
+    }
     if (call.name === "consult") {
       assert(this.advisors && this.session.advisorRolesFrozen?.includes(a.role), "未配置此顾问");
       assert(Object.keys(a).every(k => ["role", "question", "continueWork", "_after"].includes(k)) &&
@@ -570,7 +580,13 @@ export class AsyncCoordinator {
       const { work, outcome } = this.ready.shift()!;
       const v = outcome.value || {};
       const evidence = v.evidence;
+      // A successful inspection may still end on the login page. Don't replay
+      // v.next (can include vault metadata), replace evidence guidance, or resume automatically.
+      const showLoginGuide = work.stage && !work.readOnly && !work.gapBatch &&
+        (work.phase.name === "browser_agent" || work.phase.name === "ui_polish_agent") &&
+        isLoginBlockedPhase(String(v.question || v.result || ""), v.status === "blocked" ? evidence : undefined);
       const event = { workId: work.id, scope: work.scope, phaseSession: work.stage, questionId: work.questionId,
+        ...(showLoginGuide && { loginGuide: WEB_LOGIN_HANDOFF + "确需续做用 send_message(target=原 workId)，只传目标与限制；无匹配或需人工验证时按原流程求助，不反复尝试。" }),
         status: v.status || (outcome.error ? "error" : "returned"), executor: v.executor,
         checkpointed: v.checkpointed, question: v.question,
         result: v.question ? undefined : phaseResult(String(v.result || v.reason || v.error || v.next || "")),

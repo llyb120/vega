@@ -436,7 +436,7 @@ import type { Tool } from "./provider";
 import type { HostDeliveryGate } from "./host-delivery-gate";
 import { publishedHistory,publishedHistoryPage,publishedHistoryVersionCurrent, REVIEW_RETRY_KIND, type ReviewRetryPointer } from "./delivery-versions";
 import { ROLES } from "./task-advisors";
-import { MAIN_OWNS_CODING, SCENES, questionOutcome, type AsyncCoordinator, type Work } from "./async-coordinator";
+import { MAIN_OWNS_CODING, SCENES, WEB_LOGIN_HANDOFF, questionOutcome, type AsyncCoordinator, type Work } from "./async-coordinator";
 import {
   BASH_YIELD_SECS,
   bashYieldSecs,
@@ -1650,6 +1650,7 @@ export class Tools {
         if (scenes.length) defs.push(
           schema("delegate", [
             "委派独立专家，受理后异步返回。相同场景、范围、权限和位置复用会话。",
+            "一次交代目标与授权范围。" + WEB_LOGIN_HANDOFF,
             ...(scenes.includes("computer") ? ["computer：普通网页交互、登录态、采集和取证；不替代视觉校准。"] : []),
             ...(scenes.includes("ui_polish") ? ["ui_polish：网页外观、CSS/布局/间距/配色/遮挡溢出、设计对照与构建后视觉复验。优先由该融合专家测量基线、精调和验证；混合开发只委派视觉部分，主控保留业务编码。"] : []),
           ].join(""), {
@@ -1660,7 +1661,7 @@ export class Tools {
             sharedChecks: { type: "boolean", description: "仅 computer 只读调查。自动从主清单领取带 lookup 的待查项，每查完一项接下一项，自动开启 coverage。不同 scope 并发最多两位。" },
             contextRefs: contextRefsProp, continueWork: more, ...EXECUTION_TARGET_PROPS,
           }, ["scene", "task"]),
-          schema("send_message", "补充事实或续做。答疑须提供原 questionId。", {
+          schema("send_message", "补充事实或续做。答疑须提供原 questionId。网页登录由原专家核对密码本，禁止传凭据或脱敏占位符。", {
             target: { type: "string", description: "本任务 workId，普通续做只填 target 和 message，不能把 phaseSession 当成 replyTo" }, message: { type: "string", maxLength: 8000 },
             replyTo: { type: "string" }, contextRefs: contextRefsProp, continueWork: more,
             gapBatch:{type:"string",description:"本帧 task_complete 返回的批次 ID；仅传 target+gapBatch，宿主合批续用原专家核对现有回执，不重复执行。"},
@@ -1824,7 +1825,13 @@ export class Tools {
         question: { type: "string", maxLength: 1000 }, context: { type: "string", maxLength: 1500, description: "已查证据、影响及可选方案" },
       }, ["question", "context"]),
     );
+    const webDelegation = defs.some(d => d.name === "delegate");
     for (const def of defs) {
+      // Scoped tool descriptions also reach resumed sessions without rewriting their frozen system prompt.
+      if (def.name === "vault_get") {
+        if (webDelegation) def.description = "委派网页登录时主控不要代取，交由原专家就地核对密码本。其他授权用途照常。" + def.description;
+        else if (browserAgent || uiPolish) def.description = "网页登录仅在任务和委派均允许时，自行按当前实际登录页核对 vault_list 和使用条件，唯一匹配才取用；不要向主控索要或回传明文。" + def.description;
+      }
       def.parameters = structuredClone(def.parameters);
       def.parameters.properties ??= {};
       // Do not mutate the shared definitions or change a resumed stage's cached prefix.
@@ -4325,6 +4332,12 @@ export class Tools {
           result.value.tip ||= `查看最近执行详情请调 employee_task_inspect(taskId="${page.runs[0].id}")，或调 employee_status(templateId="${tplId}") 列出更多历史执行。`;
         }
       } catch {}
+    }
+    // A coordinator that checked the inventory still must not fetch a password for another session.
+    if (a.action === "vault_list" && this.coordinator && this.session.phaseToolsFrozen?.some(
+      role => role === "browser_agent" || role === "ui_polish_agent",
+    )) {
+      result.value.tip = WEB_LOGIN_HANDOFF + "以下取用规则仅适用于实际执行操作的会话：" + result.value.tip;
     }
     if (a.action === "vault_get" && result.secret) {
       const credential = JSON.parse(result.secret);
