@@ -49,6 +49,13 @@ export const COORDINATOR_RULES = [
   "按目标连续执行，计划只在范围、门禁或进度有实质变化时更新。派单、发消息、维护账本均不算实做。交付说明引用实际结果，查全要能说明覆盖范围。",
   "先核验实际结果再决定后续操作。缺失、受阻、中断和未验证均不等于成功。专家、MCP 和界面结果须先阅读再决定后续。详情按需读 phase_context。",
 ].join("\n");
+// Only the root contract changes. Keep resumed, manual and specialist prompts frozen.
+export const WORK_LINE_RULES = COORDINATOR_RULES.replace(MANUAL_ADVICE, [
+  '只读调研、同步原文和汇报直接做。复杂问题可 consult(role="planner",mode="advice",question=...)，不产生正式方案。',
+  '新工程方案或改源码前，先取必要材料，consult(role="planner",mode="design",question=...)；沿用当前方案，缺什么补什么。实际修改后测试，用 verifier 或 task_complete 验收。独立视觉精调仍用 delegate(scene="ui_polish")。',
+  '独立工作同批，依赖用 _after，涉及本次实现结果的发布标 _intent=publish。被暂缓的操作看完回执再决定，不重发成功项。',
+  '同步已有步骤原文时用 employee_task_inspect(section="step_output",step,indexOnly=true) 选版本，write(fromStep,path) 转存到工作区 .tmp，不重抄。'
+].join(""));
 export const HOST_COORDINATOR_RULES = COORDINATOR_RULES.replace(MANUAL_ADVICE, HOST_ADVISER_RULE);
 
 export type Work = {
@@ -100,6 +107,17 @@ export class AsyncCoordinator {
   readonly pendingReads = new Set<Call>();
   get signal() { return this.control.signal; }
   private observations: (() => Promise<Outcome | void>)[] = [];
+
+  private planInFlight = false;
+  get planning() { return this.planInFlight; }
+  trackPlan(call: Call, done: Promise<void>, commit: () => Promise<Outcome>) {
+    assert(!this.planInFlight, "已有方案正在返回");
+    this.planInFlight = true;
+    this.trackRead(call, done, async () => {
+      try { return await commit(); }
+      finally { this.planInFlight = false; }
+    });
+  }
 
   trackRead(call: Call, done: Promise<void>, commit: () => Promise<Outcome>) {
     const id = "read-" + (++this.serial);

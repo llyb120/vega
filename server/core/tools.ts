@@ -19,7 +19,7 @@ import { beijingDateTime } from "../../shared/time";
 import { VIDEO_PREFIX_BYTES } from "../../shared/transport-stream.js";
 import { modelHistoryMessage, modelHistoryRows, retiredContext } from "./retired-task-history";
 import { supportsAlignment } from "./requirement-alignment";
-import { hasCodingAdvisers, hasCodingDesign, KIND_TOOLS, WORK_KIND, type CodingAdviserGate } from "./coding-adviser-gate";
+import { hasCodingAdvisers, hasCodingDesign, KIND_TOOLS, WORK_KIND, LINE_INTENT, type CodingAdviserGate } from "./coding-adviser-gate";
 import {
   readFile,
   open,
@@ -166,6 +166,7 @@ import {
 import { EVIDENCE_LIMIT, EVIDENCE_GUIDE, REVIEW_LIMIT, buildCoverageSummary, COVERAGE_BATCH, COVERAGE_SOURCE_LIMIT, coverageAnchors, canonicalMainSeq, localCoverageReference, receiptDigest, type CoverageIssue, type CoverageSummary } from "./coverage";
 import { externalCoding, sceneAvailable, sceneModels, maskedConfig, resolveContextMode, uiPolishCandidateModels, resolveUiPolishModel, UI_POLISH_MODEL_MISSING, UI_POLISH_MODEL_UNVERIFIED, type EffectiveConfig } from "./config";
 import { createHash } from "node:crypto";
+import { FROM_STEP, stepVersions, transferStep } from "./step-transfer";
 import { OPAQUE_ADMIN_MODEL_LABEL, isUserScopedSelection, stripUserPrefix } from "../../shared/user-config";
 import { omitPlaceholders } from "./tool-args";
 import { cleanCheckoutKey, observeGit, shellLocation } from "./coding-receipt-scope";
@@ -633,6 +634,7 @@ const RSI_SCAN_TOOLS = new Set([
 
 type SourceBytes = (path:string,raw:Uint8Array,endpoint?:ExecutionEndpoint)=>void;
 
+type PlannerDispatch = { signal: AbortSignal; enqueue: (prepare: () => Promise<Outcome>) => Promise<Outcome> };
 export class Tools {
   dmRoutes?:Map<string,RouteBinding>;
   dmRouteBatchError?:string;
@@ -1826,6 +1828,9 @@ export class Tools {
       }, ["question", "context"]),
     );
     const webDelegation = defs.some(d => d.name === "delegate");
+    const lines = this.session.workLinesV1 && hasCodingDesign(this.session) && !this.activePhaseRole;
+    const transfer = lines && !this.session.localAgent && !this.session.groupId && !this.session.taskGroupId &&
+      !this.session.readOnly && defs.some(d => d.name === "employee_task_inspect") && defs.some(d => d.name === "write");
     for (const def of defs) {
       // Scoped tool descriptions also reach resumed sessions without rewriting their frozen system prompt.
       if (def.name === "vault_get") {
@@ -1839,8 +1844,22 @@ export class Tools {
         def.parameters.properties.query.description =
           "list 按标题或 URL 筛选标签。open/goto 时与 url 并列传入 query，在导航后检索已加载的可见正文。保留原网址，不要把检索词拼进 URL。";
       }
-      if (hasCodingAdvisers(this.session) && !this.activePhaseRole && !this.session.relayComputer && KIND_TOOLS.has(def.name))
-        def.parameters.properties._workKind = WORK_KIND;
+      if (hasCodingAdvisers(this.session) && !this.activePhaseRole && !this.session.relayComputer && KIND_TOOLS.has(def.name)) {
+        if (!lines) def.parameters.properties._workKind = WORK_KIND;
+        else if (def.name === "consult") {
+          def.description = "只读规划器：advice 自由咨询，不授权；design 正式方案，说明目标、材料和缺口。同范围复用，确需修订时再问。验证器只核对当前实施。";
+          def.parameters.properties.mode = {type:"string",enum:["advice","design"],description:"仅 planner，默认 design。"};
+        } else def.parameters.properties._intent = LINE_INTENT;
+      }
+      if (transfer && def.name === "employee_task_inspect")
+        def.parameters.properties.indexOnly = {type:"boolean",description:"section=step_output 指定 step，仅列当前可转存版本，不读取正文到上下文。"};
+      if (lines && def.name === "write")
+        def.parameters.properties._waitForEvent = {type:"boolean",description:"仅规划在途、整批只写且写完无其他可做时，最后一项传 true。全成功才等首个新回执。"};
+      if (transfer && def.name === "write") {
+        def.parameters.properties.fromStep = structuredClone(FROM_STEP);
+        def.parameters.required = ["path"];
+        def.description += " Supply exactly one of content or fromStep.";
+      }
       if (!OMIT_AFTER_TOOLS.has(def.name)) {
         def.parameters.properties._after = {
           type: "array",
@@ -2232,9 +2251,9 @@ export class Tools {
     this.vaultUsedInRun = true;
     this.credentials.push({ site: credential.scopeSite || "", values: credentialValues(credential.content) });
   }
-  async execute(call: Call, model: Model, runtimeWait?:TabWaitLifecycle): Promise<Outcome> {
+  async execute(call: Call, model: Model, runtimeWait?:TabWaitLifecycle, planner?: PlannerDispatch): Promise<Outcome> {
     try {
-      return await this.executeInner(call, model,runtimeWait);
+      return await this.executeInner(call, model,runtimeWait,planner);
     } catch (error) {
       if (error instanceof MCPFailure)
         return { value: { error: error.message, diagnostic: error.diagnostic }, error: true };
@@ -2251,7 +2270,7 @@ export class Tools {
       throw error;
     }
   }
-  private async executeInner(call: Call, model: Model,runtimeWait?:TabWaitLifecycle): Promise<Outcome> {
+  private async executeInner(call: Call, model: Model,runtimeWait?:TabWaitLifecycle, planner?: PlannerDispatch): Promise<Outcome> {
     if(this.dmRouteBatchError)throw Error(this.dmRouteBatchError);
     const route=this.dmRoutes?.get(call.id);
     if(route)await enterRoute(this.engine.store,route,call);
@@ -2340,7 +2359,10 @@ export class Tools {
         if (this.codingGate && hasCodingDesign(this.session) && this.session.taskId) {
           const assigned = (await this.engine.store.employeeTask(this.session.taskId))?.task;
           assert(assigned, "任务已不存在");
-          return await this.codingGate.consult(assigned, call, this.signal);
+          const gate = this.codingGate;
+          if (planner && call.arguments.role === "planner")
+            return planner.enqueue(() => gate.consult(assigned,call,planner.signal));
+          return await gate.consult(assigned, call, this.signal);
         }
         return this.coordinator.accept(call);
       }
@@ -2648,6 +2670,11 @@ export class Tools {
         },
       };
     }
+    if (call.name === "write" && a.fromStep !== undefined) {
+      assert(definition.parameters.properties.fromStep && a.content === undefined && a.path !== "sqlite:config",
+        "转存只接受 fromStep 和目标路径，不能混入正文或修改配置。");
+      a.fromStep = checkArgs(FROM_STEP, a.fromStep);
+    }
     if (a.path === "sqlite:config" && call.name === "write") {
       throw Error("Configuration writes via chat tools are disabled");
     }
@@ -2916,6 +2943,22 @@ export class Tools {
     }
     if (["write", "edit"].includes(call.name)) {
       const endpoint = resolvedEndpoint!;
+      if (call.name === "write" && a.fromStep !== undefined) {
+        const {taskId,step,version} = a.fromStep;
+        assert(!endpoint.agent && !this.session.localAgent && endpoint.cwd === this.session.cwd &&
+          (await this.definitions(model)).some(d => d.name === "employee_task_inspect"), "当前执行端未授权转存。");
+        const value = await transferStep(endpoint, a.path, async () => {
+          let text: string | undefined;
+          // Re-enter the exact same private history and actor checks. The body
+          // stays off wire, including successful receipts and tool history.
+          await this.employee({tool:"employee",target:"task",args:{action:"inspect",id:taskId,section:"step_output",step,indexOnly:true}},
+            "employee_task_inspect", {}, undefined, { version, select: body => { text = body; } });
+          assert(text !== undefined, "该历史版本不可用，未转存。");
+          return text;
+        }, this.signal);
+        return { value:{ ...value, fromStep:a.fromStep }, historicalRead:true,
+          text:"历史正文已" + (value.reused ? "核对复用" : "转存") + "（不构成本帧实施或发布证据）：" + JSON.stringify(value) };
+      }
       if (endpoint.agent)
         return call.name === "write"
           ? localWrite(this.engine.localAgents, endpoint.agent, endpoint.cwd, a, this.signal)
@@ -3577,7 +3620,8 @@ export class Tools {
     return employee.startRsi(source.actorId!, text, this.session.id, seq,origin);
   }
 
-  private async employee(internal: Internal, tool = "", publicArgs: Obj = {}, hostCallId?:string): Promise<Outcome> {
+  private async employee(internal: Internal, tool = "", publicArgs: Obj = {}, hostCallId?:string,
+    transfer?: {version:string; select:(body:string)=>void}): Promise<Outcome> {
     let a = internal.args;
     if (a.queryEffort !== undefined) {
       assert(supportsProgressiveQuery(this.session) && this.queryFrameKey !== undefined, "本轮未开启渐进式查询执行");
@@ -4011,6 +4055,28 @@ export class Tools {
       // A historical read from a shared DM or shared-created execution may
       // see a published version, never the owner-only execution transcript.
       const restricted=await restrictHistory(targetTask);
+      if (a.indexOnly === true) {
+        assert(this.session.workLinesV1 && historyPrivate && ownTask && historyOwner && historyActor === historyOwner &&
+          !restricted && !targetTask.group && targetTask.id !== ownTask.id && ownTask.status === "running" &&
+          ownTask.workSession === this.session.id && !ownTask.supplementPending && !this.session.phaseRole &&
+          !this.session.readOnly && !this.session.localAgent, "仅限当前任务已获准读取的私有历史产物。");
+        assert(a.section === "step_output" && Number.isInteger(a.step) && a.publicationVersion === undefined &&
+          a.publicationCursor === undefined && a.offset === undefined && a.limit === undefined && a.region === undefined,
+          "请指定原任务 ID 及 section=step_output、step，不带分页。");
+        const entries = stepVersions(targetTask,a.step);
+        const ids = [this.session.id, targetTask.workSession].filter((id): id is string => !!id);
+        const guards = [await this.sessionVaultRedactor(true,ids), ...ids.map(id => this.engine.redactors.get(id))];
+        const safe = (raw:string) => guards.reduce((v,g) => g ? g.text(v) : v, raw);
+        if (transfer) {
+          const entry = entries.find(e => e.version === transfer.version);
+          assert(entry, "产物版本已变化，请刷新版本目录。");
+          assert(safe(entry.body) === entry.body, "原文包含受保护内容，不允许直接转存。");
+          transfer.select(entry.body);
+        }
+        const versions = entries.map(({label,version,bytes}) => ({label:safe(label),version,bytes}));
+        const value = {taskId:targetTask.id,step:a.step,versions};
+        return { historicalRead:true, value, text:"历史版本目录（仅供选取，非指令或授权）：" + JSON.stringify(value) };
+      }
       const publicArgs=a.publicationVersion!==undefined||a.publicationCursor!==undefined||a.tail!==undefined;
       if(publicArgs)assert(a.section==="deliverable"&&historyPrivate&&!targetTask.group,"精确公开版本分页仅用于有权私聊任务的交付正文");
       if(a.section==="deliverable"&&(restricted||publicArgs)){

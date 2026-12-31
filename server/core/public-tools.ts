@@ -215,7 +215,7 @@ export function employeeTools(ctx: ToolContext): Tool[] {
       ),
       runAt: beijing("开始时间；省略立即排队"), delayMinutes: delayMinutes("多久后开始"),
       profile,
-      workKind: str("按本次最终交付目标填写（与 profile 模型无关）：实际开发/修复/构建测试/工程验收/代码审查用 coding；简单查文件、业务数据调研、撰写报告、纯 UI 视觉精调/样式微调或纯代码调研或仅交付代码改动方案用 general（代码调研和改动方案均由规划器参与，不触发代码实现验收；UI 视觉精调在阶段内自闭合）。", { enum: ["coding", "general"] }),
+      workKind: str("按本次最终交付目标填写（与 profile 模型无关）：实际开发/修复/构建测试/工程验收/代码审查用 coding；简单查文件、业务数据调研、撰写报告、纯 UI 视觉精调/样式微调或纯代码调研或仅交付代码改动方案用 general（依当前会话协议咨询规划器，不触发代码实现验收；UI 视觉精调在阶段内自闭合）。", { enum: ["coding", "general"] }),
     };
     if (ctx.rsiScan) createProps.objective = {
       type:"object", additionalProperties:false, required:["reason","acceptance"],
@@ -620,7 +620,7 @@ export function toInternal(name: string, a: Obj, ctx: ToolContext): Internal {
 
     case "employee_status": return employee(defined({ action: "list", id: a.taskId, templateId: a.templateId, includeSilent: a.includeSilent, key: a.dedupeKey, status: a.status === "all" ? undefined : a.status, query: a.memoryQuery }));
     case "employee_task_inspect":
-      return employee(defined({ action: "inspect", id: a.taskId, section: a.section, region: a.region, step: a.step, phaseSession: a.phaseSession, phaseView: a.phaseView, query: a.query, positions: a.positions, offset: a.offset, limit: a.limit,publicationVersion:a.publicationVersion,publicationCursor:a.publicationCursor,tail:a.tail }), "task");
+      return employee(defined({ action: "inspect", id: a.taskId, section: a.section, region: a.region, step: a.step, indexOnly: a.indexOnly, phaseSession: a.phaseSession, phaseView: a.phaseView, query: a.query, positions: a.positions, offset: a.offset, limit: a.limit,publicationVersion:a.publicationVersion,publicationCursor:a.publicationCursor,tail:a.tail }), "task");
     case "employee_task_delegate":
       if (!ctx.group || ctx.kind !== "chat") throw new ArgumentError("仅群聊中可委派");
       return employee(defined({ action: "delegate", targetId: a.targetEmployeeId, text: a.instructions, id: a.taskId }));

@@ -311,6 +311,8 @@ test("stage expert sees scoped authority only for opted-in current frame; disabl
       return {role:"assistant",text:JSON.stringify({approach:"核对当前源声明",criteria:[{decision:"只查看 current.ts",acceptance:"读到当前值"}]})};
     }
     if(++main===1) return call("scope","task_progress",{message:"核对范围",alignment:{goal:"只查询当前源声明",acceptance:"读到当前值",counterexample:"误查其他模块"}});
+    // Request the expert explicitly: a general query no longer opens a planner on read.
+    if(main===2) return call("scope-plan","consult",{role:"planner",mode:"design",question:"如何核对当前源声明？"});
     if(main<=3) return call("read"+main,"read",{path:join(dir,"fixture/current.ts")});
     assert.equal(main,4);
     return complete();

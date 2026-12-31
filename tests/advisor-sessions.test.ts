@@ -1443,6 +1443,14 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
         text: "调研 src/export.ts 并把代码改动方案写入 docs/export-change-plan.md，不改源码",
       });
 
+      // Keep testing the legacy V2 contract (without an intent declaration).
+      // New roots use explicit design intent; covered by workline-planning.
+      const unclassifiedRoot = await store.newSession({
+        taskId:id, ownerId:"owner", employeeId:emp.employeeId, cwd:dir, scene:"lightweight", model:"p/main",
+        asyncCoordinator:true, codingAdvisersV1:true, codingDesignV2:true, modelTextV1:true,
+        advisorRolesFrozen:["planner"], phaseToolsFrozen:["browser_agent","ui_polish_agent"],
+      });
+      await emp.update(s => { emp.task(s,id).workSession = unclassifiedRoot.id; });
       let mainTurns = 0;
       const planDocContent = "# 代码改动方案\n\n修改前端导出组件与 `src/export.ts` 中的 `writeExcel()`，将单日日期转为 UTC Date 并设置 `yyyy-mm-dd` 格式。\n";
 
