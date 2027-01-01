@@ -1255,9 +1255,9 @@ export class Providers {
     const { anchor } = dynamicBoundaryAnchor(messages);
     return current.snapshots.has(anchor);
   }
-  async dynamicPromptPersisted(store: Store, session: string, messages: Message[], text: string, notice = "", mcpCatalog?: string, sections?: DynamicSections, principles?: { frozen: string; current: string }, progressiveQueryDispatch?: boolean | 2, adaptiveOpening = "", adaptiveHint = "", alignmentGuidance?: { text: string; reusable: boolean }, privateDirectory = false) {
+  async dynamicPromptPersisted(store: Store, session: string, messages: Message[], text: string, notice = "", mcpCatalog?: string, sections?: DynamicSections, principles?: { frozen: string; current: string }, progressiveQueryDispatch?: boolean | 2, adaptiveOpening = "", adaptiveHint = "", alignmentGuidance?: { text: string; reusable: boolean }) {
     const current = await this.hydrateDynamicEntry(store, session);
-    const result = attachDynamic(messages, text, current.snapshots, notice, mcpCatalog, current.meta, sections, principles, progressiveQueryDispatch, adaptiveOpening, adaptiveHint, alignmentGuidance, privateDirectory);
+    const result = attachDynamic(messages, text, current.snapshots, notice, mcpCatalog, current.meta, sections, principles, progressiveQueryDispatch, adaptiveOpening, adaptiveHint, alignmentGuidance);
     const updated = current;
     const record = {
       snapshots: Object.fromEntries(updated.snapshots),
