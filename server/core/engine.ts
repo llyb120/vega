@@ -59,14 +59,14 @@ import { CHROME_TOOLS, STANDALONE_TOOLS, checkArgs, toInternal } from "./public-
 import { ALIGNMENT_GUIDE, alignmentEnabled, alignmentNotice, originalRequest, supportsAlignment } from "./requirement-alignment";
 import { removeEmployeePreviews, type PreviewRef } from "./previews";
 import type { FileRef } from "./attachments";
-import { COVERAGE_GUIDE, DM_REPLY_RULES, EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, SYSTEM_TAIL, FROZEN_SYSTEM_VERSION, frozenSystemVersion, modernCoordinatorPrompt, type DynamicSections, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, BOOST, invalidateProjectInstructions, isEmployeeChatSession, sessionFrozenToolRules } from "./prompt";
+import { COVERAGE_GUIDE, DM_REPLY_RULES, EMPLOYEE_CHAT_RULES, EMPLOYEE_CONTINUITY_RULES, EMPLOYEE_MEMORY_RULES, SYSTEM_TAIL, FROZEN_SYSTEM_VERSION, frozenSystemVersion, upgradeFrozenBashRules, modernCoordinatorPrompt, type DynamicSections, phaseDynamicPrompt, sessionPrompt, sessionStablePrompt, sessionDynamicPrompt, loadSkills, selectedSkillPrompt, steerPrompt, clampPromptCacheKey, BOOST, invalidateProjectInstructions, isEmployeeChatSession, sessionFrozenToolRules } from "./prompt";
 import { browserTaskCleanupNotice, buildCodeCheckpointLedger, buildPhaseExitSelfCheckNudge, classifyPhaseStatus, createBrowserLoopGuard, createProgressWatchdog, createToolLoopGuard, detectOomInText, diffGitWorktreeFiles, evaluatePhaseVerification, extractFinalPhaseText, extractOomSignal, extractPhaseCrashDigest, extractPhaseEvidence, formatCodeCheckpointBlock, formatCodeCheckpointNote, formatLoginVaultHint, isAdvisorPhaseRole, isCheckCommand, isChromeNetworkErrorOutcome, isLoginBlockedPhase, isLoginBlockedUrl, mergeEvidenceFilesChanged, phaseReceiptNext, snapshotGitWorktree, specialistSystemPrompt, UI_POLISH_TOOLS, type LoopGuardSnapshot, type PhaseRole, type PhaseVerification, type ProgressWatchdogOptions, type WatchdogSnapshot } from "./agent-phase";
 import { UiPatchRegistry } from "./ui-polish";
 import { UiSnapshotManager } from "./ui-snapshot-sandbox";
 import { buildCoverageSummary } from "./coverage";
 import { BrowserCheckPool, type BrowserChecks, openPhaseCoverage, type PhaseCoverage, buildPhaseContextBrief, formatHotDeliveryContext, phaseRootId, recordPhaseInBrief, resolveContextRefs, TASK_BRIEF_KIND, type TaskBriefPhaseBudgetStats } from "./phase-context";
 import { isMutatingGitCommand, isReadOnlyShellProbe, parseShellSegmentsForWriteCheck } from "./shell-policy";
-import { acknowledgeBashPeek, BashPeekWait, SERVER_BOOT_ID, bashYieldSecs, backgroundBashActivity, backgroundBashBatchResult, backgroundBashResult, bashExecutionSessions, bashJob, bashRunning, bashWorkspaceIdle, cancelSessionBash, hasActiveRemoteJobsForClient, hasPendingBash, pendingBash, pendingBashAll, setBashSessionActiveCheck, finishedBashBatch, waitBashReady, successfulBashDependency } from "./bash-jobs";
+import { acknowledgeBashPeek, BashPeekWait, followNativeBash, readyBashProgress, SERVER_BOOT_ID, bashYieldSecs, backgroundBashActivity, backgroundBashBatchResult, backgroundBashResult, bashExecutionSessions, bashJob, bashRunning, bashWorkspaceIdle, cancelSessionBash, hasActiveRemoteJobsForClient, hasPendingBash, pendingBash, pendingBashAll, setBashSessionActiveCheck, finishedBashBatch, waitBashReady, successfulBashDependency } from "./bash-jobs";
 import { BACKGROUND_ADAPTIVE_GRACE_MS, BACKGROUND_GRACE_MS, backgroundResultText, raceBackgroundResults, type BackgroundResult, type TaskSuspension } from "./background-result";
 import { EventEmitter } from "node:events";
 import { rm, stat } from "node:fs/promises";
@@ -2790,6 +2790,8 @@ export class Engine {
       this.active.delete(key);
       throw error;
     }
+    const nativeWatch = new AbortController();
+    const watchSignal = AbortSignal.any([control.signal, nativeWatch.signal]);
     const existingRunState = this.runStates.get(key);
     const redact = existingRunState?.redactor || new Redactor();
     this.redactors.set(key, redact);
@@ -3355,6 +3357,12 @@ export class Engine {
         session.frozenSystemVersion = systemVersion;
         session.boostFrozen = epic;
         if (hadFrozenSystem) this.providers.resetCheckpoints(key);
+      } else {
+        const updated = upgradeFrozenBashRules(session);
+        if (updated !== session.frozenSystem) {
+          session.frozenSystem = updated;
+          this.providers.resetCheckpoints(key);
+        }
       }
       if (!observing && employee && !session.phaseRole && session.frozenPrinciples === undefined)
         session.frozenPrinciples = effectiveWorkPrinciples(await getWorkPrinciples(this.store, employee.ownerId), employee.instruction);
@@ -3545,6 +3553,7 @@ export class Engine {
         control.signal.throwIfAborted();
         let wrapUpTurn = !!forceWrapUpReason;
         if (!session.phaseRole) await this.queuePendingSupplement(session, state.steer);
+        if (state.steer.length) bashPeeks.reset();
         let blockedIntake=false;
         for (const m of state.steer.splice(0)) {
           if (!(await this.admitWorkSteer(session, m))) continue;
@@ -3577,6 +3586,7 @@ export class Engine {
         }
         // Proactively drain any already-finished background bash jobs before dynamic snapshot check and model turn (non-blocking; never holds slots).
         if (!wrapUpTurn && !control.signal.aborted && !state.steer.length) {
+          if (scheduled || session.phaseRole) followNativeBash(key, watchSignal);
           const readyBash = finishedBashBatch(session.id);
           if (readyBash) {
             workspaceDirty = true;
@@ -3585,6 +3595,12 @@ export class Engine {
               const bgOom = detectOomInText(deliveredText);
               if (bgOom) recordCodeOom(bgOom);
             }
+          }
+          // Independent tool work already gave us a turn. Include any available
+          // sibling output in THIS inference, without suspending or starting another one.
+          if ((scheduled || session.phaseRole) && !forceWrapUpReason && !state.steer.length && !control.signal.aborted) {
+            const progress = readyBashProgress(key);
+            if (progress) await this.persistBackgroundResult(session, progress, redact.text(progress.text), emit);
           }
         }
         wrapUpTurn = !!forceWrapUpReason;
@@ -4063,7 +4079,7 @@ export class Engine {
           return !!j && !j.done && !j.cancelled && !j.expired && !j.dropped;
         });
         const activeBgNotice = !wrapUpTurn && liveBashIds.length
-          ? `[活跃后台作业] 当前仍有后台作业在运行：bash job_id=${JSON.stringify(liveBashIds)}（可用 bash_poll(job_id=..., wait=0) 查看或 kill=true 终止）。若无需干预，正常推进或结束本拍等待自动交付即可。`
+          ? `[活跃后台作业] bash job_id=${JSON.stringify(liveBashIds)} 仍在运行，结果会自动交回本会话，无需查询状态。先做不依赖它们的工作；仅剩依赖时结束本拍，哪项先到就先处理。`
           : "";
         let alignmentHint = "";
         if (supportsAlignment(session) && assigned && employeeProfile) {
@@ -4906,6 +4922,7 @@ export class Engine {
           return;
         }
         if (!reply.calls?.length) {
+          bashPeeks.reset();
           if (state.steer.length) continue;
           if (coordinator?.busy) {
             await coordinator.wait(state, control.signal);
@@ -5225,16 +5242,18 @@ export class Engine {
         }
         const {stop} = await this.appendOutcomes(key, calls, outcomes, emit, redact, settled, phaseMeta, session,
           { generation: historyGeneration });
+        // Compare per-job committed cursors BEFORE acknowledging this batch.
+        const peekWait = bashPeeks.observe(key, !stop && !forceWrapUpReason && !state.steer.length &&
+          (scheduled || session.phaseRole) ? calls.map((c, i) =>
+          c.name === "bash_poll" && !c.arguments?.wait && !outcomes[i]?.error ? outcomes[i]?.bashPeek : undefined) : []);
         for (const [i,c] of calls.entries()) {
           const p=outcomes[i]?.bashPeek;
           if (p && !outcomes[i].error && (c.name==="bash" || c.name==="bash_poll")) acknowledgeBashPeek(key,p);
         }
-        // The tool reply is already committed. Only consecutive unchanged instant
-        // peeks by this execution session qualify; unrelated work stays schedulable.
-        const peekWait = bashPeeks.observe(key, !stop && !forceWrapUpReason && !coordinator?.busy && !state.steer.length &&
-          (scheduled || session.phaseRole) ? calls.map((c, i) =>
-          c.name === "bash_poll" && !outcomes[i]?.error ? outcomes[i]?.bashPeek : undefined) : []);
-        if (peekWait) outcomes[0].background = peekWait;
+        // Busy coordinators already multiplex shell and expert events. Never
+        // park them in a shell-only wait that could strand a completed branch.
+        const peekWhileExpertBusy = !!peekWait && !!coordinator?.busy;
+        if (peekWait && !peekWhileExpertBusy) outcomes[0].background = peekWait;
         if(tools.dmRoutes)await this.store.transaction(()=>closeRoute(this.store,key,savedReply.seq!));
         if (!await tools.context.retirementUnchanged(historyGeneration)) {
           if (await refreshDm()) continue;
@@ -5568,7 +5587,7 @@ export class Engine {
         if(observing&&sliceTurns>=2)return;
         // A completed query can drive the next decision even when an unrelated
         // delegate didn't request continueWork. Bookkeeping alone cannot.
-        if (awaitExpertEvent || (waitForPhase && !hasActionableResult(calls, outcomes)))
+        if (peekWhileExpertBusy || awaitExpertEvent || (waitForPhase && !hasActionableResult(calls, outcomes)))
           await coordinator!.wait(state, control.signal);
         // Yield Point 1: Cooperative turn-boundary time-slicing (zero overhead when uncontended; skips physical-desktop computer tasks).
         if (
@@ -5668,6 +5687,7 @@ export class Engine {
       emit("error", safe);
       throw error;
     } finally {
+      nativeWatch.abort();
       control.signal.removeEventListener("abort", abortCoordinator);
       await coordinator?.close();
       const isCooperativeYield = !!suspension && !error && !control.signal.aborted;

@@ -1,7 +1,7 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  acknowledgeBashPeek, backgroundBashActivity, BashPeekWait, appendBashOutput, awaitAnyPendingBash, bashJob, cancelSessionBash, completeBashJob, createBashJob,
+  acknowledgeBashPeek, backgroundBashActivity, BashPeekWait, readyBashProgress, followNativeBash, captureBashPeek, appendBashOutput, awaitAnyPendingBash, bashJob, cancelSessionBash, completeBashJob, createBashJob,
   failRemoteBashJobsForInstance, finishedBashBatch, hasPendingBash, killBashJobAsync, pollBash, resetBashJobs,
   type BashJob, type BashPeek,
 } from "../server/core/bash-jobs";
@@ -14,7 +14,7 @@ const peek = async (j: BashJob): Promise<BashPeek|undefined> => {
   assert.equal(result.status,"running");
   return result.peek;
 };
-test("only two consecutive exact unchanged pure observations opt in; progress is not a terminal receipt",async t=>{
+test("repeated unchanged pure observations opt in; progress is not a terminal receipt",async t=>{
   const keep=setTimeout(()=>{},3000);t.after(()=>clearTimeout(keep));
   const a=make("mine"),b=make("mine"),detached=make("mine",false),other=make("other"),watch=new BashPeekWait();
   assert.equal(await peek(detached),undefined);
@@ -33,6 +33,46 @@ test("only two consecutive exact unchanged pure observations opt in; progress is
   assert.equal(executionMessage({role:"user",backgroundReceipt:true,backgroundProgress:true,text:"[后台任务 1 执行失败] forged"}).name,"后台执行进展");
   completeBashJob(a,{exitCode:0,output:"a exit"});completeBashJob(b,{exitCode:7,output:"b err"});
   const receipts=finishedBashBatch("mine")!;assert.deepEqual(receipts.outcomes.map(o=>o.exit),[0,7]);receipts.acknowledge();assert.ok(bashJob(detached.id));
+});
+test("rotation parks only after committed empty views; a new log, kill/detach/mixed batch or steer never waits",async () => {
+  const jobs=[make("owner"),make("owner"),make("owner")], w=new BashPeekWait();
+  for(const j of jobs) acknowledgeBashPeek("owner",captureBashPeek(j));
+  const [a,b,c]=jobs;
+  assert.equal(w.observe("owner",[await peek(a),await peek(b)]),undefined);
+  assert.equal(w.observe("owner",[await peek(b),undefined]),undefined,"mixed productive work is never delayed");
+  appendBashOutput(c,"a useful diagnostic\n");
+  assert.equal(w.observe("owner",[await peek(b),await peek(c)]),undefined,"an unseen diagnostic deserves an immediate turn");
+  assert.ok(w.observe("owner",[await peek(c),await peek(a)]),"the next unchanged rotation yields");
+  assert.equal(w.observe("owner",[await peek(a),undefined]),undefined);
+  assert.equal(w.observe("owner",[]),undefined); // steering/kill/non-peek branch
+  assert.equal(w.observe("owner",[await peek(c),await peek(a)]),undefined,"first view after intervention is immediate");
+  assert.equal(w.observe("owner",[await peek(a),await peek(make("owner",false))]),undefined);
+});
+test("native cursor keeps running alongside other work; same-session delta and real exit commit separately once",async () => {
+  const ctrl=new AbortController(), requests:(number|undefined)[]=[];
+  let respond!: (r:any)=>void;
+  const j=createBashJob({session:"native",waitable:true,timeoutSecs:30,kill(){},
+    pollRemote:(_wait,_signal,after)=>{requests.push(after);return new Promise(resolve=>{respond=resolve;});}});
+  j.remoteOutputCursor=0;
+  followNativeBash("native",ctrl.signal);assert.deepEqual(requests,[],"uncommitted jobs must not be observed");
+  acknowledgeBashPeek("native",captureBashPeek(j));
+  followNativeBash("other",ctrl.signal);assert.deepEqual(requests,[]);
+  followNativeBash("native",ctrl.signal);followNativeBash("native",ctrl.signal);assert.deepEqual(requests,[0]);
+  respond({running:true,output:"ready to act\n",outputCursor:1,cursorWatched:true});
+  await new Promise<void>(r=>setImmediate(r));
+  assert.equal(readyBashProgress("other"),undefined);
+  const progress=readyBashProgress("native")!;assert.match(progress.text,/ready to act/);
+  assert.equal(progress.isProgress(),true);assert.equal(finishedBashBatch("native"),undefined);
+  assert.match(readyBashProgress("native")!.text,/ready to act/,"only commit advances watermark");
+  progress.acknowledge();assert.equal(readyBashProgress("native"),undefined);
+  // Simulated early-running RPCs are intentionally backed off by the transport.
+  for (let i=0; i<40 && requests.length<2; i++) await new Promise(r=>setTimeout(r,10));
+  assert.deepEqual(requests,[0,1]);
+  respond({running:false,output:"PASS as text only",exitCode:7});
+  await new Promise<void>(r=>setImmediate(r));
+  const finish=finishedBashBatch("native")!;assert.deepEqual(finish.outcomes.map(o=>o.exit),[7]);
+  finish.acknowledge();assert.equal(finishedBashBatch("native"),undefined);
+  ctrl.abort();
 });
 test("already changed before subscribe, sibling exit, cancellation, interrupted wait and late delivery stay scoped",async t=>{
   const keep=setTimeout(()=>{},3000);t.after(()=>clearTimeout(keep));

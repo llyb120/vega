@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { after, before, mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -13,6 +13,8 @@ import { initialize, createShutdownLifecycle } from "../server/core/application"
 import type { Message } from "../server/core/store";
 import { withReviewer } from "./worker-fixture";
 import { Tools } from "../server/core/tools";
+import { upgradeFrozenBashRules } from "../server/core/prompt";
+import { bashJob } from "../server/core/bash-jobs";
 import auth from "../server/middleware/auth";
 import route from "../server/routes/api/[...path]";
 
@@ -24,7 +26,8 @@ const until = async (ok: () => Promise<boolean>, label: string) => {
 const call = (id: string, name: string, args: object): Message =>
   ({ role: "assistant", calls: [{ id, name, arguments: args }] });
 
-test("BOT can answer a new message while unchanged execution peeks sleep; the same task gets the real exit once", { timeout: 120000 }, async t => {
+let cleanup: (() => Promise<void>) | undefined;
+async function setupFixture() {
   const dir = await mkdtemp(join(tmpdir(), "vega-http-bashwait-"));
   const http = createServer(toNodeListener(createApp().use(auth).use("/api", route)));
   await new Promise<void>(r => http.listen(0,"127.0.0.1",r));
@@ -33,15 +36,15 @@ test("BOT can answer a new message while unchanged execution peeks sleep; the sa
     VEGA_WORKSPACE_ROOT:dir, VEGA_PUBLIC_URL:origin, VEGA_CLOUD_ISOLATION:"0" };
   const previous = new Map(Object.keys(env).map(k=>[k,process.env[k]])); Object.assign(process.env, env);
   let shutdown: (()=>Promise<void>) | undefined;
-  t.after(async()=>{
+  cleanup=async()=>{
     await writeFile(join(dir,"release"),"stop").catch(()=>{});
     await new Promise<void>(r=>http.close(()=>r())); await shutdown?.();
     for(const [k,v] of previous) v===undefined ? delete process.env[k] : process.env[k]=v;
     await rm(dir,{recursive:true,force:true});
-  });
-  t.mock.method(Catalog.prototype,"modelMetadata",async()=>({data:{},at:Date.now()}));
-  t.mock.method(ChromeBridge.prototype,"start",async()=>{});
-  t.mock.method(HeadlessBrowser.prototype,"start",async()=>{});
+  };
+  mock.method(Catalog.prototype,"modelMetadata",async()=>({data:{},at:Date.now()}));
+  mock.method(ChromeBridge.prototype,"start",async()=>{});
+  mock.method(HeadlessBrowser.prototype,"start",async()=>{});
   const instance=await initialize("",""), {engine,store}=instance;
   shutdown=createShutdownLifecycle(instance,{disabled:true}).closeAll; engine.employee.closed=true;
   await store.put("config",{model:"p/m",scenes:{lightweight:["p/m"]},scheduler:{globalSlots:1,perEmployeeSlots:1},
@@ -51,7 +54,16 @@ test("BOT can answer a new message while unchanged execution peeks sleep; the sa
     const v=await r.json() as any; assert.equal(r.status,200,JSON.stringify(v));
     if(path==="/auth/setup")headers={...headers,Cookie:r.headers.get("set-cookie")!.split(";")[0],"X-CSRF-Token":v.csrfToken};return v;}
   await post("/auth/setup",{setupToken,username:"bashwait-owner",password:"synthetic-flow-password"});
-  for (const exitCode of [7, 0]) await t.test("real exit "+exitCode, async sub => {
+  return {dir,store,engine,post};
+}
+let fixture: Awaited<ReturnType<typeof setupFixture>>;
+before(async()=>{fixture=await setupFixture();});
+after(async()=>{try {await cleanup?.();} finally {mock.restoreAll();}});
+
+// Independent per-case timeouts: extending coverage should not dilute any assertion
+// or make the slowest earlier case consume the runtime budget for the next one.
+for (const exitCode of [7, 0]) test("BOT foreground and exactly one background exit "+exitCode,{timeout:60000},async sub => {
+  const {dir,store,engine,post}=fixture;
   const cwd=await mkdtemp(join(dir,"case-")); engine.employee.closed=true;
   sub.after(async()=>{await writeFile(join(cwd,"release"),"stop").catch(()=>{});});
   const bot=await post("/employees",{name:"后台命令样例"+exitCode,cwd}),
@@ -91,7 +103,7 @@ test("BOT can answer a new message while unchanged execution peeks sleep; the sa
   const [task]=(await worker.state({runs:false})).tasks;
   engine.employee.closed=false;
   await engine.employee.drain();
-  await until(async()=>!!ws && (await store.messages(ws)).some(m=>m.callId==="peek-2"),"second live observation missing").catch(async err=>{t.diagnostic(JSON.stringify({status:(await worker.findTask(task.id))?.status, turns:turns.length, checks:checks.length,last:(ws?await store.messages(ws):[]).at(-1)?.text?.slice(0,300)}));throw err;});
+  await until(async()=>!!ws && (await store.messages(ws)).some(m=>m.callId==="peek-2"),"second live observation missing").catch(async err=>{sub.diagnostic(JSON.stringify({status:(await worker.findTask(task.id))?.status, turns:turns.length, checks:checks.length,last:(ws?await store.messages(ws):[]).at(-1)?.text?.slice(0,300)}));throw err;});
   const start=Date.now();
   await post(url,{text:note,clientMessageId:"observation-chat-0002-"+exitCode});
   await until(async()=>(await store.messages(dm.id)).some(m=>m.role==="assistant" && m.text?.includes("早安，前台已应答。")),"foreground blocked");
@@ -112,9 +124,10 @@ test("BOT can answer a new message while unchanged execution peeks sleep; the sa
   assert.equal(idleChecks,2,"repeated idle peeks should be parked, not three more model/tool round trips");
   assert.equal(idleTurns,3,"one launch + two observations, then no worker model call until an actual event");
   });
-  for (const passive of [true,false]) await t.test(
-    passive ? "independent work can start from B's READY without a single peek" : "peeking only A still receives B's READY",
-    async () => {
+for (const mode of ["passive", "peek", "rotating", "busy"] as const) test(
+    "B's READY can drive independent work: "+mode, {timeout:60000}, async sub => {
+      const {dir,store,engine,post}=fixture;
+      const labels = mode === "rotating" ? ["a","b","c"] : ["a","b"];
       const cwd=await mkdtemp(join(dir,"fork-")), controls=(n:string)=>writeFile(join(cwd,n),"1");
       const script=join(cwd,"fork.cjs"),dependency=join(cwd,"dependency");
       await writeFile(dependency,"the-independent-file-receipt");
@@ -124,49 +137,79 @@ const act=()=>{if(closed)return;if(x==="b"&&!ready&&fs.existsSync(join(dir,"read
 if(fs.existsSync(join(dir,"release-"+x))){closed=true;console.error("fork-exit-"+x);process.exitCode=x==="a"?0:7;w.close();}};
 const w=fs.watch(dir,act);act();`);
       engine.employee.closed=true;
-      const bot=await post("/employees",{name:"双线命令"+passive,cwd}),worker=await engine.employee.for(bot.id),url="/employees/"+bot.id+"/messages";
-      let ws="",peeks=0;const jobs:Record<string,number>={};
+      const bot=await post("/employees",{name:"双线命令"+mode,cwd}),worker=await engine.employee.for(bot.id),url="/employees/"+bot.id+"/messages";
+      let ws="",peeks=0,emptyRounds=0,turns=0,turnsThroughDependency=0;const jobs:Record<string,number>={};
       const terminal=(m:Message,x:string)=>!m.backgroundProgress && /\[后台任务 \d+/.test(m.text||"") && m.text?.includes("fork-exit-"+x);
       engine.providers.chat=withReviewer(async(_m,_sys,rows,_defs,_sig,_emit,id)=>{
         if(!(await store.session(id!)).taskId) return !rows.some(m=>m.callId==="create-fork")
           ? call("create-fork","employee_task_create",{instructions:"B就绪时先读文件，分别核对两个进程的退出结果。"})
           : {role:"assistant",text:"已派发。"};
-        ws||=id!;assert.equal(id,ws);
-        for (const x of ["a","b"]) {
+        ws||=id!;assert.equal(id,ws);turns++;
+        for (const x of labels) {
           const launch=rows.find(m=>m.callId==="launch-"+x);
           if(!launch) return call("launch-"+x,"bash",{command:'node "'+script+'" '+x,background:true,timeout:60,_workKind:"general"});
           jobs[x]=Number(/job_id=(\d+)/.exec(launch.text||"")?.[1]);assert.ok(jobs[x]);
         }
-        if(rows.some(m=>m.backgroundProgress && m.text?.includes("DEPENDENCY-IS-READY")) && !rows.some(m=>m.callId==="dependency"))
+        if (mode==="busy" && !rows.some(m=>m.callId==="independent")) {
+          // The process writes while the controller prepares its independent read.
+          // No idle assistant message or bash_poll is available to deliver this output.
+          await controls("ready");
+          await until(async()=>!!bashJob(jobs.b)?.output.includes("DEPENDENCY-IS-READY"),"real B never wrote READY");
+          return call("independent","read",{path:dependency});
+        }
+        if(rows.some(m=>(m.backgroundProgress || m.name==="bash_poll") && m.text?.includes("DEPENDENCY-IS-READY")) && !rows.some(m=>m.callId==="dependency")){
+          turnsThroughDependency=turns;
           return call("dependency","read",{path:dependency});
-        if(!rows.some(m=>terminal(m,"a"))||!rows.some(m=>terminal(m,"b"))) {
-          if(!passive && peeks<2) return call("a-peek-"+(++peeks),"bash_poll",{job_id:jobs.a});
+        }
+        if(labels.some(x=>!rows.some(m=>terminal(m,x)))) {
+          if (mode==="peek" && peeks<2) return call("a-peek-"+(++peeks),"bash_poll",{job_id:jobs.a});
+          if (mode==="rotating" && emptyRounds<6 && !rows.some(m=>m.callId==="dependency")) {
+            const pair=[["a","b"],["b","c"],["c","a"]][emptyRounds++ % 3];
+            return {role:"assistant",calls:pair.map(x=>({id:"rotation-"+(++peeks),name:"bash_poll",arguments:{job_id:jobs[x],wait:0}}))};
+          }
           return {role:"assistant",text:"等待已启动命令，不另行轮询。"};
         }
         return call("fork-end","task_complete",{summary:"两项实际返回已核对。",evidence:"两次独立命令回执",deliverableRefs:[]});
       });
       try {
-        const dm=await post(url,{text:"当 B 就绪时先读依赖，不必等 A 退出。",clientMessageId:"fork-observation-"+passive});
+        const dm=await post(url,{text:"当 B 就绪时先读依赖，不必等 A 退出。",clientMessageId:"fork-observation-"+mode});
         await until(async()=>!engine.active.has(dm.id) && (await worker.state({runs:false})).tasks.length===1,"fork task missing");
         engine.employee.closed=false;await engine.employee.drain();
-        await until(async()=>!!ws && (await store.messages(ws)).some(m=>passive
-          ? m.role==="assistant" && m.text==="等待已启动命令，不另行轮询。" : m.callId==="a-peek-2"),"did not relinquish control");
-        await controls("ready");
+        if (mode!=="busy") {
+          await until(async()=>!!ws && (await store.messages(ws)).some(m=>mode==="passive"
+            ? m.role==="assistant" && m.text==="等待已启动命令，不另行轮询。" : m.callId===(mode==="peek"?"a-peek-2":"rotation-4")),"did not relinquish control");
+          // Release only after this real engine parks. Both arms get the same
+          // data, with every measured peek strictly before READY (no timer race).
+          if(mode==="rotating") await until(async()=>!!engine.active.get(ws)?.wakeBackground,"worker never yielded the quiet group");
+          await controls("ready");
+        }
         await until(async()=>(await store.messages(ws)).some(m=>m.callId==="dependency" && !m.error && m.text?.includes("the-independent-file-receipt")),"B's real output did not unblock the independent file read");
-        assert.equal(peeks,passive?0:2);
-        for(const x of ["b","a"]){
+        const observedRows=await store.messages(ws);
+        const idleBeforeReady=observedRows.slice(0,observedRows.findIndex(m=>m.callId==="dependency")).filter(m=>m.role==="assistant" && m.text==="等待已启动命令，不另行轮询。").length;
+        sub.diagnostic(JSON.stringify({mode,modelTurnsThroughDependency:turnsThroughDependency,waitPollTools:peeks,emptyPollRounds:emptyRounds,idleBeforeReady}));
+        assert.equal(peeks,mode==="peek"?2:mode==="rotating"?4:0);
+        if(mode==="busy") {
+          assert.equal(idleBeforeReady,0,"READY must enter the already-needed next inference, not a later idle turn");
+          const readAt=observedRows.findIndex(m=>m.callId==="independent"),progressAt=observedRows.findIndex(m=>m.backgroundProgress);
+          assert.ok(readAt>=0 && progressAt>readAt,"do not inject output into an in-flight request or partial tool group");
+        }
+        for(const x of labels.slice().reverse()){
           await controls("release-"+x);
           await until(async()=>(await store.messages(ws)).some(m=>terminal(m,x)),"missing real exit "+x);
         }
         await until(async()=>!engine.active.has(ws),"original worker never settled");
         const rows=await store.messages(ws);
-        for(const [x,exit] of [["a",0],["b",7]] as const){
+        for(const x of labels){ const exit=x==="a"?0:7;
           const receipt=rows.filter(m=>terminal(m,x));assert.equal(receipt.length,1);assert.match(receipt[0].text!,new RegExp("exit="+exit));
           assert.equal(await readFile(join(cwd,"starts-"+x),"utf8"),"1");
         }
-      } finally {await controls("release-a");await controls("release-b");}
+      } finally {
+        await Promise.all(labels.map(x=>controls("release-"+x)));
+        if (ws) await until(async()=>!engine.active.has(ws),"original worker did not close on cleanup");
+      }
     });
-  await t.test("a parked slow query does not hide real shell progress", async () => {
+test("a parked slow query does not hide real shell progress", {timeout:60000}, async t => {
+    const {dir,store,engine,post}=fixture;
     engine.employee.closed=true;
     const cwd=await mkdtemp(join(dir,"mixed-")), script=join(cwd,"job.cjs");
     await writeFile(script,`const fs=require('node:fs'),{join}=require('node:path'),d=__dirname;fs.appendFileSync(join(d,'starts'),'1');
@@ -205,4 +248,16 @@ const w=fs.watch(dir,act);act();`);
     await until(async()=>!engine.active.has(ws),"mixed worker did not settle");
     assert.equal(await readFile(join(cwd,"starts"),"utf8"),"1");
   });
+
+test("only obsolete stock execution bash guidance migrates once; private chat and unrelated frozen settings are unchanged", () => {
+  const legacy = "查看运行中输出优先 bash_poll(wait=0) 非阻塞速览，勿循环轮询。";
+  const prefix="CUSTOM / " + legacy + "\n先理解再修改，保持改动聚焦。按调用梳理多条依赖链。保留其余冻结文字；";
+  const suffix="\n[后台结果] bash 默认前台同步等待 10s；速览进度用 bash_poll(wait=0)，不要循环 bash_poll；保留10s\nFROZEN TAIL";
+  const task={taskId:"worker",frozenSystem:prefix+legacy+suffix};
+  const next=upgradeFrozenBashRules(task)!;
+  assert.ok(next.startsWith(prefix));assert.ok(next.endsWith("；保留10s\nFROZEN TAIL"));
+  assert.match(next,/结果按先后交回本会话/);assert.equal(next.split(legacy).length,2,"custom text stays verbatim");
+  assert.equal(upgradeFrozenBashRules({...task,frozenSystem:next}),next);
+  assert.equal(upgradeFrozenBashRules({...task,taskId:undefined}),task.frozenSystem);
+  assert.equal(upgradeFrozenBashRules({...task,readOnly:true}),task.frozenSystem);
 });
