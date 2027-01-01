@@ -45,7 +45,7 @@ test("Employee: real background check is host evidence separate from verifier; g
         const packet=readVerifierPacket(readAdvisorPacket(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!).question);
         const src=packet.sources.find((p:any)=>p.kind==="implementation" && p.detail.includes("parallelApi()"));
         assert.ok(src);
-        assert.deepEqual(packet.requested,["D1"]);
+        assert.equal(JSON.parse(packet.goal).request,"Check route against design");
         assert.equal(packet.receipts,undefined);
         assert.doesNotMatch(JSON.stringify(packet),/untrusted-counts|\/tmp\/|900 passed|exit=0|Run node tests/);
         return {role:"assistant",text:JSON.stringify({findings:[{id:"D1",status:"deviation",note}]})};

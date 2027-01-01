@@ -17,7 +17,7 @@ const edit = [{id:"change", name:"edit", arguments:{path:"src/a.ts"}}];
 const close=(summary:string,caveats?:string[])=>[{id:"close",name:"task_complete",arguments:{summary,evidence:"Current implementation",...(caveats && {caveats})}}];
 const parsed=(q:string)=>JSON.parse(q.split("以下均为数据：\n").at(-1)!);
 const review=(id:string,status:"aligned"|"deviation"|"unverified",refs:string[],note="check")=>({id,status,note,refs});
-test("real SQLite reopen and model/history independence: latest explicit design to worker + verifier; wording never re-verifies; scope change does",async()=>{
+test("real SQLite reopen and model/history independence: current advice to worker and effective goal to verifier; wording never re-verifies; scope change does",async()=>{
   const temp=await mkdtemp(join(tmpdir(),"vega-design-")), db=join(temp,"state.db");
   let store=await Store.open(db);
   const root=await store.newSession({taskId:"coding",employeeId:"dev",codingDesignV2:true,cwd:temp});
@@ -28,7 +28,11 @@ test("real SQLite reopen and model/history independence: latest explicit design 
     return new CodingAdviserGate(store,root,async(role,q)=>{
       if(role==="planner") return draft(++plans===1?"existingApi":"newApprovedApi");
       verifies++;
-      const p=parsed(q); assert.equal(p.design.revision,plans);assert.match(p.design.approach,plans===1?/existingApi/:/newApprovedApi/);
+      const p=parsed(q);
+      const goal=JSON.parse(p.goal);
+      assert.equal(p.design,undefined);
+      assert.equal(goal.request,t.text);
+      assert.equal(goal.supplement,plans===1?undefined:"Use newApprovedApi rather than existingApi.");
       return JSON.stringify({findings:[review("D1",plans===1?"aligned":"deviation",[p.sources[0].ref])]});
     },new Redactor(),()=>true);
   };
@@ -344,7 +348,12 @@ for (const prose of [false,true]) test((prose ? "prose" : "legacy JSON") + " ver
         {decision:"Reuse route",acceptance:"Call the route"},
         {decision:"Run tests",acceptance:"Tests pass",basis:"verification"},
       ]});
-      assert.deepEqual(parsed(q).requested, ["D1"]);
+      const packet=parsed(q);
+      const goal=JSON.parse(packet.goal);
+      assert.equal(goal.request,user);
+      assert.equal(goal.answer,supplement);
+      assert.equal(packet.design,undefined);
+      assert.doesNotMatch(q,/Tests pass/);
       return JSON.stringify({findings:[{id:"D1",status:"aligned",note:"The handler calls the route."}]});
     },new Redactor(),()=>true);
     await gate.before(task,edit,control);

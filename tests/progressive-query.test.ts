@@ -283,7 +283,8 @@ test("a built-in adaptive coding task still enters planner and verifier; planner
       verifier++;
       for(const key of ["goal","supplement","scope"]) assert.equal(packet[key],undefined);
       const check=readVerifierPacket(packet.question);
-      return {role:"assistant",text:JSON.stringify({findings:check.requested.map((id:string)=>({id,status:"aligned",note:"读取到当前值",refs:[check.sources[0].ref]}))})};
+      assert.ok(JSON.parse(check.goal).request);
+      return {role:"assistant",text:JSON.stringify({findings:[{id:"D1",status:"aligned",note:"读取到当前值",refs:[check.sources[0].ref]}]})};
     }
     if(scene==="delivery-review") { throw Error("retired independent model audit invoked"); }
     switch(++main){

@@ -1644,7 +1644,7 @@ export class Tools {
         const more = { type: "boolean", description: "还有可独立执行的工作时传 true，否则自动等待首个结果。" };
         const roles = this.session.codingDesignV2 ? ROLES : this.session.codingAdvisersV1 ? [] : this.session.advisorRolesFrozen;
         if (roles?.length) defs.push(schema("consult", this.session.codingDesignV2
-          ? "目录、环境、工具版本、Git 基线探查和仓库准备可先执行，取得回执后再规划。调用只读顾问子会话（自动续聊，同模型规划器与验证器共用会话）。若可读取且用户未要求先规划，首批尽量取齐入口、直接依赖与相关测试原文。已知相关文件同批 read，需发现依赖时优先一次 polaris。单一事实有直接证据时免咨询。复杂调研拿到入口后、扩展前调用 planner；交付改动方案或编写代码前须有实现方案，同范围复用适用方案；verifier 仅用于编码任务对照规划方案核查实际改动源码，证据由独立审计检查。请单独调用。"
+          ? "目录、环境、工具版本、Git 基线探查和仓库准备可先执行，取得回执后再规划。调用只读顾问子会话（自动续聊，同模型规划器与验证器共用会话）。若可读取且用户未要求先规划，首批尽量取齐入口、直接依赖与相关测试原文。已知相关文件同批 read，需发现依赖时优先一次 polaris。单一事实有直接证据时免咨询。复杂调研拿到入口后、扩展前调用 planner；交付改动方案或编写代码前须有实现方案，同范围复用适用方案；verifier 仅用于编码任务对照用户要求核查实际改动源码，允许替代实现，证据由独立审计检查。请单独调用。"
           : "只读异步咨询。planner 规划，verifier 验证。同模型自动续聊，独立工作可并行。", {
           role: { type: "string", enum: roles }, question: { type: "string", ...(this.session.codingDesignV2 ? {} : {maxLength:8000}) },
           ...(!this.session.codingDesignV2 ? { continueWork: more } : {}),
