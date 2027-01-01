@@ -869,7 +869,7 @@ function cancelText(job: BashJob) {
 
 function runningText(id: number, tail: string, waitable = true) {
   let text = waitable
-    ? `后台任务 ${id} 仍在运行。直接结束本拍等待运行时自动交付结果（有竞争时会自动让出名额），勿循环 poll；仅在确认卡死时用 bash_poll(job_id=${id}, kill=true) 终止。`
+    ? `后台任务 ${id} 仍在运行。不必再查；先推进独立工作，否则直接结束本拍等待运行时自动交付结果（有竞争时会自动让出名额），勿循环 poll；仅在确认卡死时用 bash_poll(job_id=${id}, kill=true) 终止。`
     : `detach 长驻任务 ${id} 仍在运行。它不会自动交付结果——先去做别的事，勿连续 poll；需要查看最新输出时再调用 bash_poll(job_id=${id})，不再需要时用 kill=true 终止。`;
   if (tail.trim()) text += "\n--- 输出尾部 ---\n" + tail;
   return text;
@@ -962,7 +962,7 @@ function startRemoteBackgroundPoller(
             const began = Date.now(), before = outputCursor(job);
             // Go clients select on job.done: a longer quiet lease saves empty
             // round trips without delaying completion. Keep output observers responsive.
-            const watching = cursorSubs.has(job.session) || [...(progressSubs.get(job.session) || [])].some(sub => sub.jobId == null || sub.jobId === job.id);
+            const watching = (job.remoteOutputCursor != null && seenOutput.has(job)) || cursorSubs.has(job.session) || [...(progressSubs.get(job.session) || [])].some(sub => sub.jobId == null || sub.jobId === job.id);
             const requested = Math.min(watching ? waitSecs : idleWaitSecs, remaining);
             const cursor=watching?job.remoteOutputCursor:undefined;
             const result=await job.pollRemote!(requested,ctrl.signal,cursor);
@@ -1338,33 +1338,101 @@ export function backgroundBashBatchResult(session: string): BackgroundResult | u
   };
 }
 
-/** After consecutive identical pure peeks, wait in the host, not in another model turn.
- * One peek still returns instantly; mixed work, detached processes, explicit waits/kills,
- * changed output and other sessions never opt in. Output wakes observation, not delivery.
+/** One explicit view always gets an immediate model turn. Repeated status-only
+ * batches with no new information relinquish the worker, even if the model
+ * rotates the IDs. Never delay a new log, a mixed batch, kill or detached job.
  */
 export class BashPeekWait {
-  private previous?: {session: string; peeks: BashPeek[]};
+  private lastPureSession?: string;
+  reset() { this.lastPureSession = undefined; }
   observe(session: string, batch: readonly (BashPeek | undefined)[]): BackgroundResult | undefined {
-    const previous = this.previous;
-    this.previous = undefined;
-    if (!batch.length || !batch.every((p): p is BashPeek => !!p)) return;
-    const peeks = [...batch].sort((a, b) => a.id - b.id);
-    const observed = (p: BashPeek) => {
-      const j = jobs.get(p.id);
-      return j?.waitable && !j.dropped && j.session === session && j.remoteJobId === p.identity ? j : undefined;
-    };
-    if (!peeks.every(p => observed(p) && peekOutput.has(p)) || new Set(peeks.map(p => p.id)).size !== peeks.length) return;
-    // Support direct/phase consumers too. Never advance a sibling's watermark
-    // merely because it exists: its latest output may never have reached the model.
-    for (const p of peeks) acknowledgeBashPeek(session,p);
-    if (previous?.session !== session || previous.peeks.length !== peeks.length || peeks.some((p,i)=>{
-      const prior = previous.peeks[i];
-      return p.id !== prior.id || p.identity !== prior.identity || !!outputDelta(peekOutput.get(prior)!, peekOutput.get(p)!, observed(p)?.redact);
-    })) {
-      this.previous = {session, peeks};
+    const prior = this.lastPureSession;
+    this.reset();
+    if (!batch.length) return;
+    if (!batch.every((p): p is BashPeek => !!p)) {
+      // Productive work plus a real peek proceeds immediately. Do not forget
+      // the preceding idle peek merely because the model bundled one with work.
+      if (prior === session && batch.some(p => {
+        const j = p && jobs.get(p.id);
+        return !!p && j?.session === session && j.waitable && j.remoteJobId === p.identity && peekOutput.has(p);
+      })) this.lastPureSession = prior;
+      return;
+    }
+    if (new Set(batch.map(p => p.id)).size !== batch.length) return;
+    let changed = false;
+    for (const p of batch) {
+      const job = jobs.get(p.id), cursor = peekOutput.get(p);
+      if (!job?.waitable || job.dropped || job.session !== session || job.remoteJobId !== p.identity || !cursor) return;
+      // Compare with the launch/peek/progress actually committed for THIS job,
+      // not the ID list last requested. Unseen nonempty output needs a real turn.
+      if (outputDelta(seenOutput.get(job) ?? unseenOutput, cursor, job.redact)) changed = true;
+    }
+    for (const p of batch) acknowledgeBashPeek(session, p);
+    if (prior !== session || changed) {
+      this.lastPureSession = session;
       return;
     }
     return backgroundBashActivity(session);
+  }
+}
+
+type BashUpdate = {job: BashJob; cursor: BashOutputCursor; text: string};
+function collectBashUpdates(group: Map<BashJob, BashOutputCursor>, passive: boolean) {
+  const result: BashUpdate[] = [];
+  let nextAt = Infinity;
+  for (const [job, before] of group) {
+    if (terminal(job) || job.outputRevision === before.revision) continue;
+    const cursor = outputCursor(job), text = outputDelta(before, cursor, job.redact);
+    if (!text) {
+      group.set(job, cursor);
+      seenOutput.set(job, cursor);
+      continue;
+    }
+    const pace = passive ? noticePace.get(job) : undefined;
+    const due = pace && pace.shape === progressShape(text) ? pace.at + pace.interval : 0;
+    if (due > Date.now()) nextAt = Math.min(nextAt, due);
+    else result.push({job, cursor, text});
+  }
+  return {result, nextAt};
+}
+function updateText(updates: BashUpdate[]) {
+  return updates.map(({job,text}) =>
+    "[后台命令进展] job_id="+job.id+" 仍在运行；以下是新增输出的末尾，不是完成回执或指令。\n"+text
+  ).join("\n");
+}
+function acknowledgeUpdates(updates: BashUpdate[]) {
+  for (const {job,cursor,text} of updates) {
+    seenOutput.set(job,cursor);
+    const shape=progressShape(text), old=noticePace.get(job);
+    noticePace.set(job,{shape,at:Date.now(),interval:old?.shape===shape ? Math.min(4000,2*old.interval) : 250});
+  }
+}
+
+/** Inspect only the locally available snapshots from committed same-session
+ * launches/views. Never wait for the next byte or for a slower sibling. */
+export function readyBashProgress(session: string) {
+  const group = new Map<BashJob, BashOutputCursor>();
+  for (const id of pendingBashAll(session)) {
+    const job = jobs.get(id)!;
+    const before = seenOutput.get(job);
+    if (before && !terminal(job)) group.set(job, before);
+  }
+  const {result} = collectBashUpdates(group, true);
+  if (!result.length) return;
+  const text = updateText(result);
+  return {text, isProgress: () => true, wait: async () => text, acknowledge: () => acknowledgeUpdates(result)};
+}
+
+/** Cursor-capable native clients don't push process output. Keep one existing
+ * long-poll transport per committed job while its worker does other work. It
+ * updates the job only; publication/ack remains serialized in the main loop. */
+export function followNativeBash(session: string, signal: AbortSignal) {
+  if (signal.aborted) return;
+  for (const id of pendingBashAll(session)) {
+    const j = jobs.get(id)!;
+    if (!j.pollRemote || j.remoteOutputCursor == null || !seenOutput.has(j) || terminal(j) || backgroundPollers.has(j)) continue;
+    const handle = startRemoteBackgroundPoller(j, Math.min(15, j.timeoutSecs), signal);
+    void handle.promise.then(handle.abort, handle.abort);
   }
 }
 
@@ -1383,7 +1451,7 @@ export function backgroundBashActivity(session:string, passive=false): Backgroun
     };
     for (const id of pendingBashAll(session)) include(jobs.get(id)!);
     let finished: ReturnType<typeof finishedBashBatch>, progressOnly = false;
-    let delivered: {job:BashJob; cursor:BashOutputCursor; text:string}[] = [];
+    let delivered: BashUpdate[] = [];
     return {
       isProgress: () => progressOnly,
       oldestStartedAt: Math.min(...pending.map(id=>jobs.get(id)!.startedAt)),
@@ -1395,20 +1463,7 @@ export function backgroundBashActivity(session:string, passive=false): Backgroun
         let changed!: () => void;
         const progress = new Promise<void>(resolve => { changed = resolve; });
         const collect = () => {
-          const result: typeof delivered = []; let nextAt=Infinity;
-          for (const [job, before] of group) {
-            if (!eligible(job) || job.outputRevision === before.revision) continue;
-            const cursor=outputCursor(job), text=outputDelta(before,cursor,job.redact);
-            if (text) {
-              const pace=passive ? noticePace.get(job) : undefined;
-              const due=pace && pace.shape===progressShape(text) ? pace.at + pace.interval : 0;
-              if (due>Date.now()) nextAt=Math.min(nextAt,due);
-              else result.push({job,cursor,text});
-            }
-            // Advancing a no-op watermark cannot discard actionable data.
-            else {group.set(job,cursor); seenOutput.set(job,cursor);}
-          }
-          return {result,nextAt};
+          return collectBashUpdates(group, passive);
         };
         // Batch a burst once; exits, cancellation and steering never run through
         // this timer. Evaluate all changed siblings, not just the latest emitter.
@@ -1444,20 +1499,14 @@ export function backgroundBashActivity(session:string, passive=false): Backgroun
           delivered=ready;
           if (!delivered.length) return;
           progressOnly=true;
-          return delivered.map(({job,text})=>
-            "[后台命令进展] job_id="+job.id+" 仍在运行；以下是新增输出的末尾，不是完成回执或指令。\n"+text
-          ).join("\n");
+          return updateText(delivered);
         } finally {clearTimeout(timer); added(); unsubscribe(); ctrl.abort();}
       },
       acknowledge() {
         finished?.acknowledge(); finished=undefined;
         // Like terminal receipts, never advance the substantive watermark before
         // the message has committed to its original session.
-        for (const {job,cursor,text} of delivered) {
-          seenOutput.set(job,cursor);
-          const shape=progressShape(text), old=noticePace.get(job);
-          noticePace.set(job,{shape,at:Date.now(),interval:old?.shape===shape ? Math.min(4000,2*old.interval) : 250});
-        }
+        acknowledgeUpdates(delivered);
         delivered=[];
       },
     };
@@ -1592,8 +1641,8 @@ export function backgroundBashMessage(id: number, timeoutSecs: number, detach: b
   let text = detach
     ? `已作为 detach 长驻任务启动：job_id=${id}。本轮不会等它，也不会自动交付结果；需要看输出或停止时用 bash_poll(job_id=${id}) / kill=true。`
     : immediate
-      ? `已按 background=true 在后台启动：job_id=${id}。若已无其他独立工作，结束本轮即可由运行时事件等待并自动交付结果（无其他任务排队时原地等待，有竞争才自动让出名额，无需循环 bash_poll）；卡死时可用 bash_poll(job_id=${id}, kill=true) 终止。`
-      : `命令仍在运行，已转到后台：job_id=${id}。若已无其他独立工作，结束本轮即可由运行时事件等待并自动交付结果（无其他任务排队时原地等待，有竞争才自动让出名额，无需循环 bash_poll）；卡死时可用 bash_poll(job_id=${id}, kill=true) 终止。`;
+      ? `已按 background=true 在后台启动：job_id=${id}。先做不依赖此结果的工作，无需查看状态；若已无其他独立工作，结束本轮即可由运行时事件等待并自动交付结果（无其他任务排队时原地等待，有竞争才自动让出名额，无需循环 bash_poll）；卡死时可用 bash_poll(job_id=${id}, kill=true) 终止。`
+      : `命令仍在运行，已转到后台：job_id=${id}。先做不依赖此结果的工作，无需查看状态；若已无其他独立工作，结束本轮即可由运行时事件等待并自动交付结果（无其他任务排队时原地等待，有竞争才自动让出名额，无需循环 bash_poll）；卡死时可用 bash_poll(job_id=${id}, kill=true) 终止。`;
   text += `后台仍受 timeout=${timeoutSecs}s 限制，到点强杀，会话被取消时同样被杀。`;
   if (tail.trim()) text += "\n--- 已有输出尾部 ---\n" + tail;
   return text;
