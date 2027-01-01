@@ -28,7 +28,9 @@ export function logPreview(raw: string, path: string, exit: number, arm: Arm) {
   for (const [i, line] of lines.entries()) {
     const match = diagnostic.exec(line);
     const at = match?.index ?? 0;
-    const sample = edge(line.slice(0, at), 120, true) + edge(line.slice(at), 340);
+    const after = line.slice(at);
+    const sample = edge(line.slice(0, at), 120, true) + (Buffer.byteLength(after) <= 480
+      ? after : edge(after, 320) + " […] " + edge(after, 152, true));
     const key = sample.replace(/\b[a-fA-F0-9]{6,}\b|[0-9]+/g, "#");
     const hit = shapes.get(key);
     if (hit) { hit.count++; continue; }
@@ -37,8 +39,10 @@ export function logPreview(raw: string, path: string, exit: number, arm: Arm) {
   }
   const ranked = [...shapes.values()].filter(x=>x.diagnostic || x.count === 1);
   if (!ranked.some(x=>x.diagnostic) && (lines.length < 100 || ranked.length > 6)) return;
-  const hits = ranked.sort((a,b)=>Number(b.diagnostic)-Number(a.diagnostic) || a.count-b.count)
-    .slice(0,6).sort((a,b)=>a.line-b.line).map(x=>"L"+x.line+" "+x.sample);
+  // Bound by bytes, not a fixed line count. Do not drop distinct diagnostics
+  // to make the new preview fit: use the normal archive view on overflow.
+  const hits = ranked.map(x=>"L"+x.line+" "+x.sample);
+  if (Buffer.byteLength(hits.join("\n")) > 3800) return;
   const preview = ["[Partial log, selected lines]", ...hits, "[Head]", edge(raw,1600),
     "[Tail]", edge(raw,1800,true), "[exit=" + exit + " / " + lines.length + " lines / read " + path + " for exact output]"].join("\n");
   if (Buffer.byteLength(preview) <= 8192) return preview;

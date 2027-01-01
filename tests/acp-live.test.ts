@@ -99,3 +99,12 @@ test("host derives previews only after archive write and redaction", async () =>
     else process.env.VEGA_ACP_EXPERIMENT=previous;
   }
 });
+
+test("short diagnostics share a byte budget and long lines keep end identifiers", () => {
+  const middle = [..."abcdefghijklmnop"].map(letter => "error: module " + letter).join("\n");
+  const padding = "progress\n".repeat(4000);
+  const log = padding + middle + "\nbundle " + "x".repeat(900) + " final-reference\n" + padding;
+  const sample=logPreview(log,path,1,"C")!;
+  assert.ok(sample.includes("module p") && sample.includes("final-reference"));
+  assert.ok(Buffer.byteLength(sample)<=8192);
+});
