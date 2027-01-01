@@ -17,7 +17,7 @@ function enableC(t:import("node:test").TestContext) {
 
 test("experimental switches leave default and unknown values on the stock path",t=>{
   enableC(t);
-  for (const [arm,active,fused] of [["C",true,true],["B",true,false],["1",true,false],["A",false,false],
+  for (const [arm,active,fused] of [["D",true,true],["C",true,true],["B",true,false],["1",true,false],["A",false,false],
       ["true",false,false],["",false,false]] as const) {
     process.env.VEGA_MATTER_COROUTINES=arm;
     assert.equal(matterExperiment(),active);

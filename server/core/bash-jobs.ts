@@ -5,7 +5,7 @@ import type { BackgroundResult } from "./background-result";
 // Offset legacy early returns and reconnect retries, never the initial
 // request, terminal event or a long poll that really waited for work.
 export function staggerProbe(id: number, base: number) {
-  if (!["1","B","C"].includes(process.env.VEGA_MATTER_COROUTINES ?? "")) return base;
+  if (!["1","B","C","D"].includes(process.env.VEGA_MATTER_COROUTINES ?? "")) return base;
   const phase = (Math.imul(id, 2654435761) >>> 0) / 4294967296;
   return base + Math.floor(phase * Math.min(250,base / 2));
 }

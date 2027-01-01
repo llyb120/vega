@@ -1,3 +1,4 @@
+import { AdaptiveQueue, phaseFor, RESUME_MS, type Phase } from "./matter-adaptive";
 import { FusionWaves, projectDeltas, READ_WAVE_MS } from "./matter-fusion";
 import { createHash } from "node:crypto";
 import type { Model } from "./config";
@@ -5,7 +6,8 @@ import type { Task } from "./employee";
 import type { Providers, Tool } from "./provider";
 import type { Call, Message, Session } from "./store";
 
-export const fusedMatter = () => process.env.VEGA_MATTER_COROUTINES === "C";
+const adaptiveMatter = () => process.env.VEGA_MATTER_COROUTINES === "D";
+export const fusedMatter = () => adaptiveMatter() || process.env.VEGA_MATTER_COROUTINES === "C";
 export const matterExperiment = () => fusedMatter() || ["1","B"].includes(process.env.VEGA_MATTER_COROUTINES ?? "");
 
 type Binding = {
@@ -39,10 +41,11 @@ export type MatterTurn = {
   solo: (repair?:string) => Promise<Message>;
 };
 type Pending = MatterTurn & {
+  phase?: Phase; bytes: number;
   urgent: boolean; extended?: boolean; view: string; signature: string; deadline: number; settled: boolean;
   resolve: (reply: Message) => void; reject: (error: unknown) => void;
 };
-type Lane = { pending: Pending[]; active: boolean; timer?: NodeJS.Timeout };
+type Lane = { adaptive?: AdaptiveQueue<Pending>; pending: Pending[]; active: boolean; timer?: NodeJS.Timeout };
 const independent = "matter_separate";
 // Mixed model output never authorizes an arbitrary shell, write, approval, DM,
 // credential or external service call. Those use the original isolated turn.
@@ -151,45 +154,64 @@ function route(reply: Message, group: Pending[], tags: string[]) {
     {role:"assistant",calls,model:group[i].model.selection,finishReason:"tool_calls"});
 }
 
-/** One active decision per private source. Event coalescing has a fixed deadline,
+function contextLimit(first: Pending) {
+  return Math.min(128_000, first.model.contextWindow - first.model.maxOutputTokens -
+    Buffer.byteLength(first.system) - Buffer.byteLength(JSON.stringify(first.tools)) - 4096);
+}
+
+/** B/C serialize each source. D reserves the affected matters instead.
+ * Event coalescing has a fixed deadline,
  * not a sliding debounce. The scheduler holds no workspace or tool permits. */
 export class MatterTurns {
   private lanes = new Map<string,Lane>();
   private readonly waves = new FusionWaves();
+  private readonly shortWaves = new FusionWaves(RESUME_MS);
+  private readonly privateRuns = new WeakMap<AbortSignal,string>();
   constructor(private provider: Pick<Providers,"chat">, private windowMs = 120) {}
 
   ask(t: MatterTurn): Promise<Message> {
     t.signal.throwIfAborted();
     const {owner,employee,dialog,seq} = t.binding;
     const key = digest([owner,employee,dialog,seq]);
-    const fused = fusedMatter();
+    const fused = fusedMatter(), adaptive = adaptiveMatter();
     const urgent = t.rows.at(-1)?.error || t.rows.at(-1)?.runtime==="steer";
-    const wave = fused ? this.waves.arrive(t.signal,t.binding.session,t.binding.revision,!!urgent) : undefined;
+    const wave = fused ? (adaptive ? this.shortWaves : this.waves).arrive(t.signal,t.binding.session,t.binding.revision,!!urgent) : undefined;
     const view = t.model.api === "openai-completions" && !t.model.localAuth &&
       t.tools.some(x=>sharedTools.has(x.name)) && !t.tools.some(x=>x.parameters.properties?._matter)
       ? viewOf(t.rows) : undefined;
-    if (!view || !t.rows.some(m=>m.role==="user" && m.text?.includes(t.binding.goal)) ||
-        Buffer.byteLength(view)+Buffer.byteLength(JSON.stringify(t.binding.goal)) > 48_000) return t.solo();
-    const signature = digest([t.model,t.system,t.scene,t.tools]);
-    let lane = this.lanes.get(key);
-    if (!lane) this.lanes.set(key,lane={pending:[],active:false});
+    const bytes = view ? Buffer.byteLength(view)+Buffer.byteLength(JSON.stringify(t.binding.goal)) : Infinity;
+    const shareable = !!view && bytes <= 48_000 &&
+      t.rows.some(m=>m.role==="user" && m.text?.includes(t.binding.goal));
+    if (!shareable && !adaptive) return t.solo();
+    const phase = adaptive ? (!shareable || urgent || this.privateRuns.get(t.signal) === t.binding.revision
+      ? "private" : phaseFor(t.rows,t.binding.goal,bytes)) : undefined;
+    const signature = phase === "private" ? "" : digest([t.model,t.system,t.scene,t.tools]);
+    const lane: Lane = this.lanes.get(key) ?? {pending:[],active:false};
+    if (!this.lanes.has(key)) {
+      this.lanes.set(key,lane);
+      if (adaptive) lane.adaptive = new AdaptiveQueue(lane.pending,contextLimit,
+        group => this.decide(group,lane).catch(e=>group.forEach(p=>p.reject(e))),
+        () => { if (this.lanes.get(key) === lane) this.lanes.delete(key); });
+    }
     return new Promise((resolve,reject) => {
-      const abort = () => p.reject(t.signal.reason);
+      const abort = () => { p.reject(t.signal.reason); lane.adaptive?.arm(); };
       const settle = () => {
         if (p.settled) return false;
         p.settled = true;
         t.signal.removeEventListener("abort",abort);
         return true;
       };
-      const delay = urgent && fused ? 0 : wave ? READ_WAVE_MS : this.windowMs;
-      const p: Pending = {...t,urgent:!!urgent,view,signature,deadline: Date.now()+delay,settled:false,
+      const delay = phase === "private" ? 0 : phase === "resume" ? Math.min(this.windowMs,RESUME_MS) :
+        urgent && fused ? 0 : wave ? READ_WAVE_MS : this.windowMs;
+      const now = () => adaptive ? performance.now() : Date.now();
+      const p: Pending = {...t,urgent:!!urgent,phase,bytes,view:view??"",signature,deadline: now()+delay,settled:false,
         resolve:m=>{if (settle()) resolve(m)}, reject:e=>{if (settle()) reject(e)}};
       t.signal.addEventListener("abort",abort,{once:true});
       lane.pending.push(p);
       if (wave || (urgent && fused)) {
         const expedite=()=>{
           if (p.settled || !lane.pending.includes(p)) return;
-          p.deadline=Date.now();
+          p.deadline=now();
           clearTimeout(lane.timer);
           lane.timer=undefined;
           this.arm(key,lane);
@@ -202,6 +224,7 @@ export class MatterTurns {
   }
 
   private arm(key: string, lane: Lane) {
+    if (lane.adaptive) return lane.adaptive.arm();
     if (lane.active || lane.timer) return;
     lane.pending = lane.pending.filter(p=>!p.settled);
     const head = lane.pending[0];
@@ -211,15 +234,14 @@ export class MatterTurns {
       lane.active = true;
       const group: Pending[] = [];
       const first = lane.pending.find(p=>!p.settled);
-      const limit = first ? Math.min(128_000, first.model.contextWindow - first.model.maxOutputTokens -
-        Buffer.byteLength(first.system) - Buffer.byteLength(JSON.stringify(first.tools)) - 4096) : 0;
+      const limit = first ? contextLimit(first) : 0;
       let bytes = 0;
       lane.pending = lane.pending.filter(p=>{
         if (p.settled) return false;
         if (p.signature !== first?.signature || group.length >= 4 ||
             group.some(g=>g.binding.matter === p.binding.matter) ||
-            (group.length && bytes + Buffer.byteLength(p.view) + Buffer.byteLength(JSON.stringify(p.binding.goal)) > limit)) return true;
-        bytes += Buffer.byteLength(p.view) + Buffer.byteLength(JSON.stringify(p.binding.goal));
+            (group.length && bytes + p.bytes > limit)) return true;
+        bytes += p.bytes;
         group.push(p);
         return false;
       });
@@ -252,7 +274,9 @@ export class MatterTurns {
         const rows = fusedMatter() ? projectDeltas(baseRows,group.length) : baseRows;
         // Meter the physical request once at user/BOT scope. No per-task raw
         // journal, stream, cache continuation, or fabricated token apportionment.
-        const response = await this.provider.chat(first.model, first.system+"\n"+guide, rows,
+        const instructions = lane.adaptive ? guide+"\n本轮须逐项覆盖 "+tags.join("、")+
+          "。每项调用都带编号，提交前按上述清单核对，不能合办的项单独调用 matter_separate。" : guide;
+        const response = await this.provider.chat(first.model, first.system+"\n"+instructions, rows,
           routedTools(first.tools,tags), control.signal, undefined, "", undefined, true,
           {userId:owner,employee,scene:first.scene},first.scene);
         routed = route(response,group,tags);
@@ -261,13 +285,13 @@ export class MatterTurns {
           const expected=group.flatMap((p,i)=>!p.settled && routed[i]?.calls?.every(c=>
             ["read","polaris","workspace_probe"].includes(c.name))
             ? [{session:p.binding.session,revision:p.binding.revision,signal:p.signal}] : []);
-          this.waves.watch(expected);
+          (lane.adaptive ? this.shortWaves : this.waves).watch(expected);
           // One late result may already be queued behind this inference.
           // Give a freshly dispatched peer read one short chance to catch up.
           // Never renew an extension or wait for an unrelated source.
           const backlog=lane.pending.filter(p=>!p.settled);
           const peer=backlog[0];
-          if(expected.length && backlog.length===1 && !peer.urgent && !peer.extended &&
+          if(!lane.adaptive && expected.length && backlog.length===1 && !peer.urgent && !peer.extended &&
               peer.signature===first.signature && peer.deadline<=Date.now()){
             peer.extended=true;
             peer.deadline=Date.now()+Math.min(100,this.windowMs);
@@ -285,6 +309,18 @@ export class MatterTurns {
         else fallback.push(p);
       } catch(e) { p.reject(e); }
     }));
+    if (lane.adaptive && group.length > 1 && fallback.length) {
+      // Release the shared decision first. Each omitted item re-enters once,
+      // ahead of its own successors, with the same abort signal and guards.
+      const retry = group.filter(p => !p.settled && fallback.includes(p));
+      for (const p of retry) {
+        this.privateRuns.set(p.signal,p.binding.revision);
+        p.phase = "private";
+        p.deadline = performance.now();
+      }
+      lane.pending.unshift(...retry);
+      return;
+    }
     for (const p of fallback) {
       if (p.settled) continue;
       try {

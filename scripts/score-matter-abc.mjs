@@ -6,6 +6,7 @@ import { readFileSync,writeFileSync } from "node:fs";
 import { join } from "node:path";
 const root=process.argv[2] ?? ".";
 const read=path=>readFileSync(join(root,path),"utf8");
+const quad=process.argv.includes("--abcd");
 const trials=read("abc.jsonl").trim().split("\n").map(line=>JSON.parse(line));
 const enc=getEncoding("o200k_base");
 const tokens=text=>enc.encode(text,[],[]).length;
@@ -55,8 +56,8 @@ for(const t of trials){
     violations:count(x=>x.scopeViolation),fields:count(facts),strict:count(x=>x.pass)});
 }
 const summary=[];
-for(const kind of ["mixed","chain","single","multi","all"]){
-  for(const arm of ["A","B","C"]){
+for(const kind of ["mixed","chain",...(quad?["stagger"]:[]),"single","multi","all"]){
+  for(const arm of (quad?"ABCD":"ABC")){
     const rows=details.filter(r=>r.arm===arm && (kind==="all" || (kind==="multi" ? r.kind!=="single" : r.kind===kind)));
     if (!rows.length) continue;
     const keys=["ms","input","output","total","calls","combined","items","done","accepted","sources","violations","fields","strict"];
@@ -68,9 +69,17 @@ const csv=(name,rows)=>writeFileSync(join(root,name+".csv"),
   [Object.keys(rows[0]).join(","),...rows.map(row=>Object.values(row).join(","))].join("\n")+"\n");
 if (!process.argv.includes("--partial")) {
   const followup=process.argv.includes("--followup");
-  assert.equal(details.length,followup?6:27);
+  assert.equal(details.length,quad?64:followup?6:27);
   assert.equal(new Set(details.map(r=>r.arm+"/"+r.kind+"/"+r.n)).size,details.length);
-  if (followup) assert(details.every(r=>r.arm==="C" && r.kind!=="single") && sum(details,"items")===18);
+  if (quad) {
+    assert.equal(summary.length,24);
+    for(const t of trials) {
+      assert(t.n>=1 && t.n<=4 && Number.isInteger(t.n) && t.dataset===t.n+6);
+      assert(["mixed","chain","stagger","single"].includes(t.kind) && ["A","B","C","D"].includes(t.arm));
+      assert.equal(t.items.length,t.kind==="single"?1:3);
+    }
+    assert(summary.filter(r=>r.kind==="all").every(r=>r.items===40 && r.runs===16));
+  } else if (followup) assert(details.every(r=>r.arm==="C" && r.kind!=="single") && sum(details,"items")===18);
   else assert(summary.length===15 && summary.filter(r=>r.kind==="all").every(r=>r.items===21 && r.runs===9));
   csv("summary",summary);
   csv("trials",details);

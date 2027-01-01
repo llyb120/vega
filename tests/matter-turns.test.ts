@@ -308,3 +308,123 @@ test("C folds a late peer into a fresh read after an active model decision",asyn
   assert(x.calls && y.calls);
   assert.equal(decisions,2);
 });
+
+function useAdaptive(t:import("node:test").TestContext) {
+  const old=process.env.VEGA_MATTER_COROUTINES;
+  process.env.VEGA_MATTER_COROUTINES="D";
+  t.after(()=>{
+    if(old===undefined) delete process.env.VEGA_MATTER_COROUTINES;
+    else process.env.VEGA_MATTER_COROUTINES=old;
+  });
+}
+function resumed(x:string): MatterTurn {
+  const p=turn(x);
+  p.rows.push(answer({id:"r",name:"read",arguments:{path:x}}),
+    {role:"tool",name:"read",callId:"r",text:"ok"});
+  return p;
+}
+
+test("D combines small openers while a separate complex turn is blocked", {timeout:5000},async t=>{
+  useAdaptive(t);
+  const gate=gateFor<Message>(),started=gateFor<void>();
+  const pool=setup(async (_model,system)=>{
+    assert.match(system,/m1、m2/);
+    return answer(call("m1"),call("m2"));
+  });
+  const long=turn("x",{solo:async()=>{started.resolve();return gate.promise}});
+  long.rows.push({role:"user",text:"x".repeat(18000)});
+  const running=pool.ask(long);
+  await started.promise;
+  const result=await Promise.all([pool.ask(turn("a")),pool.ask(turn("b"))]);
+  assert(result.every(r=>r.calls?.length===1));
+  gate.resolve({role:"assistant",text:"long"});
+  assert.equal((await running).text,"long");
+});
+
+test("D separates initial and resumed views, dependency and multi-read histories", {timeout:5000},async t=>{
+  useAdaptive(t);
+  const pool=setup(async (_model,_system,rows)=>{
+    assert.equal(rows.length,3); // two views and one observation tail
+    assert.match(rows[2].text!,/events/);
+    return answer(call("m1"),call("m2"));
+  });
+  const dep=resumed("d"), multi=resumed("m");
+  dep.rows[1].calls![0].arguments._after=[1];
+  multi.rows.push({...multi.rows[2]});
+  const results=await Promise.all([turn("x"),resumed("a"),resumed("b"),dep,multi].map(p=>pool.ask(p)));
+  assert.deepEqual(results.map(x=>x.text ?? "join"),["x","join","join","d","m"]);
+});
+
+test("D enforces three simultaneous decisions and strict per-matter FIFO", {timeout:5000},async t=>{
+  useAdaptive(t);
+  const events:string[]=[], gates=Array.from({length:5},()=>gateFor<Message>());
+  const ready=gates.map(()=>gateFor<void>());
+  let active=0,peak=0;
+  const pool=setup(async()=>assert.fail("different model signatures"));
+  const jobs=["a","a","b","c","d"].map((x,i)=>pool.ask(turn(x,{system:String(i),solo:async()=>{
+    events.push(String(i));
+    peak=Math.max(peak,++active);
+    ready[i].resolve();
+    try {return await gates[i].promise} finally {active--}
+  }})));
+  const done=(i:number)=>gates[i].resolve({role:"assistant",text:String(i)});
+  await Promise.all([0,2,3].map(i=>ready[i].promise));
+  assert.deepEqual(events,["0","2","3"]);
+  done(2);
+  await ready[4].promise;
+  assert.equal(events.at(-1),"4");
+  done(0);
+  await ready[1].promise;
+  for(const i of [1,3,4]) done(i);
+  await Promise.all(jobs);
+  assert.equal(peak,3);
+  assert.equal(active,0);
+});
+
+test("D retries only omitted peers concurrently and keeps their signals private", {timeout:5000},async t=>{
+  useAdaptive(t);
+  let shared=0;
+  const pool=setup(async()=>{shared++;return answer(call("m1"))});
+  const gate=gateFor<Message>(),started=gateFor<void>();
+  const slow=turn("b",{solo:()=>{started.resolve();return gate.promise}});
+  const fast=turn("c");
+  const [a,b,c]=[turn("a"),slow,fast].map(p=>pool.ask(p));
+  await started.promise;
+  assert.equal((await a).calls?.length,1);
+  assert.equal((await c).text,"c");
+  gate.resolve({role:"assistant",text:"b"});
+  await b;
+  const later=await Promise.all([pool.ask(fast),pool.ask(turn("other"))]);
+  assert.deepEqual(later.map(p=>p.text),["c","other"]);
+  assert.equal(shared,1);
+});
+
+test("D cancellation and stale revisions drop queued turns, then free the source", {timeout:5000},async t=>{
+  useAdaptive(t);
+  const pool=setup(async()=>assert.fail("no sharing across signatures"));
+  const gate=gateFor<Message>();
+  const gates=[0,1,2].map(()=>gateFor<void>());
+  const jobs=gates.map((g,i)=>pool.ask(turn(String(i),{system:String(i),solo:()=>{g.resolve();return gate.promise}})));
+  await Promise.all(gates.map(g=>g.promise));
+  let current=true;
+  const denied=async()=>assert.fail("stale decision issued");
+  const ctrl=new AbortController();
+  const cancel=pool.ask(turn("cancel",{signal:ctrl.signal,solo:denied}));
+  const stale=pool.ask(turn("stale",{current:async()=>current,solo:denied}));
+  ctrl.abort();
+  current=false;
+  await assert.rejects(cancel,{name:"AbortError"});
+  const dropped=assert.rejects(stale,StaleMatterTurn);
+  gate.resolve({role:"assistant"});
+  await Promise.all([...jobs,dropped]);
+  assert.equal((await pool.ask(turn("new"))).text,"new");
+});
+
+test("D releases every reserved matter after a shared provider failure", {timeout:5000},async t=>{
+  useAdaptive(t);
+  const pool=setup(async()=>{throw new Error("provider error")});
+  const attempts=await Promise.allSettled(["a","b","c"].map(x=>pool.ask(turn(x))));
+  assert(attempts.every(x=>x.status==="rejected"));
+  const after=await pool.ask(turn("a"));
+  assert.equal(after.text,"a");
+});

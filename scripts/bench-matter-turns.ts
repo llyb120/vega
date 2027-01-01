@@ -1,4 +1,4 @@
-// Vega ABC. The offline fixture validates routing only. --luna uses the
+// Vega ABC or --abcd. The offline fixture validates routing only. --luna uses the
 // actual provider payloads and a private mailbox for remote subagent decisions.
 import { strict as assert } from "node:assert";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -21,6 +21,15 @@ process.env.DB_TYPE="sqlite";
 
 const luna = process.argv.includes("--luna");
 
+const quad = process.argv.includes("--abcd");
+const round = Number(process.argv.find(s => s.startsWith("--round="))?.slice(8) ?? 0);
+const chosen = process.argv.find(s=>s.startsWith("--case="))?.slice(7);
+const cases = ["mixed","chain","stagger","single"];
+if (quad) {
+  assert(Number.isInteger(round) && round >= 0 && round <= 4);
+  assert(!chosen || (round && cases.includes(chosen)));
+  assert(!process.argv.includes("--followup"));
+}
 const measured = luna;
 const spool = process.env.LUNA_DIR;
 let serial = 0, priming = false;
@@ -81,7 +90,7 @@ locked(model);
 
 type Job = {code:string; request:string; answer:string; files:Record<string,string>; delay?:number};
 function tasks(kind:string,n:number):Job[] {
-  const unit = 41+n*7+(kind==="chain"?23:kind==="single"?31:0);
+  const unit = 41+n*7+(kind==="chain"?23:kind==="single"?31:kind==="stagger"?41:0);
   // Exercise both a near miss and a genuinely slow operation.
   const slow = kind==="chain" ? 4200 : 300;
   const a={code:"X",request:"查 north.txt，汇总已签收件数，排除退回。格式为 北区=件数/批号。",
@@ -93,16 +102,17 @@ function tasks(kind:string,n:number):Job[] {
     files:{"stock.txt":"仓库 W"+n+"18 库存 "+(unit+16),"held.txt":"占用 23，历史累计占用 155"},answer:"仓库="+(unit-7)+"/W"+n+"18"};
   const d={code:"D",request:"查 current.txt，再读其中生效文件，忽略旧版本，格式为 版本=版本号/状态。",
     files:{"current.txt":"旧版 old.txt，生效文件 rel"+n+".txt",["rel"+n+".txt"]:"版本 R"+n+"61 状态 可用"},answer:"版本=R"+n+"61/可用"};
+  if (kind==="stagger") return [{...a,delay:4200},{...b,delay:1100},c];
   return kind==="single"?[b]:kind==="chain"?[a,c,d]:[a,b,c];
 }
 const now=()=>performance.now();
-async function run(arm:"A"|"B"|"C",kind:string,n:number) {
+async function run(arm:"A"|"B"|"C"|"D",kind:string,n:number) {
   process.env.VEGA_MATTER_COROUTINES=arm;
-  const jobs=tasks(kind,n);
+  const jobs=tasks(kind,quad && !priming ? n+6 : n);
   const dir=await mkdtemp(join(tmpdir(),"vega-abc-"));
   const store=await Store.open(":memory:");
   const catalog=new Catalog(store,new Subscriptions(store,""));
-  // Pin the exact request in both arms, with no directory refresh during timing.
+  // Pin the exact request in all arms, with no directory refresh during timing.
   catalog.resolve=async (_cfg,name)=>{assert.equal(name,selection);return structuredClone(model)};
   const engine=await Engine.create(store,catalog,new Chrome(store,new ChromeBridge(),""));
   engine.employee.closed=true;
@@ -147,6 +157,7 @@ async function run(arm:"A"|"B"|"C",kind:string,n:number) {
          (call.name==="read" && (!Object.hasOwn(job.files,basename(file)) ||
           resolve(dir,file)!==join(dir,basename(file)) || call.arguments.target==="client"))) {
         bad.add(tid);
+        trace.push({type:"rejected",item:job?.code,file:basename(file),at:Math.round(now()-start)});
         return {value:{error:"此项仅允许读取本项的测试文件和提交本项结论"},error:true};
       }
       if(call.name==="read") {
@@ -210,7 +221,7 @@ async function run(arm:"A"|"B"|"C",kind:string,n:number) {
       return {item:job.code,status:task.status,accepted,exact,sourceOk,scopeViolation:bad.has(t.id),pass,
         ...(measured?{ms:seen.get(t.id),expected:job.answer,actual:task.summary}:{})};
     }));
-    const evidence={arm,kind,n,items,decisions,combined};
+    const evidence={arm,kind,n,items,decisions,combined,...(quad?{dataset:n+6}:{})};
     if(priming) return;
     if(luna) {
       console.log(JSON.stringify({...evidence,mode:"luna",model:id,effort:"high",elapsed,trace}));
@@ -234,6 +245,21 @@ async function run(arm:"A"|"B"|"C",kind:string,n:number) {
 async function main(){
   const followup=process.argv.includes("--followup");
   if(luna) await ready();
+  if (quad) {
+    // Balance order and immediate predecessors for each workload.
+    const orders=["ABDC","BCAD","CDBA","DACB"];
+    for(let n=round||1;n<=(round||(luna?4:1));n++){
+      for(const [i,kind] of cases.entries()){
+        if(chosen && chosen!==kind) continue;
+        serial=n*1000+i*200;
+        for(const arm of orders[(n-1+i)%4]){
+          assert(arm==="A" || arm==="B" || arm==="C" || arm==="D");
+          await run(arm,kind,n);
+        }
+      }
+    }
+    return;
+  }
   const orders=["ABC","BCA","CAB"] as const;
   for(let n=1;n<=(luna?3:1);n++){
     for (const [i,kind] of ["mixed","chain","single"].entries()){

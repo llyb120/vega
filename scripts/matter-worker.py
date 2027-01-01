@@ -75,12 +75,18 @@ def transport(body):
 wire = root / ("wire" + worker)
 wire.mkdir(exist_ok=True)
 (root / ("ready" + worker)).write_text("1")
+# A claim file is immutable for the lifetime of a run. Avoid probing every
+# completed sequence again on each poll when a long round is nearly over.
+claimed = {f.name for f in (root / "claims").iterdir()}
 while not (root / "done").exists():
     for f in sorted((root / "requests").glob("*.json")):
+        if f.stem in claimed:
+            continue
         try:
             with (root / "claims" / f.stem).open("x") as h:
                 h.write(worker)
         except FileExistsError:
+            claimed.add(f.stem)
             continue
         (wire / f.stem).write_text(transport(json.loads(f.read_text())))
         packet(f.stem)
