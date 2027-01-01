@@ -97,6 +97,8 @@ import {
 } from "./employee-copy";
 import { Chrome } from "./chrome";
 import { Catalog } from "./catalog";
+import { gatherReads, WakeGroup } from "./matter-fusion";
+import { fusedMatter, MatterSlots, MatterTurns, matterBinding, matterExperiment, sameBinding, StaleMatterTurn } from "./matter-turns";
 import { Providers, ProviderError, outputBudget, type Emit, type Tool } from "./provider";
 import { PROTOCOL_REPAIR_HINT, PROTOCOL_BLOCKER, repairReplaysCall, protocolExecution, sameProtocolExecution, protocolRepeatAudienceMatches, sameProtocolGoal, PROTOCOL_REPAIR_BUDGET_KIND, type ProtocolExecution } from "./assistant-output-protocol";
 import { TokenBudgetGuard, isTokenBudgetTrippedError } from "./token-budget";
@@ -581,6 +583,8 @@ export class Engine {
     };
   }
   providers = new Providers();
+  private readonly matterTurns = new MatterTurns(this.providers);
+  private readonly matterSlots = new MatterSlots();
   readonly rawResponses:ProviderRawJournal;
   tokenBudget!: TokenBudgetGuard;
   readonly backgroundResults: ((session: string) => BackgroundResult | undefined)[] = [
@@ -4267,6 +4271,7 @@ export class Engine {
 
         // Steer that arrived during compact/prep: inject before the next model request.
         if (state.steer.length) continue;
+        let validMatterTurn: (()=>Promise<boolean>) | undefined;
         let reply: Message | undefined, offered = new Set<string>(), offeredCreate:Tool|undefined;
         const modelStarted = session.asyncCoordinator ? Date.now() : 0;
         const MAX_EMPTY_RETRIES = 2;
@@ -4381,24 +4386,53 @@ export class Engine {
             } : emit;
             if (lengthRecoveryEligible && !lengthRetryUsed)
               lengthAttempt = { rows: requestView, definitions, calibration: ctxCalibration };
-            reply = await this.providers.chat(
+            const turnSession = session;
+            const turnTools = tools;
+            const binding = matterExperiment() && coordinator && !phaseOpts && !attempt &&
+              !lengthRecovery && !protocolRetried && !protocolResume && !wrapUpTurn && !state.steer.length &&
+              !secrets.size && !redact.values.size && employeeProfile?.ownerId === session.ownerId
+              ? matterBinding(session,assigned) : undefined;
+            const solo = (feedback?:string) => this.providers.chat(
               model,
-              system,
+              binding ? system+"\n当前为单事项独立请求。只处理本项，工具参数按当前定义填写，勿带 _matter 或引用其他事项编号。"+(feedback??"") : system,
               requestView,
               definitions,
               control.signal,
               stream,
               key,
-              session.promptCacheKey || key,
+              turnSession.promptCacheKey || key,
               true,
-              usageScope(session,rawResponseScope&&redact.values.size<=256&&rawResponseScope.generation===historyGeneration?rawResponseScope:undefined,rawResponseScope&&redact.values.size<=256?[...redact.values]:undefined),
-              session.scene,
-              tools.context.historyOptions(),
+              usageScope(turnSession,rawResponseScope&&redact.values.size<=256&&rawResponseScope.generation===historyGeneration?rawResponseScope:undefined,rawResponseScope&&redact.values.size<=256?[...redact.values]:undefined),
+              turnSession.scene,
+              turnTools.context.historyOptions(),
               ctxCalibration,
               lengthRecovery ? lengthRecoveryHint : (protocolRetried || protocolResume) ? PROTOCOL_REPAIR_HINT :
                 repair?.hint ?? (reactionKey ? stickerTurnHint(reactionKey, soloAttempt) : undefined),
               protocolProjection ? (protocolGuard ? true : "isolate") : chatDsml && definitions.length ? "dsml" : false,
-            ).finally(() => { streamOpen = false; });
+            );
+            const checkMatter = async () => {
+              if (!binding) return true;
+              const live = await this.store.employeeTask(binding.task);
+              return live?.employee === binding.employee && !state.steer.length && !control.signal.aborted &&
+                sameBinding(binding,matterBinding(turnSession,live.task));
+            };
+            validMatterTurn = binding ? checkMatter : undefined;
+            if (binding) this.matterSlots.bind(session,binding);
+            try {
+              reply = binding ? await this.matterTurns.ask({
+                binding, model, system, rows:requestView, tools:definitions, signal:control.signal,
+                scene:turnSession.scene, solo, current:async()=>{
+                  return await checkMatter() && await turnTools.context.retirementUnchanged(historyGeneration);
+                },
+              }) : await solo();
+            } catch (e) {
+              if (e instanceof StaleMatterTurn && state.steer.length) {
+                cachedAssigned=undefined;
+                this.providers.resetCheckpoints(key);
+                continue modelTurn;
+              }
+              throw e;
+            } finally { streamOpen = false; }
             if (protocolRetried || protocolResume) {
               this.providers.resetCheckpoints(key);
               control.signal.throwIfAborted();
@@ -4865,6 +4899,7 @@ export class Engine {
         // while the model request or output preparation is awaiting I/O.
         const savedReply = await this.store.transaction(async () => {
           if (!await tools!.context.retirementUnchanged(historyGeneration)) return;
+          if (validMatterTurn && !await validMatterTurn()) throw new StaleMatterTurn();
           // Task status may change while the reply streams. Recheck only a proposed
           // task-linked reaction; ordinary text/DM traffic gets no extra query.
           const current = reaction && dmReactionTaskId ? await this.store.employeeTask(dmReactionTaskId) : undefined;
@@ -5177,6 +5212,7 @@ export class Engine {
             control.signal.throwIfAborted();
           }
           const guardTaskHistory = async () => {
+            if (validMatterTurn && !await validMatterTurn()) throw new StaleMatterTurn();
             assert(await tools!.context.retirementUnchanged(historyGeneration), "任务上下文已清理，未执行待派发工具");
           };
           if (!await tools.context.retirementUnchanged(historyGeneration) && await refreshDm()) continue;
@@ -7047,6 +7083,12 @@ export class Engine {
     };
     // Scoped contention-aware event sleep: while idle, stay in memory with zero teardown/resume overhead;
     // yield the slot only when another runnable task actually contends for this employee's or global slots.
+    // Long background jobs should lend the employee slot even without a
+    // competing job at the moment we started waiting. Keep observing via
+    // the original durable TaskSuspension, never submit the tool twice.
+    const cold = allowSuspend && fusedMatter() && this.matterSlots?.forSession(session)
+      ? new WakeGroup(["background"],{mode:"until",at:startedAt+15_000},15_000) : undefined;
+    if (cold) void cold.ready.then(why=>{if(why==="timeout")wake()});
     const unsubContention = allowSuspend ? this.employee.onSlotContention(() => armGrace(), session.employeeId) : () => {};
     if (allowSuspend && this.employee.hasSlotContentionFor(session.employeeId)) armGrace();
     state.wakeBackground = wake;
@@ -7056,6 +7098,7 @@ export class Engine {
     try { current = await Promise.race([result, grace]); }
     finally {
       if (timer) clearTimeout(timer);
+      cold?.close();
       unsubContention();
       delete state.wakeBackground;
       control.signal.removeEventListener("abort", wake);
@@ -7326,7 +7369,8 @@ export class Engine {
         text: `${standalone.name} must be called alone; this batch was not executed`,
         error: true,
       } : denied(c));
-    const slotPool = coordinator?.toolSlots ?? new AbortableSlotQueue(8);
+    const sharedSlots = this.matterSlots?.forSession(tools.session);
+    const slotPool = sharedSlots ?? coordinator?.toolSlots ?? new AbortableSlotQueue(8);
     const acquire = () => slotPool.acquire(tools.signal);
     const release = () => slotPool.release();
     tools.batchCalls = calls;
@@ -7534,12 +7578,14 @@ export class Engine {
         // Finish all side effects in this turn. Coalesce fast sibling reads,
         // then yield just the unfinished read chains to the session event loop.
         await Promise.all(done.filter((_, i) => !movable[i]));
-        await Promise.race(done);
+        const gather = !!sharedSlots && fusedMatter() && movable.every(Boolean);
+        if (gather) await gatherReads(done,i=>!!output[i]?.error,readSignal);
+        else await Promise.race(done);
         if (!budgetTrippedError && !tools.signal.aborted && !output.some(o => o?.stop) &&
             calls.some((_, i) => movable[i] && !output[i])) {
           let timer: NodeJS.Timeout | undefined;
           try {
-            await Promise.race([all, new Promise<void>(resolve => { timer = setTimeout(resolve, 250); })]);
+            if (!gather) await Promise.race([all, new Promise<void>(resolve => { timer = setTimeout(resolve, sharedSlots ? 120 : 250); })]);
           } finally { clearTimeout(timer); }
           if (!budgetTrippedError && !tools.signal.aborted) {
             const snapshot = output.slice();

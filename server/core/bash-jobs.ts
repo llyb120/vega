@@ -2,6 +2,14 @@
 import { randomBytes } from "node:crypto";
 import type { BackgroundResult } from "./background-result";
 
+// Offset legacy early returns and reconnect retries, never the initial
+// request, terminal event or a long poll that really waited for work.
+export function staggerProbe(id: number, base: number) {
+  if (!["1","B","C","D"].includes(process.env.VEGA_MATTER_COROUTINES ?? "")) return base;
+  const phase = (Math.imul(id, 2654435761) >>> 0) / 4294967296;
+  return base + Math.floor(phase * Math.min(250,base / 2));
+}
+
 export const BASH_YIELD_SECS = 15;
 export const bashYieldSecs = (session: { asyncCoordinator?: boolean; frozenBashYieldSecs?: number }) =>
   session.asyncCoordinator ? session.frozenBashYieldSecs ?? BASH_YIELD_SECS : BASH_YIELD_SECS;
@@ -986,7 +994,7 @@ function startRemoteBackgroundPoller(
             const nativeWake=result.cursorWatched===true && cursor!==undefined && result.outputCursor!==undefined &&
               result.outputCursor>cursor && result.output!=null && elapsed>=200;
             if (!nativeWake && elapsed < Math.min(1000, requested * 1000)) {
-              const pause = Math.min(earlyRunningMs - elapsed, job.deadline - Date.now());
+              const pause = Math.min(staggerProbe(job.id,earlyRunningMs) - elapsed, job.deadline - Date.now());
               if (pause > 0) await sleepAbortable(job, pause, ctrl.signal, allInterrupted);
               earlyRunningMs = Math.min(1000, earlyRunningMs * 2);
               idleWaitSecs = waitSecs;
@@ -1007,7 +1015,7 @@ function startRemoteBackgroundPoller(
               expireJob(job);
               return;
             }
-            await sleepAbortable(job, Math.min(backoffMs, 5000, leftMs), ctrl.signal, allInterrupted);
+            await sleepAbortable(job, Math.min(staggerProbe(job.id,backoffMs), 5250, leftMs), ctrl.signal, allInterrupted);
             backoffMs = Math.min(backoffMs * 2, 5000);
           }
         }
