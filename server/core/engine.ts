@@ -1,3 +1,4 @@
+import { DM_DIRECTORY_PREFIX, DM_DIRECTORY_END } from "./dm-task-directory";
 import { dmRecovery, DmRetryBlocked, repetitionNotice } from "./dm-repetition";
 import {OBSERVER,quietObservation} from "./rsi-observation";
 import {rsiScopeTurn} from "./rsi-scope";
@@ -2451,7 +2452,7 @@ export class Engine {
         ? Math.min(model.contextWindow, resolveChatContextBudget(tools.config))
         : model.contextWindow,
       promptView = precomputed?.promptView ?? (await ctx.promptView()),
-      runtime = precomputed?.runtime ?? (await this.providers.dynamicPromptPersisted(this.store, ctx.dynamicKey, promptView, dynamic, "", tools.catalogForView(promptView), precomputed?.sections, undefined, undefined, precomputed?.adaptiveOpening)),
+      runtime = precomputed?.runtime ?? (await this.providers.dynamicPromptPersisted(this.store, ctx.dynamicKey, promptView, dynamic, "", tools.catalogForView(promptView), precomputed?.sections, undefined, undefined, precomputed?.adaptiveOpening, undefined, undefined, !!dmActorId(tools.session))),
       baseTokens = precomputed?.baseTokens ?? (estimate(system) + this.estimateDefs(await tools.definitions(model))),
       modelKey = precomputed?.modelKey ?? this.modelAccountingKey(model);
     await ctx.configure(
@@ -3805,9 +3806,9 @@ export class Engine {
                   .map(modelTaskSummary)
               : [];
             const listed = new Set([...activeTasks, ...recentDone].map(t => t.id));
-            const taskDigest = employeeState ? "\n[当前任务索引] " + JSON.stringify({
+            const taskDigest = employeeState ? DM_DIRECTORY_PREFIX + JSON.stringify({
               active: activeTasks, recentDone, other: digestTasks.slice(-30).filter(t => !listed.has(t.id)).map(modelTaskSummary),
-            }) + "\n不要对 done 任务使用 resume；追问结果优先 employee_task_inspect，仅当确属同一任务的后续延伸时才用 parentTaskId 建链，独立新需求或原任务已删除后请省略 parentTaskId 直接新建独立任务。\n" + scheduleDigest(scopedTasks.filter(t => !t.rsi).map(t=>sharedDm?{...t,scheduleStats:historyScheduleStats(t.scheduleStats)}:t)) : "";
+            }) + DM_DIRECTORY_END + scheduleDigest(scopedTasks.filter(t => !t.rsi).map(t=>sharedDm?{...t,scheduleStats:historyScheduleStats(t.scheduleStats)}:t)) : "";
             let recentDeliveredDone: Task | undefined;
             let recentDeliveryId: string | undefined;
             const degradedByDeleted = latestChat?.group?.dispatch?.degradedFrom === "deleted";
@@ -4011,7 +4012,7 @@ export class Engine {
                 ? await rsiProgress(this.store,worker.employeeId,session.ownerId,focusedTask) : undefined;
             const taskContext = focusedTaskId
               ? `\n${focusLabel} ${JSON.stringify(focusedTask ? { ...modelTaskSummary(focusedTask), rsiActivity, ...(singleRef?.intent ? { intent: singleRef.intent } : {}), ...(focusedTask.status === "done" ? { chainable: focusedChainable } : {}) } : { id: focusedTaskId, status: "unavailable" })}\n${focusedChainNodes.length > 1 ? `[所在任务链节点] ${JSON.stringify(focusedChainNodes)}\n` : ""}${focusedTask?.status === "done" && focusedChainable ? `[近期已完成任务（只读冻结，后续需求请用 parentTaskId 建链）] ${JSON.stringify([modelTaskSummary(focusedTask)])}\n` : ""}当前${focusKind}已唯一指明该任务：默认以它为本次回复和任务操作的对象，不要先根据上下文搜索或处理其他任务；仅当本次消息明确要求其他任务或多个任务时才处理这些任务。先判断用户是在询问/追问已有结果、补充、接续还是停止；纯粹询问状态或追问已有结果时直接作答（细节不足先用 employee_task_inspect 只读查证），不自动新建任务。${focusedGuidance} ${missingFocusedGuidance}需要详情优先用 employee_task_inspect，需要其他任务列表用 employee_status 查询。\n` + hotDeliveryContext
-              : multiRefTasks + matchedTasks + hotDeliveryContext + taskDigest + (!session.groupId && latestChat?.quote ? "\n[引用消息未唯一关联任务] 只能根据本次消息和上下文寻找；多个候选仍无法确定时先向用户澄清。\n" : "");
+              : (dmActor ? taskDigest + multiRefTasks + matchedTasks + hotDeliveryContext : multiRefTasks + matchedTasks + hotDeliveryContext + taskDigest) + (!session.groupId && latestChat?.quote ? "\n[引用消息未唯一关联任务] 只能根据本次消息和上下文寻找；多个候选仍无法确定时先向用户澄清。\n" : "");
             const supplement = session.localAgent && session.clientId ? this.localAgents.active(session.ownerId, session.clientId)?.supplement : "";
             const executionNodes = formatExecutionNodesPrompt(session, this.localAgents, { guest: Boolean(await tools.guestRequest()) });
             const nativePlacement = latestChat?.chatClientId && !groupId
@@ -4193,7 +4194,7 @@ export class Engine {
             const current=start<0?[]:prepared.slice(start);
             return [...current,{role:"user" as const,text:tools!.observationData}];
           }
-          const rows = await this.providers.dynamicPromptPersisted(this.store, dynamicKey, prepared, dynamic, combinedNotice, tools!.catalogForView(prepared), sections, employeeProfile ? { frozen: session!.frozenPrinciples!, current: effectivePrinciples } : undefined, dispatchPolicy, adaptiveOpening, extraAdaptive, extraAlignment);
+          const rows = await this.providers.dynamicPromptPersisted(this.store, dynamicKey, prepared, dynamic, combinedNotice, tools!.catalogForView(prepared), sections, employeeProfile ? { frozen: session!.frozenPrinciples!, current: effectivePrinciples } : undefined, dispatchPolicy, adaptiveOpening, extraAdaptive, extraAlignment, !!dmActor);
           if (extraNotice || extraAdaptive || extraAlignment) phaseNoticeSent = true;
           if (session!.employeeId) for (const row of rows) {
             if (row.runtime !== "dynamic") continue;

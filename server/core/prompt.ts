@@ -1,3 +1,4 @@
+import { dmDirectoryProjection } from "./dm-task-directory";
 import {
   skillMetadata,
   materializeSkill,
@@ -392,6 +393,7 @@ export function attachDynamic(
   adaptiveOpening = "",
   adaptiveHint = "",
   alignmentGuidance?: { text: string; reusable: boolean },
+  privateDirectory = false,
 ): Message[] {
   const { anchors, boundary, anchor, isToolBoundary } = dynamicBoundaryAnchor(messages);
   const live = new Set(anchors.length ? anchors : ["empty"]);
@@ -542,8 +544,13 @@ export function attachDynamic(
   }
   if (!snapshots.size) return messages;
   // Keep section boundaries in the persisted snapshot, not as extra user turns on the wire.
+  const directory = privateDirectory ? dmDirectoryProjection() : undefined;
   const materialize = (key: string) => {
-    const rows = snapshots.get(key) || [];
+    const saved = snapshots.get(key) || [];
+    // Only the primary host snapshot can contain an ambient directory.
+    // Keep appended notices, principles, skills and memories byte-for-byte.
+    const primaryHost = directory && saved.find(m => m.runtime === "dynamic" && !m.name);
+    const rows = primaryHost ? saved.map(m => m === primaryHost ? directory!(m) : m) : saved;
     if (!rows.some(part)) return rows;
     const sections = rows.filter(part).map(m => m.text);
     const rest = rows.filter(m => !part(m));
