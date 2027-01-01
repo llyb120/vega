@@ -1,0 +1,101 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Store, type Message } from "../server/core/store";
+import { Context } from "../server/core/context";
+import { liveArm, logPreview, shrinkLogs } from "../server/core/acp-live";
+import { governToolText } from "../server/core/history";
+
+const path = "archive/test.txt";
+const raw = "HTTP 503 retry\n".repeat(2000) + "错误 TS2322 service.ts:96\n" + "HTTP 503 retry\n".repeat(2000);
+const preview = logPreview(raw, path, 0, "B")!;
+const text = governToolText(raw, 32768, path);
+function rows(suffix = "", read = false): Message[] {
+  return [
+    {role:"assistant",seq:1,calls:[{id:"a",name:"bash",arguments:{}}]},
+    {role:"tool",seq:2,name:"bash",callId:"a",text,acpLog:{path,preview,exit:0}},
+    {role:"assistant",seq:3,calls:[{id:"b",name:"read",arguments:{path:read ? path : "other"}}]},
+    {role:"tool",seq:4,name:"read",callId:"b",text:suffix},
+    {role:"user",seq:5,text:"continue"},
+  ];
+}
+
+test("archive required, defaults to A, diagnostics survive retry storms", () => {
+  assert.equal(liveArm("invalid"), "A");
+  assert.equal(logPreview(raw,path,1,"A"),undefined);
+  assert.equal(logPreview(raw,"",1,"B"),undefined);
+  assert.equal(logPreview("small",path,1,"C"),undefined);
+  assert.ok(!text.includes("TS2322"));
+  assert.match(preview,/错误 TS2322 service.ts:96/);
+  assert.ok(Buffer.byteLength(preview)<8192 && !preview.includes("�"));
+  assert.ok(!shrinkLogs(rows(),"A").size);
+  const live=shrinkLogs(rows(),"B").get(2)!;
+  assert.ok(live.includes("older log") && live.includes("TS2322") && live.includes(path));
+});
+
+test("C accounts for the suffix and prior archive reads, and keeps a stable prefix", () => {
+  const costly = rows("x".repeat(20000));
+  assert.equal(shrinkLogs(costly,"C").get(2),preview);
+  assert.notEqual(shrinkLogs(costly,"B").get(2),preview);
+  assert.notEqual(shrinkLogs(rows("x".repeat(8500)),"C").get(2),preview);
+  assert.equal(shrinkLogs(rows("x".repeat(8500),true),"C").get(2),preview);
+  const initial=shrinkLogs(rows(),"C").get(2);
+  assert.equal(shrinkLogs([...rows(),{role:"user",seq:6,text:"x".repeat(40000)}],"C").get(2),initial);
+});
+
+test("no age-based shrink for open batches, recent units, failed or mixed calls", () => {
+  const batch=rows();
+  batch[0].calls!.push({id:"other",name:"read",arguments:{}});
+  const failed=rows();
+  failed[1].error=true;
+  for(const r of [rows().slice(0,-1),batch,failed,rows().filter(m=>m.seq!==4)])
+    assert.equal(shrinkLogs(r,"B").get(2),preview);
+});
+
+test("SQLite projection leaves the stored receipt and stable references intact", async () => {
+  const previous=process.env.VEGA_ACP_EXPERIMENT;
+  const store=await Store.open(":memory:");
+  try {
+    const session=await store.newSession(), ctx=await Context.open(store,session.id);
+    for(const row of rows()) await store.append(session.id,row);
+    process.env.VEGA_ACP_EXPERIMENT="B";
+    const projected=(await ctx.promptView())[1];
+    assert.match(projected.text!,/^\[m00002\].*partial log/is);
+    assert.match(projected.text!,/older log/);
+    assert.equal(projected.acpLog,undefined);
+    assert.equal((await store.messages(session.id))[1].text,text);
+    process.env.VEGA_ACP_EXPERIMENT="A";
+    assert.equal((await ctx.promptView())[1].text,"[m00002] "+text);
+  } finally {
+    if(previous===undefined) delete process.env.VEGA_ACP_EXPERIMENT;
+    else process.env.VEGA_ACP_EXPERIMENT=previous;
+    await store.close();
+  }
+});
+
+test("host derives previews only after archive write and redaction", async () => {
+  const { Engine } = await import("../server/core/engine");
+  const { Redactor } = await import("../server/core/util");
+  const previous=process.env.VEGA_ACP_EXPERIMENT;
+  const redactor=new Redactor();
+  redactor.add("sample-sensitive-content");
+  let saved="";
+  const host={store:{files:{write:async (_session:unknown,_name:string,body:string)=>{
+    saved=body;
+    return path;
+  }}}};
+  const run=(value:object)=> (Engine.prototype as any).prepareOutcome.call(
+    host,"unit",{id:"one",name:"bash",arguments:{}},{value,text:raw+"sample-sensitive-content"},redactor,"test",{id:"unit"});
+  try {
+    process.env.VEGA_ACP_EXPERIMENT="C";
+    const entry=await run({exitCode:1});
+    assert.ok(saved.includes("TS2322") && !saved.includes("sample-sensitive-content"));
+    assert.ok(entry.acpLog.preview.includes("TS2322") && !entry.acpLog.preview.includes("sample-sensitive-content"));
+    for (const receipt of [{running:true},{exitCode:0,killed:true},{exitCode:0,truncated:true}])
+      assert.equal((await run(receipt)).acpLog,undefined);
+    process.env.VEGA_ACP_EXPERIMENT="A";
+    assert.equal((await run({exitCode:0})).acpLog,undefined);
+  } finally {
+    if(previous===undefined) delete process.env.VEGA_ACP_EXPERIMENT;
+    else process.env.VEGA_ACP_EXPERIMENT=previous;
+  }
+});

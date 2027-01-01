@@ -52,6 +52,7 @@ import { credentialValues } from "./credentials";
 import { createHash } from "node:crypto";
 import { MCP } from "./mcp";
 import { createMcpOAuthRuntime, McpOAuthManager } from "./mcp-oauth";
+import { liveArm, logPreview } from "./acp-live";
 import { archivedResult, compactPhaseResult, governToolText, refName, TOOL_OUTPUT_CONTEXT_MAX_BYTES, POLARIS_OUTPUT_MAX_BYTES } from "./history";
 import { polarisThinkingOffModel } from "./polaris";
 import { CHROME_TOOLS, STANDALONE_TOOLS, checkArgs, toInternal } from "./public-tools";
@@ -6819,6 +6820,7 @@ export class Engine {
     const raw = isPlainText ? redact.text(o.text!) : JSON.stringify(value);
     const maxBytes = call.name === "polaris" ? POLARIS_OUTPUT_MAX_BYTES : TOOL_OUTPUT_CONTEXT_MAX_BYTES;
     let text = raw;
+    let acpLog: Message["acpLog"];
     let planArchive: string | undefined;
     let reviewEvidence:ReviewEvidencePointer|undefined;
     if (Buffer.byteLength(raw) > maxBytes) {
@@ -6838,6 +6840,13 @@ export class Engine {
       if (o.codingAdvice?.status === "planned") planArchive = path;
       if (isPlainText) {
         text = governToolText(raw, maxBytes, path, warning);
+        if (!warning && (call.name === "bash" || call.name === "bash_poll") &&
+            !o.secret && !o.privateResultRef && !o.historicalRead && !o.asyncPending && !o.images?.length &&
+            !value?.running && !value?.killed && !value?.truncated && Number.isSafeInteger(value?.exitCode) &&
+            (!o.error || value.exitCode !== 0)) {
+          const preview = logPreview(raw, path, value.exitCode, liveArm());
+          if (preview) acpLog = {path, exit: value.exitCode, preview};
+        }
       } else {
         const compactedPhase = isPhaseName(call.name)
           ? compactPhaseResult(raw, path, maxBytes, warning)
@@ -6868,6 +6877,7 @@ export class Engine {
       ...(o.coverageRecorded ? { coverageRecorded: true } : {}),
       ...(o.diagnostics && { diagnostics: redact.value(o.diagnostics) }),
       ...(o.consultation ? { consultation: o.consultation } : {}),
+      ...(acpLog && {acpLog}),
       ...(reviewEvidence && {reviewEvidence}),
       ...(o.privateResultRef ? { privateResultRef: o.privateResultRef } : {}),
       ...(call.name === "read" && o.secret ? { skillReplayHash: createHash("sha256").update(o.secret).digest("hex") } : {}),

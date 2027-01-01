@@ -196,6 +196,8 @@ export type TaskInputProjection = {
 };
 
 export type Message = {
+  /** Optional model-only alternative for an already archived shell result. */
+  acpLog?: { path: string; exit: number; preview: string };
   /** Host-only markers for a DM sent from Vega and a tool's reviewable settings receipt. */
   webControl?: boolean;
   vegaControl?: import("./vega-control").ControlCard;
