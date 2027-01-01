@@ -29,7 +29,9 @@ export function logPreview(raw: string, path: string, exit: number, arm: Arm) {
     const match = diagnostic.exec(line);
     const at = match?.index ?? 0;
     const after = line.slice(at);
-    const sample = edge(line.slice(0, at), 120, true) + (Buffer.byteLength(after) <= 480
+    // Without a diagnostic anchor a middle cut may destroy the sole ID.
+    if (!match && Buffer.byteLength(line) > 2048) return;
+    const sample = edge(line.slice(0, at), 120, true) + (!match || Buffer.byteLength(after) <= 480
       ? after : edge(after, 320) + " […] " + edge(after, 152, true));
     const key = match ? sample : sample.replace(/\b[a-fA-F0-9]{6,}\b|[0-9]+/g, "#");
     const hit = shapes.get(key);

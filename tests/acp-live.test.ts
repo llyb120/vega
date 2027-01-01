@@ -114,3 +114,9 @@ test("counter normalization never merges distinct failure IDs", () => {
   const result=logPreview(padding+"error: ref aabbcc22\nerror: ref aabbcc33\n"+padding,path,1,"B")!;
   assert.ok(result.includes("aabbcc22") && result.includes("aabbcc33"));
 });
+
+test("unanchored rare lines retain middle values or use the baseline", () => {
+  const body="progress\n".repeat(6000)+"x".repeat(640)+" unique-id "+"y".repeat(640);
+  assert.ok(logPreview(body,path,0,"C")!.includes("unique-id"));
+  assert.equal(logPreview(body+"a".repeat(4000),path,0,"C"),undefined);
+});
