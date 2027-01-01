@@ -147,9 +147,10 @@ test("upgraded long private thread: authorized H3 POST to persisted response, re
  assert.equal(ambient.hostAcceptance.semantic,"not_performed");assert.equal(ambient.hostAcceptance.facts,undefined);
  const source=Object.values((await store.dynamicPrompts(dm.id))!.snapshots).flat().findLast(m=>m.text?.includes(proof.acceptance.digest));
  assert(source?.text?.startsWith(prefix),"the actual private routing directory is the first host block");
- assert(source.text.includes(proof.acceptance.facts[0].id),"the original host snapshot remains complete");
+ assert(source?.text?.includes(proof.acceptance.facts[0].id),"the original host snapshot remains complete");
  const frozen=await readDeliveryVersion(store,bot.id,(await employee.findTask(job.id))!,version);
- assert.deepEqual(frozen?.hostAcceptance?.facts,proof.acceptance.facts);
+ assert(frozen && "hostAcceptance" in frozen,"expected a version detail, not a download");
+ assert.deepEqual(frozen.hostAcceptance?.facts,proof.acceptance.facts);
  // Explicitly selected tasks retain their full scoped evidence.
  const focusPost=await post("/employees/"+bot.id+"/messages",{text:"只解释原核对结果。",clientMessageId:"directory-focused-proof",taskRefs:[{id:job.id,title:"原核对",status:"done"}]});
  assert.equal(focusPost.id,dm.id);
