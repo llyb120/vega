@@ -52,7 +52,7 @@ import { credentialValues } from "./credentials";
 import { createHash } from "node:crypto";
 import { MCP } from "./mcp";
 import { createMcpOAuthRuntime, McpOAuthManager } from "./mcp-oauth";
-import { liveArm, logPreview } from "./acp-live";
+import { liveArm, logPreview, testReport, reportPreview } from "./acp-live";
 import { archivedResult, compactPhaseResult, governToolText, refName, TOOL_OUTPUT_CONTEXT_MAX_BYTES, POLARIS_OUTPUT_MAX_BYTES } from "./history";
 import { polarisThinkingOffModel } from "./polaris";
 import { CHROME_TOOLS, STANDALONE_TOOLS, checkArgs, toInternal } from "./public-tools";
@@ -6823,6 +6823,10 @@ export class Engine {
     let acpLog: Message["acpLog"];
     let planArchive: string | undefined;
     let reviewEvidence:ReviewEvidencePointer|undefined;
+    const eligible = isPlainText && (call.name === "bash" || call.name === "bash_poll") &&
+      !o.secret && !o.privateResultRef && !o.historicalRead && !o.asyncPending && !o.images?.length &&
+      !value?.running && !value?.killed && !value?.truncated &&
+      Number.isSafeInteger(value?.exitCode) && (!o.error || value.exitCode !== 0);
     if (Buffer.byteLength(raw) > maxBytes) {
       // Provider IDs can embed long signatures; hash the filename, keeping the original ID in history.
       const ext = isPlainText ? ".txt" : ".json";
@@ -6840,10 +6844,7 @@ export class Engine {
       if (o.codingAdvice?.status === "planned") planArchive = path;
       if (isPlainText) {
         text = governToolText(raw, maxBytes, path, warning);
-        if (!warning && (call.name === "bash" || call.name === "bash_poll") &&
-            !o.secret && !o.privateResultRef && !o.historicalRead && !o.asyncPending && !o.images?.length &&
-            !value?.running && !value?.killed && !value?.truncated && Number.isSafeInteger(value?.exitCode) &&
-            (!o.error || value.exitCode !== 0)) {
+        if (!warning && eligible) {
           const preview = logPreview(raw, path, value.exitCode, liveArm());
           if (preview) acpLog = {path, exit: value.exitCode, preview};
         }
@@ -6856,6 +6857,17 @@ export class Engine {
       if(sessionObj.taskId&&!o.privateResultRef&&!o.historicalRead&&!o.secret&&!o.codingGate)
         reviewEvidence=await saveReviewEvidence(this.store,sessionObj,call,raw,text,value?.truncated===true||value?.previewTruncated===true||value?.inlineTruncated===true,
           (o.error===true||["bash","bash_poll"].includes(call.name)&&!value?.killed&&Number.isInteger(value?.exitCode)&&value.exitCode!==0)?"counterevidence":undefined);
+    } else if (eligible && !o.codingGate && !value.previewTruncated && !value.inlineTruncated) {
+      const body = testReport(raw, value.exitCode, liveArm());
+      if (body && reportPreview(body, "-", value.exitCode)) {
+        // Optional archive. A write failure must leave the receipt untouched.
+        try {
+          const name = "output-" + createHash("sha256").update(call.id).digest("hex") + ".txt";
+          const path = await this.store.files.write(session || await this.store.session(key), name, raw);
+          const preview = reportPreview(body, path, value.exitCode);
+          if (preview) acpLog = { path, exit: value.exitCode, preview };
+        } catch { /* Show original text. Never retry the command. */ }
+      }
     }
     return {
       role: "tool",

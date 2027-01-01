@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Store, type Message } from "../server/core/store";
 import { Context } from "../server/core/context";
-import { liveArm, logPreview, shrinkLogs } from "../server/core/acp-live";
+import { liveArm, logPreview, shrinkLogs, samplePassingRows, testReport, reportPreview } from "../server/core/acp-live";
 import { governToolText } from "../server/core/history";
 
 const path = "archive/test.txt";
@@ -155,4 +155,21 @@ test("C collapses only consecutive counters in successful logs and keeps their p
   const history = rows();
   history[1].acpLog!.preview = result;
   assert.equal(shrinkLogs(history,"C").get(2),result);
+});
+
+test("C samples only timed passes in a complete spec report", () => {
+  const report = [
+    ...Array.from({length: 8}, (_, n) => "✔ case " + n + " (1.2ms)"),
+    "warning: retry", "✖ failed assertion", "ℹ tests 9", "ℹ suites 0", "ℹ pass 8", "ℹ fail 1",
+    "ℹ cancelled 0", "ℹ skipped 0", "ℹ todo 0", "ℹ duration_ms 50", "expected 42, got 43",
+  ].join("\r\n");
+  const body = samplePassingRows(report, 1)!;
+  assert.ok(body.includes("case 0") && body.includes("case 7") && !body.includes("case 3"));
+  assert.ok(body.endsWith(report.slice(report.indexOf("warning:"))));
+  assert.equal(samplePassingRows(report, 0), undefined);
+  assert.equal(samplePassingRows(report.replace("pass 8","pass 7"), 1), undefined);
+  assert.equal(samplePassingRows(report.replace("skipped 0","skipped 1"), 1), undefined);
+  assert.equal(samplePassingRows(report.replace("✔ case 4","other"), 1), undefined);
+  assert.equal(testReport(report, 1, "C"), undefined);
+  assert.equal(reportPreview(body, "", 1), undefined);
 });

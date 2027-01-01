@@ -76,6 +76,48 @@ function counterPreview(lines: string[], path: string) {
   if (Buffer.byteLength(preview) <= 4096) return preview;
 }
 
+// Node's spec reporter emits one timed row per passing leaf. Keep failures,
+// uncategorized lines and the complete totals. The archive holds every name.
+export function testReport(raw: string, exit: number, arm: Arm) {
+  if (arm !== "C" || !Number.isSafeInteger(exit) || raw.length > 32768 ||
+      !raw.includes("ℹ tests ") || !raw.includes("✔ ")) return;
+  const size = Buffer.byteLength(raw);
+  if (size < 1536 || size > 32768) return;
+  const body = samplePassingRows(raw, exit);
+  return body && Buffer.byteLength(body) + 1024 <= size ? body : undefined;
+}
+
+export function samplePassingRows(raw: string, exit: number) {
+  const lines = raw.split("\n");
+  const summary = lines.findIndex(line => line.startsWith("ℹ tests "));
+  if (summary < 8) return;
+  const count = (i: number, label: string) => {
+    const line = lines[summary+i]?.replace(/\r$/, "");
+    const prefix = "ℹ " + label + " ";
+    if (!line?.startsWith(prefix)) return -1;
+    const n = Number(line.slice(prefix.length));
+    return Number.isSafeInteger(n) && n >= 0 && prefix+n === line ? n : -1;
+  };
+  const passed = count(2, "pass"), failed = count(3, "fail");
+  if (passed < 8 || failed < 0 || (failed === 0) !== (exit === 0) ||
+      count(0,"tests") !== passed + failed || count(1,"suites") !== 0 ||
+      count(4,"cancelled") !== 0 || count(5,"skipped") !== 0 || count(6,"todo") !== 0 ||
+      !lines[summary+7]?.startsWith("ℹ duration_ms ")) return;
+  const ids: number[] = [];
+  for (let i = 0; i < summary; i++)
+    if (/^✔ .+ \([0-9]+(?:\.[0-9]+)?ms\)\r?$/.test(lines[i])) ids.push(i);
+  if (ids.length !== passed) return;
+  const drop = new Set(ids.slice(1, -1));
+  return lines.filter((_, i) => !drop.has(i)).join("\n");
+}
+
+export function reportPreview(body: string, path: string, exit: number) {
+  if (!path) return;
+  const text = "[Partial test report, only passing rows omitted. Failure details retained.]\n" +
+    body + "\n[exit=" + exit + " / full list of passed tests: " + path + "]";
+  if (Buffer.byteLength(text) <= 8192) return text;
+}
+
 // Never treat a string printed by a command as its exit status.
 export function logPreview(raw: string, path: string, exit: number, arm: Arm) {
   if (arm === "A" || !path || !Number.isSafeInteger(exit) || Buffer.byteLength(raw) <= 32768) return;
@@ -165,7 +207,7 @@ export function shrinkLogs(rows: Message[], arm: Arm): Map<number, string> {
         m.role !== "tool" || m.acpLog?.exit !== 0 || !m.seq || !m.text || m.error || m.images?.length ||
         m.asyncPending || m.privateResultRef || m.historicalRead || m.reviewEvidence?.evidenceClass === "counterevidence" ||
         (m.name !== "bash" && m.name !== "bash_poll")) continue;
-    if (m.acpLog.preview.startsWith("[Partial log, consecutive counters]")) continue;
+    if (m.acpLog.preview.startsWith("[Partial log, consecutive counters]") || m.acpLog.preview.startsWith("[Partial test report,")) continue;
     const compact = m.acpLog.preview.split("\n[Head]\n", 1)[0] + "\n[… older log, exit=0, read " + m.acpLog.path + " …]\n" + edge(m.acpLog.preview, 640, true);
     const gain = Buffer.byteLength(m.acpLog.preview) - Buffer.byteLength(compact);
     if (gain >= 1024 && (arm === "B" || profitable(gain, bytes[end] - bytes[start+2], reads[end])))
