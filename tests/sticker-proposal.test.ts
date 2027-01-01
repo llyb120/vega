@@ -173,3 +173,20 @@ test("malformed, wrong-key, excessive (>3), empty, fenced, heading, list or long
   assert.equal(opaqueHasStickerText({ type: "reasoning", summary: [{ text: `贴纸 ${mark}` }] }), true);
   assert.equal(opaqueHasStickerText({ type: "thinking", thinking: "普通思考过程" }), false);
 });
+
+test("optional standalone sticker is a whole, unique, turn-scoped frame; a divider or forged marker never counts", () => {
+  const read = (parts: string[]) => {
+    const p = new StickerProjection(key, true);
+    const body = parts.map(chunk => p.push(chunk)).join("");
+    const {tail, kind} = p.finish();
+    return {text: body + tail, kind};
+  };
+  for (const suffix of ["","\n","\r\n","\r"]) {
+    const input=mark+suffix;
+    for (let i=0;i<=input.length;i++) assert.deepEqual(read([input.slice(0,i),input.slice(i)]),{text:"",kind:"cheer"});
+  }
+  for(const s of [`[[bubble:${key}]]`, `[[bubble:${key}]]\n${mark}`, mark+"\n"+mark, mark.slice(0,-1), "[[rx:ffffffffff:cheer]]", `[[rx:${key}:nope]]`]){
+    const r=read([...s]);assert.equal(r.kind,undefined,s);assert(!r.text.includes("[["),s);
+  }
+  assert.deepEqual(parse([mark]),["",undefined],"standalone is opt-in only; text required by default");
+});

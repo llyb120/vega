@@ -1,3 +1,4 @@
+import { projectChatSticker } from "../../shared/employee-stickers";
 import { resolveStepOutputIndex } from "../../shared/step-output.js";
 
 // Older sessions stored unmarked receipts as model inputs. Only recognize the full
@@ -91,7 +92,7 @@ export function groupTurns(messages) {
 export function employeeChatMessages(messages) {
   return messages.filter((message) => (message.role === "user" && !message.backgroundReceipt) || message.delivery || message.notice ||
     (message.role === "tool" && message.name === "vega_control" && !!message.vegaControl) ||
-    (message.role === "assistant" && !!(message.text?.trim() || message.images?.length)));
+    (message.role === "assistant" && !!(message.text?.trim() || message.images?.length || (!message.error && !message.group && projectChatSticker(message.sticker)))));
 }
 
 /** Single task a message belongs to (explicit topicTaskId, or its sole linked task). */

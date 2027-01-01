@@ -6,7 +6,7 @@ import ChatDeliveryGaps from "./ChatDeliveryGaps.vue";
 import { hostDeliveryIssues } from "./host-coverage-display.js";
 import { ordinaryDeliveryBody, deliveryMarkerHeading, modelDeliveryTail } from "../../shared/delivery-receipt-marker";
 import { finalChatNoticeBody } from "../../shared/chat-version-cards";
-import { availableChatStickerImage } from "../../shared/employee-stickers";
+import { availableChatStickerImage, chatStickerImage } from "../../shared/employee-stickers";
 import { stepOutputTitle } from "../../shared/step-output.js";
 import MessageText from "./MessageText.vue";
 import ReportReading from "./ReportReading.vue";
@@ -122,6 +122,11 @@ const sticker = computed(() => {
   const m = props.message;
   if (props.groupId || m.role !== "assistant" || m.error || !m.sticker) return;
   return availableChatStickerImage(m.sticker, failedStickerSources.value);
+});
+const stickerOnly = computed(() => {
+  const m = props.message;
+  return !props.groupId && m.role === "assistant" && !m.error && !m.text?.trim() && !m.displayText &&
+    !m.delivery && !m.progress && !m.files?.length && !m.images?.length && !m.tasks?.length && !m.preview && chatStickerImage(m.sticker);
 });
 function onStickerError(event) {
   const src = event.currentTarget?.getAttribute("src");
@@ -1015,7 +1020,7 @@ onBeforeUnmount(() => {
           <MessageText :text="segment" :archive-base="archiveBase" />
         </div>
       </template>
-      <div v-else class="chat-bubble" :class="{ failed: message.error, tinted: !!tint, 'has-topic': !!topicContext?.color && !message.error }" :style="bubbleStyle" :role="message.error ? 'alert' : undefined">
+      <div v-else-if="!stickerOnly" class="chat-bubble" :class="{ failed: message.error, tinted: !!tint, 'has-topic': !!topicContext?.color && !message.error }" :style="bubbleStyle" :role="message.error ? 'alert' : undefined">
         <button v-if="showTopicHeader" type="button" class="chat-topic-header" :class="{ 'chat-task-link': promotedTopicTask }" :data-task-id="promotedTopicTask ? topicContext.id : undefined" :disabled="taskLinkUnavailable(topicStatus)" :title="topicContext.title || topicTitle" :aria-label="(topicDeleted ? '任务已删除：' : topicStatus === 'unavailable' ? '任务状态待确认：' : (groupId ? '查看任务话题：' : '打开所属事项：')) + topicTitle" @click="openChatTaskReference(topicContext.id)">
           <i class="topic-dot" :style="{ background: topicContext.color }" aria-hidden="true"></i>
           <span class="chat-link-text">{{ topicTitle }}</span>
@@ -1137,6 +1142,7 @@ onBeforeUnmount(() => {
       </div>
       <img v-if="sticker && currentVersionVisible" :key="stickerIdentity + sticker.src" :data-sticker-message="stickerIdentity" class="chat-sticker" :src="sticker.src" :alt="sticker.alt" width="112" height="112"
         loading="lazy" decoding="async" @error="onStickerError" />
+      <span v-else-if="stickerOnly && currentVersionVisible" class="chat-sticker-label">{{ stickerOnly.alt }}</span>
       <StepOutput v-if="!hideStepOutput && stepOutput && !showStepLink" :output="stepOutput" :readonly="!!archiveRow" :archive-base="archiveBase" :employee-id="employeeId" :task-id="linkedTaskId" :group-id="groupId || linkedTask?.group?.groupId" :initially-open="!!loadedStep" />
       <p v-if="!hideStepOutput && stepError" class="chat-step-error" role="alert">{{ stepError }}</p>
       <div v-if="message.sendStatus" class="chat-send-status" :role="message.sendStatus === 'failed' ? 'alert' : 'status'">

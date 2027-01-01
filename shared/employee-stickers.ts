@@ -32,6 +32,9 @@ const reactions: Record<StickerKind, string> = {
   shy: "害羞", hug: "抱抱", comfort: "安慰", tired: "疲惫", goodbye: "再见", busy: "忙碌",
 };
 
+/** Plain text for the gesture when art is muted or throttled. */
+export const stickerGesture = (kind: StickerKind) => `（${reactions[kind]}）`;
+
 export function legacyStickerKind(kind: StickerKind): LegacyStickerKind {
   return STICKER_VARIANTS.includes(kind as StickerVariant) ? fallbackKinds[kind as StickerVariant] : kind as LegacyStickerKind;
 }

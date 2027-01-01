@@ -563,7 +563,8 @@ function dialogPreview(preview: Message["preview"]) {
 export function dialogRow(row: Readonly<Message>, origin = "", versionScope = "") {
   if (row.notice || row.backgroundReceipt || (row.role !== "user" && row.role !== "assistant")) return [];
   const text = row.displayText || row.text || "";
-  if (!text && !row.files?.length && !row.images?.length && !row.tasks?.length && !row.stepOutput && !row.preview) return [];
+  const sticker = row.role === "assistant" && !row.error && !row.group ? projectChatSticker(row.sticker) : undefined;
+  if (!text && !sticker && !row.files?.length && !row.images?.length && !row.tasks?.length && !row.stepOutput && !row.preview) return [];
   const output = typeof row.stepOutput === "object" ? row.stepOutput : undefined;
   const bubbleParts = row.role === "assistant" && Array.isArray(row.bubbleParts) &&
     row.bubbleParts.length >= 2 && row.bubbleParts.length <= 3 &&
@@ -585,7 +586,7 @@ export function dialogRow(row: Readonly<Message>, origin = "", versionScope = ""
     role: row.role, at: row.at, seq: row.seq, origin, text,
     ...(version?{versionScope,versionPeer:safePeer(version),versionPeers:row.chatVersionPeers?.map(safePeer)}:{}),
     delivery: row.delivery, error: row.error, preview: dialogPreview(row.preview),
-    sticker: projectChatSticker(row.sticker),
+    sticker,
     ...(bubbleParts ? { bubbleParts } : {}),
     legacyStep: row.stepOutput === true || undefined, stepNumber: output?.step, stepPreview: dialogPreview(output?.preview),
     archiveTaskId: row.tasks?.[0]?.id || row.topicTaskId || (row.taskRefs?.length === 1 ? row.taskRefs[0].id : undefined),

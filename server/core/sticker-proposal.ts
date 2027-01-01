@@ -5,8 +5,8 @@ import { STICKER_KINDS, type StickerKind } from "../../shared/employee-stickers"
 export function stickerTurnKey(session: string, actor: string, seq: number) {
   return createHash("sha256").update(JSON.stringify([session, actor, seq])).digest("hex").slice(0, 10);
 }
-export function stickerTurnHint(key: string) {
-  return `[仅限本轮普通私聊·可选分段与贴纸] 先正常回答：日常短闲聊若分两三句连发更像真人节奏，可在相邻两句之间另起独立一行写 [[bubble:${key}]]（最多分成三段，单句自然时不必拆；工作回复、技术排障、代码块、列表、长文说明或交付内容严禁拆段）。同时可像朋友一样按语境、性格和心情酌情附图；文字足够就不发，直接索要时也可选。选项：thanks致谢、cheer庆祝（包括真正完成的任务）、laugh共笑、cozy安心、hello问候、ok收到、think思索、surprise惊讶、confused疑惑、sorry轻松致歉、sweat尴尬冒汗、cry玩笑式委屈、angry对事气鼓鼓（绝不对用户）、proud小得意、shy害羞、hug抱抱、comfort温柔安慰、tired困倦、goodbye道别、busy忙碌。只选符合当前语境的动作，不假装情绪或已完成工作。要发贴纸就在整条回复最后另起一行写 [[rx:${key}:cheer]]（cheer换成所选英文类型），只写一个贴纸标记。不要为派单、进度、出错、纠正、严肃倾诉或讨论标记本身拆段或发贴纸。`;
+export function stickerTurnHint(key: string, standalone = false) {
+  return `[仅限本轮普通私聊·可选分段与贴纸] 先正常回答：日常短闲聊若分两三句连发更像真人节奏，可在相邻两句之间另起独立一行写 [[bubble:${key}]]（最多分成三段，单句自然时不必拆；工作回复、技术排障、代码块、列表、长文说明或交付内容严禁拆段）。同时可像朋友一样按语境、性格和心情酌情附图；文字足够就不发，直接索要时也可选。选项：thanks致谢、cheer庆祝（包括真正完成的任务）、laugh共笑、cozy安心、hello问候、ok收到、think思索、surprise惊讶、confused疑惑、sorry轻松致歉、sweat尴尬冒汗、cry玩笑式委屈、angry对事气鼓鼓（绝不对用户）、proud小得意、shy害羞、hug抱抱、comfort温柔安慰、tired困倦、goodbye道别、busy忙碌。只选符合当前语境的动作，不假装情绪或已完成工作。要发贴纸就在整条回复最后另起一行写 [[rx:${key}:cheer]]（cheer换成所选英文类型），只写一个贴纸标记。${standalone ? "本句是简短社交回应，一张贴纸已能完整表达时，可以只写这一行，不用凑文字。" : "必须保留回复正文，贴纸不能代替回答。"}不要为派单、进度、出错、纠正、严肃倾诉或讨论标记本身拆段或发贴纸。`;
 }
 
 const rxPrefix = "[[rx:";
@@ -65,7 +65,7 @@ export class StickerProjection {
   private cr = false;
   private body = false;
   private suppressedLine = false;
-  constructor(private readonly key?: string) {}
+  constructor(private readonly key?: string, private readonly standalone = false) {}
 
   private isBubbleProtected(): boolean {
     return Boolean(
@@ -211,7 +211,7 @@ export class StickerProjection {
     this.closeBracket = false;
     if (raw.startsWith(rxPrefix)) {
       const match = closed && this.anchored && this.rxFrames === 1 && completeRx.exec(raw);
-      if (match && match[1] === this.key && this.body) {
+      if (match && match[1] === this.key && (this.body || (this.standalone && !this.bubbleFrames))) {
         this.candidate = STICKER_KINDS.find(k => k === match[2]);
       }
       return "";
