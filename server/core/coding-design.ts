@@ -24,9 +24,11 @@ function field(v: unknown, label: string) {
   if (typeof v !== "string" || !v.trim()) throw new PlannerFormatError(label + "缺少有效文本");
   return v.trim();
 }
-const json = (answer: string) => JSON.parse(answer.trim().replace(/^\x60\x60\x60(?:json)?\s*/i,"").replace(/\s*\x60\x60\x60$/,""));
+// Reject legacy envelopes, including truncated and fenced responses. Do not
+// interpret their contents as prose or treat a pasted example as an answer.
+const structuredReply = (s: string) => /^(?:\{|\[\s*[{"\[\]]|`{3}(?:json\b|\s*[\[{]))/i.test(s.trim());
 export const PLAN_REQUEST = [
-  "只读建议，几句话即可。纯代码调研只说核查路径与证据。实施时优先指出可复用或直接修改的实现，给出关键边界和检验方式。",
+  "用自然语言给出只读建议，几句话即可。纯代码调研只说核查路径与证据。实施时优先指出可复用或直接修改的实现，给出关键边界和检验方式。",
   "原样保留用户指定的条件和例外，用一个反例核对建议。建议不能改变要求。不确定就指出缺口，不补造规则。",
   "确实无法规划时以「待探查」开头，合并说明缺什么、去哪找。新建项目不要求已有仓库。",
   "仅按用户明确要求单列命令验收、浏览器验收或提交验收，加冒号和内容。历史提交限用户指定的完整 SHA。",
@@ -42,42 +44,32 @@ export function plannerAdvice(raw: string, revision: number, coding: boolean, pi
   }
   if (/^(?:采用上份方案|无法(?:规划|制定|提供)|拒绝|\[BLOCKED\])/i.test(title) ||
       coding && /^调研方案/.test(title)) throw new PlannerFormatError("尚无可用于当前任务的建议");
-  // Existing adviser threads may still send the previous wire protocol.
-  const legacy = /^(?:\{|\x60{3}json)/i.test(body) ? parsePlannerOutput(body,revision) : undefined;
-  if (legacy?.kind === "needs_recon") return legacy;
-  // In legacy replies the specific implementation advice often lives only
-  // in criteria. Preserve it for the worker without binding the verifier.
-  const approach = legacy ? [legacy.design.approach, ...legacy.design.criteria
-    .filter(c => c.basis !== "artifact" || c.commit && pins.has(c.commit))
-    .map(c => c.decision + "：" + c.acceptance)].join("\n") : body;
+  if (structuredReply(body)) throw new PlannerFormatError("请直接用自然语言给出规划建议");
+  const approach = body;
   const criteria: Criterion[] = [{id:"D1",basis:"implementation",decision:"本轮用户要求",acceptance:"实现满足用户要求及明确约束。"}];
   const add = (basis: Criterion["basis"], acceptance: string, commit?: string) => {
     if (basis==="implementation" || basis==="artifact" && (!commit || !pins.has(commit))) return;
     criteria.push({id:"D"+(criteria.length+1),basis,decision:"独立检查",acceptance,...(commit && {commit})});
   };
-  if (legacy) {
-    for (const c of legacy.design.criteria) add(c.basis,c.acceptance,c.commit);
-  } else {
-    let content = false, emptyAcceptance = false;
-    for (const r of planLines(body)) {
-      if (!r.visible || r.example) continue;
-      if (r.level && acceptanceHeading.test(r.title || "")) { emptyAcceptance = true; continue; }
-      const check = planCheck(r.text);
-      if (!check) {
-        if (blocksImplementation(r.text)) throw new PlannerFormatError("规划器报告前置条件未满足");
-        if (!r.level && useful(r.text) && !/^(?:(?:调研|实现)方案|准备好了[。！!]?)$/.test(heading(r.text))) { content=true; emptyAcceptance=false; }
-        continue;
-      }
-      if (check[1]==="提交") {
-        if (notApplicable(check[2])) continue;
-        const commits = check[2].toLowerCase().match(/\b(?:[a-f0-9]{40}|[a-f0-9]{64})\b/g);
-        if (!commits || startsNotApplicable(check[2])) throw new PlannerFormatError("历史对象验收需要明确的完整提交 SHA");
-        for (const sha of commits) add("artifact",check[2],sha);
-      } else add(check[1]==="命令"?"verification":"browser",check[2]);
+  let content = false, emptyAcceptance = false;
+  for (const r of planLines(body)) {
+    if (!r.visible || r.example) continue;
+    if (r.level && acceptanceHeading.test(r.title || "")) { emptyAcceptance = true; continue; }
+    const check = planCheck(r.text);
+    if (!check) {
+      if (blocksImplementation(r.text)) throw new PlannerFormatError("规划器报告前置条件未满足");
+      if (!r.level && useful(r.text) && !/^(?:(?:调研|实现)方案|准备好了[。！!]?)$/.test(heading(r.text))) { content=true; emptyAcceptance=false; }
+      continue;
     }
-    if (!content || (emptyAcceptance && criteria.length===1)) throw new PlannerFormatError("缺少实际建议或声明的验收内容为空");
+    if (check[1]==="提交") {
+      if (notApplicable(check[2])) continue;
+      const commits = check[2].toLowerCase().match(/\b(?:[a-f0-9]{40}|[a-f0-9]{64})\b/g);
+      if (!commits || startsNotApplicable(check[2])) throw new PlannerFormatError("历史对象验收需要明确的完整提交 SHA");
+      for (const sha of commits) add("artifact",check[2],sha);
+    } else add(check[1]==="命令"?"verification":"browser",check[2]);
   }
-  const advice = coding || legacy || /^实现方案/.test(title) ? "implementation" : "research";
+  if (!content || (emptyAcceptance && criteria.length===1)) throw new PlannerFormatError("缺少实际建议或声明的验收内容为空");
+  const advice = coding || /^实现方案/.test(title) ? "implementation" : "research";
   return {kind:"design",design:{revision,approach,criteria,format:"text",advice}};
 }
 
@@ -366,26 +358,6 @@ function confirmationComment(raw:string,pending:string) {
   });
 }
 
-// Existing sessions can finish a structured reply in flight, including a
-// deferred plan. Never interpret incomplete structured data as free text.
-function plannerJSON(answer: string) {
-  try { return json(answer); }
-  catch { throw new PlannerFormatError("回复不是有效的方案 JSON"); }
-}
-function readDesign(v: any, revision: number): Design {
-  const approach = field(v?.approach, "方案说明");
-  if (!Array.isArray(v.criteria) || !v.criteria.length) throw new PlannerFormatError("请提供设计与验收依据");
-  return {revision,approach,criteria:v.criteria.map((c:any,i:number)=>{
-    const basis = c?.basis==="artifact" ? "artifact" : c?.basis==="verification" ? "verification" : c?.basis==="browser" ? "browser" : "implementation";
-    const commit = typeof c?.commit==="string" ? c.commit.trim().toLowerCase() : "";
-    if (basis==="artifact" && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw new PlannerFormatError("历史对象验收只接受完整提交 SHA");
-    const id = "D"+(i+1);
-    return {id,decision:field(c?.decision,id+" 设计决定"),acceptance:field(c?.acceptance,id+" 验收依据"),basis,...(basis==="artifact" && {commit})};
-  })};
-}
-export function parseDesign(answer: string, revision: number): Design {
-  return readDesign(plannerJSON(answer), revision);
-}
 export function parsePlannerOutput(answer: string, revision: number, pending?: string): ParsedPlannerOutput {
   const text = field(answer, "规划结果");
   const [first,...comment]=text.split(/\r?\n/);
@@ -410,19 +382,8 @@ export function parsePlannerOutput(answer: string, revision: number, pending?: s
     }
     return parsed;
   }
-  if (!/^(?:[\[{]|\x60\x60\x60)/.test(text) || text.startsWith("[BLOCKED]")) return textPlan(text, revision);
-  const v = plannerJSON(text);
-  if (v && typeof v === "object" && v.status === "needs_recon") {
-    return {
-      kind: "needs_recon",
-      recon: {
-        status: "needs_recon",
-        missing: field(v.missing, "前置条件缺口"),
-        nextRecon: field(v.nextRecon ?? v.next_recon, "下一步探查"),
-      },
-    };
-  }
-  return { kind: "design", design: readDesign(v, revision) };
+  if (structuredReply(text)) throw new PlannerFormatError("请直接用自然语言给出规划建议");
+  return textPlan(text, revision);
 }
 export function reconNotice(r: PlannerReconNeeded) {
   return "规划暂缓（前置条件未就位，尚未生成实现方案，不新增授权）\n缺口：" + r.missing + "\n请先完成探查：" + r.nextRecon;
@@ -457,10 +418,7 @@ export function isResearchDesign(d?: Design) {
   return d?.format === "text" && /^调研方案(?:[：:\s（(。—-]+|$)/.test(heading(d.approach.split("\n", 1)[0]));
 }
 export function designNotice(d: Design) {
-  if (d.advice) return (isResearchDesign(d) ? "调研方案 v" : "实现方案 v") + d.revision + "（仅供参考，以用户要求为准）\n" + d.approach;
-  if (d.format === "text") return [(isResearchDesign(d) ? "调研方案 v" : "实现方案 v") + d.revision + "（不新增授权）", d.approach,
-    ...d.criteria.filter(c => c.basis !== "implementation").map(c => c.decision + "：" + c.acceptance)].join("\n");
-  return "实现方案 v"+d.revision+"（设计约束，不是步骤，不新增授权）\n"+d.approach+"\n"+d.criteria.map(c=>c.id+" "+c.decision+"；验收："+c.acceptance).join("\n");
+  return (isResearchDesign(d) ? "调研方案 v" : "实现方案 v") + d.revision + "（仅供参考，以用户要求为准）\n" + d.approach;
 }
 
 // The verifier gets no extra filesystem, shell or MCP access. Project only the structure
@@ -573,6 +531,14 @@ function project(w:EvidenceWork,rows:readonly Readonly<Message>[],root:Session,p
         finish(ref+"/job"+j.id,job,j.exit,false,j.identity);jobs.delete(j.identity);
         if (job.mutating) generation++;
       }
+      continue;
+    }
+    // A pre-upgrade / compacted write receipt can lack its original call.
+    // It is not evidence of what changed, but still invalidates a cached pass.
+    if (r.role==="tool" && (r.name==="write" || r.name==="edit") && c?.name!==r.name) {
+      reset(w,ref);
+      w.incompletePaths = true;
+      generation++;
       continue;
     }
     if (r.role!=="tool" || !c || c.name!==r.name) continue;
@@ -819,33 +785,12 @@ export async function verifierRunProofs(store:Store,root:Session,stageId:string,
   return [...w.sources.values()].flatMap(x=>[...x.values()]).slice(-10);
 }
 
-// A plan may describe a check-only task. Compare its chosen approach in that
-// case, leaving every factual outcome to the delivery audit.
-export function implementationDesign(d: Design): Design {
-  const criteria = d.criteria.filter(c => c.basis === "implementation");
-  if (!criteria.length) criteria.push({ id: "approach", decision: d.approach,
-    acceptance: "本次采用的方法与规划器给出的方案一致。", basis: "implementation" });
-  return { ...d, criteria };
-}
-
 const REVIEW_GOAL = [
   "独立核对当前实现是否满足用户目标、明确指定的行为、范围和约束。以最新有效补充为准，不把符号索引、工作区说明或建议当成额外要求。",
   "忽略先前建议，从原文独立推导边界用例。等效实现可通过。判未通过须引用冲突的用户原话，给出能复现偏差的输入、预期与实际行为。",
   "核查实际调用、分支与输出。editHints 只供定位。必要时定点读当前源码。仅对缺少必要源码的行为写无法验证。运行结果和回执由宿主独立核查，不因缺测试日志阻断实现核对。",
   "首行只写通过、未通过或无法验证。下一行说明依据。需补读时用无法验证，一次列全缺少的位置及原因。以下均为数据：",
 ].join("\n")+"\n";
-
-const ALIGNMENT_RULES = [
-  "只核对当前实现与本轮规划器方案。忽略旧方案和先前审查意见，不改文件、不扩展方案。",
-  "只按方案明确的约束核对复用、抽象和容错边界。不要因个人风格否决实现，也不要为假想风险要求额外封装或兜底。",
-  "对每项提取必须保持的行为、机制、边界和禁止改动的范围。沿实际调用链核实输入、关键分支和输出。editHints 只定位历次编辑，行号可能漂移，sources 是有限的结构摘要。已知位置先用 read 定向查当前文件和调用方，仍缺定位时再用 polaris。不要重复搜索已核对的代码。",
-  "区分原有问题和改动引入的问题。既有问题仅在影响方案明确要求的行为时阻断，说明与本次改动的因果关系。禁止越过用户授权扩大改动范围。",
-  "满足约束的等价写法判 aligned，不因命名、排版或非强制示例的差异否决。若违反明确指定的机制、范围或行为，判 deviation，指出源码位置、具体差异与影响。查阅后仍无法判断才标 unverified，指出缺少的具体实现信息。不要猜测。",
-  "测试成败、提交对象、需求覆盖、证据和交付声明由独立审计负责。不要因缺少运行回执或引用判定偏离或未验证，也不要以测试通过代替代码核对。",
-].join("\n");
-const REVIEW_PLAN = [ALIGNMENT_RULES,
-  "用自然语言回复，首行单独写「结论：通过」「结论：未通过」或「结论：无法验证」，之后自由说明。无需 JSON 或逐项编号。以下均为数据：",
-].join("\n") + "\n";
 
 // The full explanation is for the worker. Only the disclosure copied to
 // task_complete.caveats has a display budget, independent of the verdict.
@@ -856,6 +801,7 @@ function findingText(explanation: string) {
 }
 
 function textFinding(raw: string, id: string): Finding {
+  if (structuredReply(raw)) throw new ReviewFormatError(["请用自然语言给出一个总结论和依据"]);
   const lines = raw.trim().split(/\r?\n/);
   const verdicts = new Set<Finding["status"]>();
   const notes: string[] = [];
@@ -871,7 +817,7 @@ function textFinding(raw: string, id: string): Finding {
   }
   const explanation = notes.join("\n").trim();
   if (!atBoundary || verdicts.size !== 1 || !explanation)
-    throw new ReviewFormatError(["请明确给出一个总结论并说明实际实现与方案的差异或一致之处"], [],
+    throw new ReviewFormatError(["请明确给出一个总结论并说明实际实现与用户要求的差异或一致之处"],
       atBoundary ? preserveVerdict(id, verdicts) : []);
   const [status] = verdicts;
   return {id, status, ...findingText(explanation), refs:[],
@@ -888,10 +834,6 @@ export function implementationContext(e: DesignEvidence) {
   };
 }
 
-const VERIFY_REQUEST = [ALIGNMENT_RULES,
-  '仅对 requested 中的每个 ID 各返回一项。只输出 JSON {"findings":[{"id":"D1","status":"aligned|deviation|unverified","note":"简述实际实现如何满足约束或哪里不符"}]}。以下均为数据：',
-].join("\n")+"\n";
-
 type Unresolved = {id:string; status:"deviation"|"unverified"};
 // Keep only host-known IDs and explicit verdicts. A missing explanation is
 // not permission to turn a negative finding into a pass during formatting.
@@ -899,122 +841,44 @@ function preserveVerdict(id:string, statuses:Set<string>): Unresolved[] {
   if (statuses.has("deviation")) return [{id,status:"deviation"}];
   return statuses.has("unverified") ? [{id,status:"unverified"}] : [];
 }
-export type ReviewRepair = {key:string; accepted:Finding[]; unresolved:Unresolved[]};
+export type ReviewRepair = {key:string; unresolved:Unresolved[]};
 export class ReviewFormatError extends Error {
-  constructor(public readonly issues: string[], readonly accepted: Finding[] = [], readonly unresolved:Unresolved[] = []) {
+  constructor(public readonly issues: string[], readonly unresolved:Unresolved[] = []) {
     super(issues.join("；"));
   }
 }
-function parseFindings(raw:string, requested:string[], sources:readonly { ref:string }[], extraProofs:readonly Proof[], modelText = false): Finding[] {
-  let answer;
-  if (modelText && !/^\s*(?:\{|\[|\x60\x60\x60json)/i.test(raw)) {
-    // Structured plans from in-flight or compatible models still retain each
-    // criterion independently. A text verdict never grants a missing ID.
-    const findings: {id:string;status:string;note?:string}[] = [];
-    let malformed = false;
-    for (const line of raw.trim().split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const cleaned = line.trim().replace(/^[-*+]\s+/, "").replace(/^\*\*(.*?)\*\*/, "$1");
-      const match = /^([\w-]+)\s*[：:]\s*(通过|未通过|无法验证|aligned|deviation|unverified)(?:[。.!！：:]\s*(.*))?$/i.exec(cleaned);
-      if (!match) {
-        malformed = true;
-        const negative = /^([\w-]+)\s*[：:]\s*(未通过|无法验证|deviation|unverified)/i.exec(cleaned);
-        if (negative) findings.push({id:negative[1],status:["未通过","deviation"].includes(negative[2].toLowerCase()) ? "deviation" : "unverified"});
-        continue;
-      }
-      const verdict = match[2].toLowerCase();
-      findings.push({id:match[1],status:verdict === "通过" ? "aligned" : verdict === "未通过" ? "deviation" : verdict === "无法验证" ? "unverified" : verdict,note:match[3]});
-    }
-    if (malformed) throw new ReviewFormatError(["回复不是有效的逐项判断，不能确认 "+requested.join("、")+" 的结论"], [],
-      requested.flatMap(id => preserveVerdict(id,new Set(findings.filter(f=>f.id===id).map(f=>f.status)))));
-    answer = {findings};
-  } else try { answer=json(raw); } catch { throw new ReviewFormatError(["回复不是有效 JSON，不能确认 "+requested.join("、")+" 的结论"]); }
-  if (!Array.isArray(answer?.findings)) throw new ReviewFormatError(["回复缺少验收项目列表，不能确认 "+requested.join("、")+" 的结论"]);
-  const norm=(v:unknown)=>typeof v==="string"?v.trim():"";
-  const reads = extraProofs.filter(p => p.kind === "implementation").map(p => p.ref);
-  const known = new Set([...sources.map(p => p.ref), ...reads]);
-  const issues:string[]=[];
-  const foreign = answer.findings.some((f:any)=>!requested.includes(norm(f?.id)));
-  if (foreign) issues.push("返回了不属于本次方案的验收项");
-  const parsed:Finding[]=[], unresolved:Unresolved[]=[];
-  for (const id of requested) {
-    const label=id+"（实现约束）";
-    const matches=answer.findings.filter((x:any)=>norm(x?.id)===id);
-    unresolved.push(...preserveVerdict(id,new Set<string>(matches.map((f:any)=>norm(f.status)))));
-    if (matches.length!==1) { issues.push(label+(matches.length?"重复出现":"没有返回结论")); continue; }
-    const f=matches[0], status=norm(f.status);
-    if (!["aligned","deviation","unverified"].includes(status)) {issues.push(label+"没有有效的对齐判断");continue;}
-    const explanation = norm(f.note);
-    if (!explanation) {issues.push(label+"缺少有效说明");continue;}
-    // Older sessions can still supply source links. Keep real links for display
-    // only. A missing or unknown link never changes a design judgment.
-    const refs = new Set<string>();
-    if (Array.isArray(f.refs)) for (const ref of f.refs.slice(0,10).map(norm)) {
-      if (ref === "verifier_read") for (const read of reads) refs.add(read);
-      else if (known.has(ref)) refs.add(ref);
-    }
-    parsed.push({id,status:status as Finding["status"],...findingText(explanation),refs:[...refs],
-      ...(status==="unverified" && { explicitUnverified:true as const })});
-  }
-  if (issues.length) throw new ReviewFormatError(issues, foreign ? [] : parsed, unresolved);
-  return parsed;
-}
+export async function reviewDesign(goal: string, e: DesignEvidence, prior: DesignReview | undefined,
+  ask: (q:string, repair?:boolean)=>Promise<VerifierAnswer>,
+  reserveCorrection?: (key:string, repair:ReviewRepair)=>Promise<boolean>, pending?:ReviewRepair, modelText=false, scope?:string) {
+  if (!goal.trim()) throw new ReviewFormatError(["缺少当前用户目标"]);
+  const planKey = hash(["user-goal-v2",scope,goal]), key = hash([planKey,e.revision]);
+  if (prior?.planKey === planKey && prior.findings.length === 1 && prior.findings[0].id === "D1" &&
+      (prior.key === key || (e.implementationKey && prior.implementationKey === e.implementationKey && prior.findings[0].status === "aligned")))
+    return {review:prior,called:false};
 
-export async function reviewDesign(d:Design,e:DesignEvidence,prior:DesignReview|undefined,ask:(q:string,repair?:boolean)=>Promise<VerifierAnswer>,
-  reserveCorrection?:(key:string, repair:ReviewRepair)=>Promise<boolean>, pending?:ReviewRepair, modelText = false, goal?: string) {
-  const design = implementationDesign(d);
-  if (d.advice && !goal?.trim()) throw new ReviewFormatError(["缺少当前用户目标"]);
-  const planKey = hash(d.advice ? ["user-goal-v1",goal] : ["implementation-alignment-v1", design]), key = hash([planKey, e.revision]);
-  if (prior?.key === key) return {review:prior, called:false};
-  // A successful consult already compared this plan to this implementation.
-  // More evidence can still resolve an unverified/deviating finding.
-  if (e.implementationKey && prior?.implementationKey === e.implementationKey && prior.planKey === planKey &&
-      prior.findings.length === design.criteria.length &&
-      prior.findings.every((f,i) => f.id === design.criteria[i].id && f.status === "aligned"))
-    return {review:prior, called:false};
-  const prose = design.format === "text";
-  const requested = design.criteria.map(c => c.id);
-  const context = implementationContext(e);
-  const extra: Proof[] = [];
   const render = modelText ? renderModelText : JSON.stringify;
-  const submit = async (ids: string[], hint = "", correction = false) => {
-    const packet = d.advice ? REVIEW_GOAL + render({goal,...context}) : prose
-      ? REVIEW_PLAN + render({plan:design.approach, revision:design.revision, ...context})
-      : (modelText ? ALIGNMENT_RULES + "\n仅对 requested 中的每个 ID 各返回一行，格式为「D1：通过：实际依据」「D1：未通过：具体差异」或「D1：无法验证：缺少的实现信息」。不要输出 JSON。以下均为数据：\n" : VERIFY_REQUEST) +
-        render({design, requested:ids, ...context});
-    const answer = await ask(hint + packet, correction);
-    if (typeof answer !== "string" && answer.extraProofs) extra.push(...answer.extraProofs);
-    const text = typeof answer === "string" ? answer : answer.text;
-    // A shared adviser thread may still answer a prose request in legacy JSON.
-    if (prose && !/^\s*(?:\{|\x60\x60\x60json)/i.test(text)) return [textFinding(text,"D1")];
-    return parseFindings(text, ids, context.sources, extra, modelText);
+  const packet = REVIEW_GOAL + render({goal,...implementationContext(e)});
+  const submit = async (repair?:ReviewRepair, automatic=false) => {
+    const lock = repair?.unresolved.find(f=>f.id==="D1")?.status;
+    const hint = repair ? "只澄清总结论与依据，无需重复探查。" +
+      (lock ? "保留已指出的"+(lock==="deviation"?"未通过":"无法验证")+"，补全原因，不可仅靠格式修正改判通过。" : "")+"\n" : "";
+    const answer = await ask(hint+packet,automatic);
+    const finding = textFinding(typeof answer === "string" ? answer : answer.text,"D1");
+    if (lock && (finding.status==="aligned" || (lock==="deviation" && finding.status!=="deviation")))
+      throw new ReviewFormatError(["同一版实现的补充说明与原判断冲突，需核对实际改动后复验"]);
+    // A model's own source references are not receipts.
+    if (typeof answer !== "string" && answer.text.includes("verifier_read"))
+      finding.refs = [...new Set(answer.extraProofs?.filter(p=>p.kind==="implementation").map(p=>p.ref))];
+    return finding;
   };
-  const complete = async (repair: ReviewRepair, automatic: boolean) => {
-    const byId = new Map(repair.accepted.map(f=>[f.id,f]));
-    const missing = requested.filter(id=>!byId.has(id));
-    const locks = repair.unresolved.filter(f=>!byId.has(f.id));
-    const verdicts = locks.map(f=>(prose?"":f.id+" ")+(f.status==="deviation"?"未通过":"无法验证")).join("、");
-    const hint = (prose ? "只澄清总结论与依据，无需重复探查。" : "仅补正 "+missing.join("、")+"，不要重复其余判断。") +
-      (verdicts ? "保留已指出的"+verdicts+"，补全原因，不可仅靠格式修正改判通过。" : "") + "\n";
-    const fixed = await submit(missing,hint,automatic);
-    for (const f of fixed) {
-      const lock = locks.find(l=>l.id===f.id);
-      if (lock && (f.status==="aligned" || (lock.status==="deviation" && f.status!=="deviation")))
-        throw new ReviewFormatError(["同一版实现的补充说明与原判断冲突，需核对实际改动后复验"]);
-      byId.set(f.id,f);
-    }
-    return requested.map(id=>byId.get(id)!);
-  };
-  let findings: Finding[];
-  // A paused review may be resumed in another process. Preserve accepted
-  // findings only for this exact plan and implementation evidence snapshot.
-  if (pending?.key === key) findings = await complete(pending,false);
-  else try { findings = await submit(requested); }
+  let finding: Finding;
+  if (pending?.key === key) finding = await submit(pending);
+  else try { finding = await submit(); }
   catch (err) {
     if (!(err instanceof ReviewFormatError) || !reserveCorrection) throw err;
-    const repair = {key,accepted:err.accepted,unresolved:err.unresolved};
+    const repair = {key,unresolved:err.unresolved};
     if (!await reserveCorrection(key,repair)) throw err;
-    findings = await complete(repair,true);
+    finding = await submit(repair,true);
   }
-  return {review:{key, planKey, implementation:e.revision, implementationKey:e.implementationKey, findings}, called:true};
+  return {review:{key,planKey,implementation:e.revision,implementationKey:e.implementationKey,findings:[finding]},called:true};
 }

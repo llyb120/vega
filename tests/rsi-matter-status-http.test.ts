@@ -224,13 +224,12 @@ test("owner-facing living RSI status and control keep the same grant", {timeout:
    let scans=0,turns=0,unavailable=false;
    const reads:string[]=[];
    engine.providers.chat=async(_m,_s,history,defs,_sig,_emit,key,_cache,_defer,_scope,scene)=>{
-    if(scene==="planner")return {role:"assistant",model:_m.selection,text:JSON.stringify({approach:"读取本地证据，核实变化。",
-      criteria:[{decision:"检查本地记录",acceptance:"实读文件并引用读取回执"}]})};
+    if(scene==="planner")return {role:"assistant",model:_m.selection,text:"读取本地证据，核实变化，引用读取回执。"};
     if(scene==="verifier"){
      const start=history.findLastIndex(r=>r.role==="user"&&!r.runtime);
      if(!history.slice(start+1).some(r=>r.role==="tool"&&r.name==="read"&&!r.error))
       return {role:"assistant",calls:[{id:"verify",name:"read",arguments:{path}}]};
-     return {role:"assistant",model:_m.selection,text:JSON.stringify({findings:[{id:"D1",status:"aligned",note:"文件可读取。",refs:["verifier_read"]}]})};
+     return {role:"assistant",model:_m.selection,text:"通过\n文件可读取。verifier_read"};
     }
     assert(++turns<20,file+" "+JSON.stringify(history.at(-1)).slice(0,450));
     if(defs.some(t=>t.name==="observe")){

@@ -361,10 +361,10 @@ test("default-on coding consult checks goal and counterexample first; planner se
         seen.push("verifier:design-only");
         for (const key of ["alignment","goal","supplement","scope","notes","stages","coverage"]) assert.equal(packet[key],undefined,key);
       }
-      if(scene==="planner")return reply({approach:"核对代码",criteria:[{decision:"核对入口",acceptance:"定位入口"}]});
+      if(scene==="planner")return {role:"assistant",text:"核对代码并定位入口。"};
       const check=readVerifierPacket(packet.question);
       assert.ok(JSON.parse(check.goal).request);
-      return reply({findings:[{id:"D1",status:"aligned",note:"确认入口",refs:[check.sources[0].ref]}]});
+      return {role:"assistant",text:"通过\n确认入口。"+check.sources[0].ref};
     }
     assert.notEqual(scene,"delivery-review");
     switch(++n){

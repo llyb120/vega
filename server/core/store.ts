@@ -446,7 +446,7 @@ export type Session = {
   codingCli?: "codex" | "antigravity";
   /** Frozen on coordinator work sessions. Old roots can carry a historical, inert #80 stamp. */
   codingAdvisersV1?: true;
-  /** Version the protocol per task; existing work keeps its original advisor prompts. */
+  /** Frozen adviser tooling and handoff capabilities; response format is always prose. */
   codingDesignV2?: true;
   /** Frozen task tool capability. Runtime use also requires the live BOT experiment. */
   alignmentV1?: true;

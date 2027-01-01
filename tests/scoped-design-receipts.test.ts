@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { designEvidence, parseDesign, reviewDesign } from "../server/core/coding-design";
+import { designEvidence, reviewDesign } from "../server/core/coding-design";
 import { Store, type Message } from "../server/core/store";
 import { shellLocation, observeGit, cleanCheckoutKey, checkLabel } from "../server/core/coding-receipt-scope";
 import { execFileSync } from "node:child_process";
@@ -30,10 +30,10 @@ test("process receipt survives as scoped context, normalized real check and late
     assert.ok(e.proofs.some(p=>p.ref==="main#5" && p.kind==="verification"),"lost real AND-check receipt");
     assert.ok(e.proofs.some(p=>p.ref==="main#7" && p.kind==="implementation"),"lost current source read");
     assert.doesNotMatch(JSON.stringify(e),/900 passed|ORIGINAL_SECRET|\/repo/);
-    const d=parseDesign(JSON.stringify({approach:"reuse",criteria:[{decision:"Reuse existingApi",acceptance:"verify structure"},{decision:"green check",acceptance:"check passed",basis:"verification"}]}),1);
+    const d="Reuse existingApi";
     const reviewed=await reviewDesign(d,e,undefined,async q=>{
       assert.doesNotMatch(q,/main#3|main#5|green check|check passed/);
-      return JSON.stringify({findings:[{id:"D1",status:"deviation",refs:["main#7"],note:"Parallel API instead of existing API."}]});
+      return "未通过：Parallel API instead of existing API.";
     });
     assert.deepEqual(reviewed.review.findings.map(f=>f.status),["deviation"]);
   } finally {await store.close();}

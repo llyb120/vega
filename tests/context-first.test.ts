@@ -434,19 +434,19 @@ test("the verifier sees the user goal, not the planner's preferred method, and p
   const e:DesignEvidence={revision:"r",proofs:[{kind:"implementation",fingerprint:"a",ref:"main#8",subject:"jobs.ts",detail:"runJob() { return 7; }"}]};
   const goal="保留接口，返回 7";
   let count=0;
-  const first=await reviewDesign(p.design,e,undefined,async q=>{
+  const first=await reviewDesign(goal,e,undefined,async q=>{
     count++;
     assert(q.includes(goal)&&q.includes("return 7"));
     assert(!q.includes("parallelApi")&&!q.includes("requested"));
     return "通过\n接口未变，返回值为 7。";
-  },undefined,undefined,false,goal);
+  },undefined,undefined,false);
   assert.equal(first.review.findings[0].status,"aligned");
-  const again=await reviewDesign(p.design,e,first.review,async()=>{throw Error("duplicate")},undefined,undefined,false,goal);
+  const again=await reviewDesign(goal,e,first.review,async()=>{throw Error("duplicate")},undefined,undefined,false);
   assert(!again.called);
-  const changed=await reviewDesign(p.design,e,first.review,async()=>{count++;return "未通过\n实际返回 7，当前要求返回 8。"},undefined,undefined,false,"返回 8");
+  const changed=await reviewDesign("返回 8",e,first.review,async()=>{count++;return "未通过\n实际返回 7，当前要求返回 8。"},undefined,undefined,false);
   assert.equal(changed.review.findings[0].status,"deviation");
   assert.equal(count,2);
-  await assert.rejects(reviewDesign(p.design,e,undefined,async()=>"通过\n无依据。"),/缺少当前用户目标/);
+  await assert.rejects(reviewDesign("",e,undefined,async()=>"通过\n无依据。"),/缺少当前用户目标/);
 });
 
 test("a gate sends the actual scope and retained amendments to the verifier",async t=>{

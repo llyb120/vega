@@ -17,7 +17,7 @@ import { buildStageList, expandPhaseRuns, filterStages, flowCallStages, layoutSt
 
 const stripRef = (text?: string) => (text || "").replace(/^\[m\d+\]\s*/, "");
 
-for (const prose of [false, true]) test((prose ? "prose" : "legacy JSON") + " V2 coding advisers run as read-only child sessions with tools, allow recon before planning, share one session across variants, support revision + verifier_read, and render clickably in flow tree", { timeout: 30000 }, async () => {
+for (const prose of [false, true]) test((prose ? "prose" : "brief prose") + " V2 coding advisers run as read-only child sessions with tools, allow recon before planning, share one session across variants, support revision + verifier_read, and render clickably in flow tree", { timeout: 30000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), "vega-advisor-sessions-"));
   const store = await Store.open(":memory:");
   const engine = await Engine.create(store, new Catalog(store, new Subscriptions(store, "")), new Chrome(store, new ChromeBridge(), ""));
@@ -131,10 +131,7 @@ for (const prose of [false, true]) test((prose ? "prose" : "legacy JSON") + " V2
           return {
             role: "assistant",
             model: model.selection,
-            text: JSON.stringify({
-              approach: "按 spec.md 修改 MemesTable.tsx，渲染 meme_types 多分类并移除 meme_type 排序项。",
-              criteria: [{ decision: "renderTags 渲染 meme_types 数组，SORT_OPTIONS 移除 meme_type。", acceptance: "源码中 renderTags 读取 meme_types 且 SORT_OPTIONS 不含 meme_type。" }],
-            }),
+            text: "按 spec.md 修改 MemesTable.tsx，renderTags 渲染 meme_types 多分类并从 SORT_OPTIONS 移除 meme_type 排序项。",
           };
         }
         // Revision v2 inside the SAME persistent planner child session!
@@ -143,12 +140,7 @@ for (const prose of [false, true]) test((prose ? "prose" : "legacy JSON") + " V2
         return {
           role: "assistant",
           model: model.selection,
-          text: prose ? plan : JSON.stringify({
-            approach: "v2 修订：同时保留空数组兜底，确保 meme_types 为空时回退空串。",
-            criteria: [
-              { decision: "renderTags 支持 meme_types 数组与空数组兜底。", acceptance: "源码中 renderTags 处理 meme_types 数组并移除 meme_type 排序。" },
-            ],
-          }),
+          text: prose ? plan : "v2 修订：同时保留空数组兜底，确保 meme_types 为空时回退空串。renderTags 读取数组，移除旧排序。",
         };
       }
 
@@ -177,9 +169,7 @@ for (const prose of [false, true]) test((prose ? "prose" : "legacy JSON") + " V2
         return {
           role: "assistant",
           model: model.selection,
-          text: prose ? "**结论：通过。**\n" + explanation : JSON.stringify({
-            findings: [{ id: "D1", status: "aligned", note: "实读 MemesTable.tsx 已改用 meme_types 并移除 meme_type 排序。", refs: ["verifier_read"] }],
-          }),
+          text: prose ? "**结论：通过。**\n" + explanation : "通过\n实读 MemesTable.tsx 已改用 meme_types 并移除 meme_type 排序。verifier_read",
         };
       }
 
@@ -348,19 +338,14 @@ for (const prose of [false, true]) test((prose ? "prose" : "legacy JSON") + " V2
 });
 
 test("verifier_read cannot be forged when verifier did not actually read workspace source files", async () => {
-  const { parseDesign, reviewDesign } = await import("../server/core/coding-design");
-  const d = parseDesign(JSON.stringify({
-    approach: "Use real read",
-    criteria: [{ decision: "Verify source", acceptance: "Read source" }],
-  }), 1);
+  const { reviewDesign } = await import("../server/core/coding-design");
+  const d = "Verify the source via a real read.";
   const emptyEvidence = { revision: "r1", proofs: [] };
-  const forged = await reviewDesign(d, emptyEvidence, undefined, async () => JSON.stringify({
-    findings: [{ id: "D1", status: "aligned", note: "Forged claim", refs: ["verifier_read"] }],
-  }));
+  const forged = await reviewDesign(d, emptyEvidence, undefined, async () => "通过\nForged claim verifier_read");
   assert.deepEqual(forged.review.findings[0].refs, []);
   // With real host-verified extraProofs from verifier's own read run, verifier_read resolves to the real ref!
   const withRead = await reviewDesign(d, emptyEvidence, undefined, async () => ({
-    text: JSON.stringify({ findings: [{ id: "D1", status: "aligned", note: "Verified by reading file", refs: ["verifier_read"] }] }),
+    text: "通过\nVerified by reading file verifier_read",
     extraProofs: [{ ref: "advStage#4", kind: "implementation", subject: "scope:src/a.ts", detail: "export function a()", fingerprint: "fp1" }],
   }));
   assert.deepEqual(withRead.review.findings[0].status, "aligned");
@@ -379,7 +364,7 @@ test("V2 plans for source edits, not setup, scripts, builds or commits", async (
     let plans = 0;
     const gate = new CodingAdviserGate(store, root, async () => {
       plans++;
-      return JSON.stringify({ approach: "Grounded plan", criteria: [{ decision: "Keep contract", acceptance: "Read source" }] });
+      return "Grounded plan: Keep contract and read source.";
     }, new Redactor(), (p) => p.endsWith(".tsx"));
     const sig = new AbortController().signal;
 
@@ -414,7 +399,7 @@ test("V2 plans for source edits, not setup, scripts, builds or commits", async (
         let p = 0;
         const fg = new CodingAdviserGate(freshStore, freshRoot, async () => {
           p++;
-          return JSON.stringify({ approach: "Grounded plan", criteria: [{ decision: "Keep contract", acceptance: "Read source" }] });
+          return "Grounded plan: Keep contract and read source.";
         }, new Redactor(), (path) => path.endsWith(".tsx"));
         const res = await fg.before(ft, [blockedCall], sig);
         assert.equal(res?.value.code, "coding_plan_ready", `must plan before ${blockedCall.name} ${JSON.stringify(blockedCall.arguments)}`);
@@ -746,10 +731,7 @@ test("advisor child sessions perform bounded retries on transient errors and fal
         return {
           role: "assistant",
           model: model.selection,
-          text: JSON.stringify({
-            approach: "使用备选模型经瞬态重试后制定方案。",
-            criteria: [{ decision: "保持最小修改。", acceptance: "回读确认文件存在。" }],
-          }),
+          text: "使用备选模型经瞬态重试后制定方案。保持最小修改，回读确认文件存在。",
         };
       }
       mainTurns++;
@@ -794,7 +776,7 @@ test("V2 distinguishes preparation from downloads that write a source file", asy
     let plans = 0;
     const gate = new CodingAdviserGate(store, root, async () => {
       plans++;
-      return JSON.stringify({ approach: "Grounded plan", criteria: [{ decision: "Keep contract", acceptance: "Read source" }] });
+      return "Grounded plan: Keep contract and read source.";
     }, new Redactor(), (p) => p.endsWith(".ts"));
     const sig = new AbortController().signal;
 
@@ -846,7 +828,7 @@ test("V2 distinguishes preparation from downloads that write a source file", asy
         const ft = { ...t, workSession: freshRoot.id };
         freshStore.employeeTask = async () => ({ task: ft } as any);
         const fg = new CodingAdviserGate(freshStore, freshRoot, async () =>
-          JSON.stringify({ approach: "Grounded plan", criteria: [{ decision: "Keep contract", acceptance: "Read source" }] }),
+          "Grounded plan: Keep contract and read source.",
           new Redactor(), (p) => p.endsWith(".ts"));
         const res = await fg.before(ft, [{ id: "bad", name: "bash", arguments: { command: unsafeCmd } }], sig);
         assert.equal(res?.value.code, "coding_plan_ready", `must block pre-plan cmd until planned: ${unsafeCmd}`);
@@ -870,13 +852,9 @@ test("planner needs_recon defers design locking until repo/spec is ready, keeps 
   const waiting = parsePlannerOutput("## 待探查\n先取回原始规格，再核对入口",1);
   assert.equal(waiting.kind,"needs_recon");
   assert.throws(()=>parsePlannerOutput("无法获取源码。",1));
-  const parsedRecon = parsePlannerOutput(JSON.stringify({
-    status: "needs_recon",
-    missing: "工作区尚无仓库源码与 ICON.zip 附件",
-    nextRecon: "先 clone 仓库并下载解压 ICON.zip，再回传组件路径",
-  }), 1);
-  assert.equal(parsedRecon.kind, "needs_recon");
-  assert.equal(parsedRecon.recon.missing, "工作区尚无仓库源码与 ICON.zip 附件");
+  assert.throws(() => parsePlannerOutput(JSON.stringify({
+    status:"needs_recon", missing:"工作区尚无仓库源码与 ICON.zip 附件", nextRecon:"先 clone 仓库",
+  }),1), /自然语言/);
   assert.throws(() => parsePlannerOutput(JSON.stringify({ status: "needs_recon", missing: "", nextRecon: "clone" }), 1));
 
   // 2. End-to-end: premature consult & premature write both hit needs_recon without locking s.design; once repo exists, v1 locks cleanly.
@@ -931,24 +909,13 @@ test("planner needs_recon defers design locking until repo/spec is ready, keeps 
           return {
             role: "assistant",
             model: model.selection,
-            text: JSON.stringify({
-              status: "needs_recon",
-              missing: "工作区尚无 OpinionsSources.tsx，无法确认字段结构。",
-              nextRecon: "先拉取仓库并核实 OpinionsSources.tsx 路径后再规划。",
-            }),
+            text: "待探查：工作区尚无 OpinionsSources.tsx，无法确认字段结构。先拉取仓库并核实 OpinionsSources.tsx 路径后再规划。",
           };
         }
         return {
           role: "assistant",
           model: model.selection,
-          text: JSON.stringify({
-            approach: "已读到真实源码 OpinionsSources.tsx，沿用 SOURCES 常量追加条目。",
-            criteria: [{
-              decision: "SOURCES 数组中保留原条目并追加新条目。",
-              acceptance: "源码 SOURCES 含原有条目与新增的 Xbox 条目。",
-              basis: "implementation",
-            }],
-          }),
+          text: "已读到真实源码 OpinionsSources.tsx，沿用 SOURCES 常量并保留原条目，追加 Xbox 条目。",
         };
       }
       if (scene === "verifier") {
@@ -958,9 +925,7 @@ test("planner needs_recon defers design locking until repo/spec is ready, keeps 
         return {
           role: "assistant",
           model: model.selection,
-          text: JSON.stringify({
-            findings: [{ id: "D1", status: "aligned", note: "源码已追加 Xbox 条目。", refs: [proof.ref] }],
-          }),
+          text: "通过\n源码已追加 Xbox 条目。"+proof.ref,
         };
       }
       if (scene === "delivery-review") { throw Error("retired independent model audit invoked"); }

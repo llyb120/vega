@@ -17,7 +17,8 @@ import { Engine, independentRecon } from "../server/core/engine";
 import { CODING_ADVISER_GATE_KIND, Store } from "../server/core/store";
 import { Subscriptions } from "../server/core/subscriptions";
 import { CodingAdviserGate, codingAdviserScope, isDirectoryProbe, currentCodingDesign, resumeInterruptedVerification } from "../server/core/coding-adviser-gate";
-import { designEvidence, parseDesign, parsePlannerOutput } from "../server/core/coding-design";
+import { upgradeStoredAdvice } from "../server/core/coding-adviser-history";
+import { designEvidence, parsePlannerOutput } from "../server/core/coding-design";
 import { recordPhaseInBrief } from "../server/core/phase-context";
 import { reviewAnswer } from "../server/core/delivery-review";
 import { readFlowCalls } from "../server/core/flow-calls";
@@ -28,7 +29,7 @@ import type { Call } from "../server/core/store";
 const call = (name: string, args: Record<string, any> = {}): Call => ({ id: name, name, arguments: args });
 const proposal = () => call("task_complete", { summary:"已修改样例并回读确认。", evidence:"以当前文件内容为准。" });
 async function unit(f: (gate: CodingAdviserGate, task: Task, store: Store, id:string, calls:string[], make:()=>CodingAdviserGate) => Promise<void>,
-  decide: (role:string) => string = (role:string) => role === "planner" ? "先修改再回读。" : '{"ready":true,"note":"核实了当前范围。"}') {
+  decide: (role:string) => string = (role:string) => role === "planner" ? "先修改再回读。" : "通过\n核实了当前范围。") {
   const store = await Store.open(":memory:");
   try {
     const root = await store.newSession({ taskId:"t", employeeId:"e" });
@@ -72,7 +73,7 @@ test("verify the current implementation once per unchanged plan, reopen after ed
   assert.equal((await g.before(t,[call("bash"),proposal()],signal))?.value.code,"coding_verify_after_work");
   assert.equal((await g.before(t,[proposal()],signal,true))?.value.code,"coding_verify_pending");
   assert.equal((await g.before(t,[proposal()],signal))?.value.code,"coding_review_ready");
-  assert.equal(await make().before(t,[proposal()],signal),undefined);
+  assert.equal((await make().before(t,[proposal()],signal))?.value.code,"coding_review_ready");
   await s.append(id,{role:"tool",name:"edit",text:"ok"});
   assert.equal((await g.before(t,[proposal()],signal))?.value.code,"coding_review_ready");
   t.revision = 2;
@@ -104,7 +105,7 @@ test("changed scope or cancellation while the adviser is running never authorize
     const gate=new CodingAdviserGate(store,session,async role=>{
       if (mode==="mutate") t.revision=(t.revision||0)+1;
       if (mode==="cancel") ctl.abort();
-      return role==="planner"?"先核实范围。":'{"ready":true,"note":"基于原范围。"}';
+      return role==="planner"?"先核实范围。":"通过\n基于原范围。";
     },new Redactor(),()=>true);
     const edit = call("edit",{path:"src/main.ts"});
     await gate.before(t,[edit],signal); mode="mutate";
@@ -116,22 +117,23 @@ test("explicit verifier gaps do not grant completion or spend on an identical re
   t.profile = "coding"; await g.before(t,[call("edit",{path:"a.ts"})],signal);
   for (let i=0;i<2;i++) assert.equal((await g.before(t,[proposal()],signal))?.value.code, "coding_verifier_gaps");
   assert.deepEqual(roles,["planner","verifier"]);
-},role=>role === "planner" ? "先改后测" : '{"ready":false,"note":"缺当前提交的测试回执"}'));
+},role=>role === "planner" ? "先改后测" : "未通过\n缺当前提交的测试回执"));
 
-const designAnswer=JSON.stringify({approach:"复用工作区已有 API，不维护第二套路由。",criteria:[{decision:"实现 result() 时调用现有 existingApi()，不另走平行实现。",acceptance:"实现结构展示调用 existingApi，结果为 7。"}]});
-const finding=(status:string,ref:string, note:string)=>JSON.stringify({findings:[{id:"D1",status,note,refs:[ref]}]});
+const historicDesign=({approach:"复用工作区已有 API，不维护第二套路由。",criteria:[{decision:"实现 result() 时调用现有 existingApi()，不另走平行实现。",acceptance:"实现结构展示调用 existingApi，结果为 7。"}]});
+const designAnswer = historicDesign.approach+"\n"+historicDesign.criteria[0].decision+"："+historicDesign.criteria[0].acceptance;
+const finding=(status:string,_ref:string,note:string)=>(status==="aligned"?"通过":status==="deviation"?"未通过":"无明确结论")+"\n"+note;
 const unpack=(q:string)=>readVerifierPacket(q);
 const sample=(wrong:boolean)=>"function existingApi(){return 7}\n"+"function parallelApi(){return 7}\n"+"export function result(){return "+(wrong?"parallelApi()":"existingApi()")+"}\n";
 test("legacy advice retains complete decisions and a malformed revision cannot replace it", async () => {
   const criterion = {decision:"a".repeat(512)+"尾", acceptance:"b".repeat(320)+"末", basis:"implementation"};
   const large = JSON.stringify({approach:"示例".repeat(360), criteria:[criterion]});
-  const parsed = parseDesign(large, 1);
-  assert.deepEqual(parsed.criteria[0], {id:"D1", ...criterion});
+  const saved = upgradeStoredAdvice({legacyPlan:large} as {legacyPlan?:string;design?:import("../server/core/coding-design").Design});
+  assert.ok(saved.design?.approach.includes(criterion.decision+"："+criterion.acceptance));
   const more = {approach:"large ".repeat(3000)+"end",criteria:Array(12).fill(criterion)};
-  const full = parsePlannerOutput(JSON.stringify(more),2);
-  assert(full.kind === "design");
-  assert.equal(full.design.approach,more.approach);
-  assert.equal(full.design.criteria.length,12);
+  const full = upgradeStoredAdvice({legacyPlan:JSON.stringify(more)} as typeof saved);
+  assert.ok(full.design?.approach.startsWith(more.approach));
+  assert.equal(full.design?.approach.split(criterion.decision).length,13);
+  assert.throws(()=>parsePlannerOutput(JSON.stringify(more),2));
   const store = await Store.open(":memory:");
   try {
     const root = await store.newSession({taskId:"a",employeeId:"b",asyncCoordinator:true,codingDesignV2:true});
@@ -139,7 +141,7 @@ test("legacy advice retains complete decisions and a malformed revision cannot r
       createdAt:1,profile:"lightweight",cwd:"/tmp",owner:{token:"",name:"fixture"}};
     store.employeeTask=async()=>({task} as any);
     const calls:boolean[]=[];
-    let answer=large;
+    let answer=saved.design!.approach;
     const g = new CodingAdviserGate(store, root, async(role,q,_signal,repair)=>{
       assert.equal(role,"planner");
       calls.push(!!repair);
@@ -157,7 +159,7 @@ test("legacy advice retains complete decisions and a malformed revision cannot r
     answer=JSON.stringify({approach:"private-sentinel",criteria:[{decision:"one"}]});
     const invalid=await plan();
     assert(invalid.error && invalid.stop);
-    assert.match(invalid.value.reason,/D1 验收依据缺少有效文本/);
+    assert.match(invalid.value.reason,/自然语言/);
     assert.doesNotMatch(invalid.value.reason,/private-sentinel/);
     assert.deepEqual(calls,[false,false]);
     assert.deepEqual(await currentCodingDesign(store,root,task),accepted);
@@ -211,7 +213,7 @@ test("legacy resume after failed verifier and failed planner restores the saved 
     await emp.update(s=>{ Object.assign(emp.task(s,id),{workSession:root.id,status:"failed",revision:2,answer:user}); });
     const task=(await emp.findTask(id))!;
     const scope=codingAdviserScope(task);
-    const design=parseDesign(designAnswer,3);
+    const design={...historicDesign,revision:3};
     await store.save(CODING_ADVISER_GATE_KIND,root.id,{kind:"coding",framePlan:true,plan:scope,design});
     let answer=user;
     const input=async()=>store.append(root.id,{role:"user",taskInput:{answer},text:"test resume"});
@@ -255,7 +257,8 @@ test("legacy resume after failed verifier and failed planner restores the saved 
     const make=()=>new CodingAdviserGate(store,root,async(role,q)=>{
       roles.push(role);
       if (role==="planner") return designAnswer;
-      assert.equal(unpack(q).design.revision,3);
+      assert.equal(unpack(q).design,undefined);
+      assert.equal(JSON.parse(unpack(q).goal).answer,user);
       return finding("deviation","","实现使用了另一条路径");
     },new Redactor(),()=>true);
     assert.equal(await make().before(live,[call("read")],signal),undefined);
@@ -572,7 +575,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
       assert.equal(notice.conclusion,scenario==="invalid" ? undefined : "failed");assert(!notice.delivery && !notice.hasDeliverable && !notice.preview);
       assert.match(notice.text!,/验收实现方案未完成/);assert.match(notice.text!,scenario==="invalid" ? /无需回复.*重新核查/ : /继续任务/);
       assert.doesNotMatch(notice.text!,/需要你处理|未执行、未交付|修复顾问配置|do-not-expose|hidden-response/);
-      if(scenario==="invalid"){assert(t.reviewHold?.verifier && notice.progress && !t.waitingAssist);assert.match(notice.text!,prose ? /请明确给出一个总结论/ : /D1（实现约束）没有有效的对齐判断/);assert.doesNotMatch(notice.text!,/实际回执/);}
+      if(scenario==="invalid"){assert(t.reviewHold?.verifier && notice.progress && !t.waitingAssist);assert.match(notice.text!,/请明确给出一个总结论/);assert.doesNotMatch(notice.text!,/实际回执/);}
       else {
         assert(!t.waiting);assert.match(notice.text!,scenario==="outage"?/HTTP 503/:/访问权限/);
         if (scenario==="outage") assert.equal(outageAttempts, 3, "transient 503 retries twice before failing");
@@ -1772,4 +1775,135 @@ test("read-only code research collects source before planning call chains, archi
       assert.deepEqual(roles,["planner"]);
     }
   } finally { await store.close(); }
+});
+
+// No V2 flag, design, or in-memory state is available to the new engine.
+test("V1-only persisted plan resumes through the user control across two real SQLite restarts", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "vega-advice-v1-"));
+  const open = async () => {
+    const store = await Store.open(join(dir,"legacy.sqlite"));
+    const engine = await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(),""));
+    engine.employee.closed = true;
+    return {store,engine};
+  };
+  let {store,engine} = await open();
+  const restart = async () => {
+    await engine.close();
+    await store.close();
+    ({store,engine} = await open());
+  };
+  try {
+    const ownerId = "owner";
+    const employeeId = (await engine.employee.create({name:"migration"},ownerId)).id;
+    let emp = await engine.employee.for(employeeId);
+    const goal = "实现分页，保留已有路由。", answer = "兼容原有参数。";
+    const {value:{id}} = await emp.execute("",{action:"add",kind:"todo",text:goal,workKind:"coding"});
+    const root = await store.newSession({taskId:id,ownerId,employeeId,asyncCoordinator:true,codingAdvisersV1:true,cwd:dir});
+    await emp.update(s=>{ Object.assign(emp.task(s,id),{workSession:root.id,status:"failed",revision:2,answer,result:"old-outage"}); });
+    const task = (await emp.findTask(id))!, scope = codingAdviserScope(task);
+    const legacyPlan = "复用 listPage，将页码限制在有效范围，空结果返回 []。";
+    await store.save(CODING_ADVISER_GATE_KIND,root.id,{kind:"coding",plan:scope,legacyPlan,verify:{key:"previous",ready:true,note:"stale"}});
+    await store.append(root.id,{role:"user",taskInput:{answer},text:goal});
+    await store.append(root.id,{role:"assistant",calls:[call("edit",{path:"src/list.ts"})]});
+    await store.append(root.id,{role:"tool",name:"edit",callId:"edit",text:"1|export function listPage(){return []}"});
+    await store.append(root.id,{role:"tool",name:"task_complete",callId:"review",codingGate:true,error:true,
+      codingAdvice:{role:"verifier",status:"unavailable",scope},text:"old-outage"});
+    await store.append(root.id,{role:"assistant",adviserFailure:true,text:"old-outage"});
+    await restart();
+    emp = await engine.employee.for(employeeId);
+    await emp.control({action:"resume",id},undefined,true,undefined,{source:"ui_control",actorId:ownerId});
+    const queued = (await emp.findTask(id))!;
+    assert.equal(queued.status,"queued");
+    assert.equal(queued.workSession,root.id);
+    assert.equal(queued.text,goal);
+    assert.equal(reviewAnswer(queued),answer);
+    assert.doesNotMatch(queued.answer!,/old-outage/);
+    const migrated = await store.object(CODING_ADVISER_GATE_KIND,root.id);
+    assert.equal(migrated.legacyPlan,undefined);
+    assert.equal(migrated.verify,undefined);
+    assert.equal(migrated.design.approach,legacyPlan);
+    assert.equal(migrated.design.format,"text");
+    await restart();
+    assert.deepEqual(await store.object(CODING_ADVISER_GATE_KIND,root.id),migrated);
+    emp = await engine.employee.for(employeeId);
+    await emp.update(s=>{ emp.task(s,id).status="running"; });
+    const live = (await emp.findTask(id))!, roles:string[] = [];
+    const restored = await store.session(root.id);
+    const gate = new CodingAdviserGate(store,restored,async (role,q)=>{
+      roles.push(role);
+      assert.doesNotMatch(q,/只(?:输出|返回) JSON|旧结论|old-outage|stale/);
+      if (role==="planner") return "继续沿用原路由，校验页码。";
+      assert.ok(q.includes(goal) && q.includes(answer));
+      assert.doesNotMatch(q,/listPage，将页码/);
+      return "通过\n原路由与参数均保留。";
+    },new Redactor(),()=>true);
+    assert.ok((await gate.workerAdvice(live,[]))?.includes(legacyPlan));
+    assert.equal(await gate.workerAdvice({...live,revision:3},[]),undefined);
+    assert.equal(await gate.workerAdvice({...live,workSession:"different"},[]),undefined);
+    assert.equal((await gate.before(live,[proposal()],signal))?.value.code,"coding_review_ready");
+    assert.deepEqual(roles,["verifier"]);
+    await emp.update(s=>{ emp.task(s,id).revision = 3; });
+    const changed = (await emp.findTask(id))!;
+    assert.equal(await currentCodingDesign(store,restored,changed),undefined);
+    assert.equal((await gate.before(changed,[call("edit",{path:"src/list.ts"})],signal))?.value.code,"coding_plan_ready");
+    assert.equal((await gate.before(changed,[proposal()],signal))?.value.code,"coding_review_ready");
+    assert.deepEqual(roles,["verifier","planner","verifier"]);
+  } finally {
+    await engine.close();
+    await store.close();
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+
+test("startup upgrades dormant advice in bounded pages without rewriting messages or stale verdicts",async()=>{
+  const dir=await mkdtemp(join(tmpdir(),"vega-advice-upgrade-"));
+  const db=join(dir,"state.db");
+  let store=await Store.open(db);
+  const rows=async()=>store.all("SELECT id,data FROM objects WHERE kind=? ORDER BY id",CODING_ADVISER_GATE_KIND);
+  try {
+    const root=await store.newSession({asyncCoordinator:true,codingAdvisersV1:true,codingDesignV2:true,cwd:dir});
+    const commit="a".repeat(40);
+    const design={revision:7,approach:"复用旧入口",criteria:[
+      {id:"D1",decision:"保留分页",acceptance:"空列表返回 []",basis:"implementation"},
+      {id:"D2",decision:"运行检查",acceptance:"npm test",basis:"verification"},
+      {id:"D3",decision:"核验历史",acceptance:"核对指定提交",basis:"artifact",commit},
+      {id:"D4",decision:"窄屏检查",acceptance:"按钮可见",basis:"browser"},
+    ]};
+    const msg={role:"user" as const,text:"原始要求保留不变。"};
+    await store.append(root.id,msg);
+    const original=await store.messages(root.id);
+    await store.transaction(async()=>{
+      for (let i=0;i<105;i++)
+        await store.save(CODING_ADVISER_GATE_KIND,"v1-"+i,{plan:"scope",kind:"coding",legacyPlan:"保留接口，修复第 "+i+" 项。"});
+      await store.save(CODING_ADVISER_GATE_KIND,root.id,{kind:"coding",plan:"scope",framePlan:true,design,
+        designReview:{key:"obsolete",findings:[{id:"D1",status:"aligned"}]},verify:{ready:true},
+        legacyPlan:"stale plan",reviewRepair:{key:"old"},correctedReviewKey:"old"});
+      await store.save(CODING_ADVISER_GATE_KIND,"malformed",{plan:"scope",kind:"coding",legacyPlan:'{"approach":',verify:{ready:true}});
+    });
+    const boot=async()=>{
+      await store.close();
+      store=await Store.open(db);
+      const engine=await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(),""));
+      await engine.close();
+    };
+    await boot();
+    const first=await rows();
+    assert.equal(first.length,107);
+    assert.equal(first.filter(r=>JSON.parse(r.data).design?.format==="text").length,106);
+    const saved=await store.object(CODING_ADVISER_GATE_KIND,root.id);
+    assert.equal(saved.design.revision,7);
+    assert.equal(saved.plan,"scope");
+    assert.equal(saved.framePlan,true);
+    assert.match(saved.design.approach,/保留分页：空列表返回 \[\]/);
+    assert.doesNotMatch(saved.design.approach,/stale plan/);
+    assert.deepEqual(saved.design.criteria.slice(1),design.criteria.slice(1));
+    for (const key of ["legacyPlan","verify","designReview","reviewRepair","correctedReviewKey"]) assert.ok(!(key in saved));
+    const bad=await store.object(CODING_ADVISER_GATE_KIND,"malformed");
+    assert.equal(bad.unreadableAdvice,'{"approach":');
+    assert.ok(!bad.plan && !bad.design && !bad.verify);
+    await boot();
+    assert.deepEqual(await rows(),first);
+    assert.deepEqual(await store.session(root.id),root);
+    assert.deepEqual(await store.messages(root.id),original);
+  } finally { await store.close(); await rm(dir,{recursive:true,force:true}); }
 });

@@ -127,10 +127,7 @@ engine.providers.chat = async (_model, _sys, _messages, _tools, _sig, _emit, sid
   if (scene === "planner") {
     return {
       role: "assistant",
-      text: JSON.stringify({
-        approach: "Review the handoff request and complete it cleanly.",
-        criteria: [{ decision: "Complete handoff", acceptance: "Summary reported", basis: "direct" }],
-      }),
+      text: "Review the handoff request and complete it cleanly. Report the summary.",
     };
   }
   if (scene === "verifier") {
@@ -138,9 +135,7 @@ engine.providers.chat = async (_model, _sys, _messages, _tools, _sig, _emit, sid
     const ref = packet.sources?.at(-1)?.ref;
     return {
       role: "assistant",
-      text: JSON.stringify({
-        findings: [{ id: "D1", status: "aligned", note: "已核对任务结果", refs: ref ? [ref] : [] }],
-      }),
+      text: "通过\n已核对任务结果。"+(ref || ""),
     };
   }
   if (scene === "delivery-review") {

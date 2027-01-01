@@ -68,7 +68,7 @@ async function fixture(activeOwner = true, mainPool: string[] = []) {
         throw Error("independent delivery model is retired");
       }
       if (!realAdvisorFixture && role === "planner") return Promise.resolve({role:"assistant", text:"Plan the requested implementation and check its result."});
-      if (!realAdvisorFixture && role === "verifier") return Promise.resolve({role:"assistant", text:'{"ready":true,"note":"Compared the fixture work and evidence."}'});
+      if (!realAdvisorFixture && role === "verifier") return Promise.resolve({role:"assistant", text:"通过\nCompared the fixture work and evidence."});
       return provider.apply(engine.providers, args);
     };
     try { await employee.run(current); } finally { engine.providers.chat = provider; store.newSession = newSession; }

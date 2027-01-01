@@ -48,7 +48,7 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
     const absent="f".repeat(aHead.length);
     let frame:"A"|"B"|"C"="A", turns=0, auditsB=0, verifiedB=0, inheritedSeq=0, repaired=false, checkedPin=false;
     const marker="A historical note sentinel never belongs to B's review";
-    const answer=(obj:unknown)=>({role:"assistant" as const,text:JSON.stringify(obj)});
+    const answer=(text:string)=>({role:"assistant" as const,text});
     engine.providers.chat=async (model,system,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
       if(scene==="planner" || scene==="verifier"){
         const envelope=readAdvisorPacket(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!);
@@ -57,21 +57,17 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
           else assert.ok(envelope.frame?.taskId);
           assert.doesNotMatch(JSON.stringify(rows),/frameAOnlyChoice|historical note sentinel|frame-a-retired/);
         }
-        if(frame==="C"&&scene==="planner")return answer({approach:"Verify only explicitly requested local commit objects.",criteria:[
-          {decision:"Check the first object.",acceptance:"Verify its full commit identity.",basis:"artifact",commit:aHead},
-          {decision:"Check the second object.",acceptance:"Verify its full commit identity.",basis:"artifact",commit:absent},
-        ]});
-        if(scene==="planner")return answer({approach:"Read the current assigned implementation.",criteria:[
-          {decision:frame==="A"?"Inspect first route implementation.":"Verify use of currentBChoice.",acceptance:"Read the source implementation."},
-          ...(frame==="B" ? [{decision:"Incorrectly added old object outside the task.",acceptance:"Check A anyway.",basis:"artifact",commit:aHead}] : []),
-        ]});
+        if(frame==="C"&&scene==="planner")return answer("Verify only explicitly requested local commit objects.\n提交验收："+aHead+"\n提交验收："+absent);
+        if(scene==="planner")return answer("Read the current assigned implementation. "+
+          (frame==="A"?"Inspect first route implementation.":"Verify use of currentBChoice.")+
+          (frame==="B"?"\n提交验收：Check A anyway. "+aHead:""));
         const packet=readVerifierPacket(envelope.question);
         if(frame==="C"){
           assert.equal(packet.receipts,undefined);
           assert.equal(packet.design,undefined);
           assert.ok(JSON.parse(packet.goal).request.includes(aHead));
           assert.ok(!JSON.stringify(packet.sources).includes(aHead));
-          return answer({findings:[{id:"D1",status:"aligned",note:"The approach uses local Git identity checks."}]});
+          return answer("通过\nThe approach uses local Git identity checks.");
         }
         const source=packet.sources.find((p:any)=>p.kind==="implementation");
         assert.ok(source);
@@ -81,7 +77,7 @@ test("a Git follow-up can recall the prior frame but Git, advisers and audit req
           assert.match(source.detail,repaired?/currentBChoice/:/wrongCurrentChoice/);
           assert.ok(Number(source.ref.split("#")[1])>inheritedSeq);
         }
-        return answer({findings:[{id:"D1",status:frame==="B"&&!repaired?"deviation":"aligned",note:frame==="B"&&!repaired?"Current route implementation differs.":"Current source matches.",refs:[source.ref]}]});
+        return answer(frame==="B"&&!repaired?"未通过\nCurrent route implementation differs.":"通过\nCurrent source matches.");
       }
       if(scene==="delivery-review"){ throw Error("retired independent model audit invoked"); }
       assert.ok(++turns<12);
