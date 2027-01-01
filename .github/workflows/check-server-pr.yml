@@ -205,6 +205,7 @@ jobs:
           node --import tsx --test --test-concurrency=1 --test-timeout=30000
           tests/chat-stickers.test.ts
           tests/sticker-proposal.test.ts
+          tests/standalone-chat-sticker-http.test.ts
           tests/soul.test.ts
           tests/responses-dynamic.test.ts
       - name: Avatar collections, original assets and animation regressions

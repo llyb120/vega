@@ -37,21 +37,29 @@ test("real Vue chat sticker fallback reloads the next message and never loops on
       const check=(cond,error)=>{if(!cond)throw Error(error)};
       const wait=async(fn,error)=>{for(let i=0;i<200;i++){if(fn())return;await new Promise(r=>setTimeout(r,20));}throw Error(error)};
       const row=(seq,kind,variant)=>({role:'assistant',seq,at:seq,text:'正常回复',sticker:{role:'coder',kind,...(variant?{variant}:{})}});
-      const data=reactive({message:row(1,'thanks','hug'),groupId:''});
+      const restored=sessionStorage.getItem('standalone-sticker');
+      const data=reactive({message:restored?JSON.parse(restored):row(1,'thanks','hug'),groupId:''});
       const app=createApp({render:()=>h(ChatMessage,{...data,name:'bot',employeeId:'e1'})}).use(vaporInteropPlugin);
       const img=()=>document.querySelector('.chat-sticker');
       const src=()=>img()?.getAttribute('src');
       try {
         app.mount('#app');await nextTick();
+        if(restored){
+          await wait(()=>src()==='/avatars/stickers/coder-cheer.webp'&&img()?.naturalWidth===256,'standalone image missing after reload');
+          check(document.querySelectorAll('.chat-sticker').length===1&&!document.querySelector('.chat-bubble'),'reload must show exactly one image without an empty bubble');
+          out.textContent='ok';
+        }else{
         check(src()==='/avatars/stickers/coder-hug.webp','variant initial source');
         await wait(()=>src()==='/avatars/stickers/coder-thanks.webp'&&img()?.naturalWidth===256,'legacy fallback did not decode');
         check(img().alt.includes('比心'),'alt describes fallback, not missing art');
-        data.message=row(2,'thanks','hug');await nextTick();
+        data.message={...row(2,'thanks','hug'),text:''};await nextTick();
         check(src()==='/avatars/stickers/coder-hug.webp','failure from previous message leaked');
+        check(!document.querySelector('.chat-bubble'),'sticker alone should not produce an empty text bubble');
         await wait(()=>src()==='/avatars/stickers/coder-thanks.webp'&&img()?.naturalWidth===256,'second fallback did not decode');
-        data.message=row(3,'cozy','cry');await nextTick();
+        data.message={...row(3,'cozy','cry'),text:''};await nextTick();
         check(src()==='/avatars/stickers/coder-cry.webp','cry misclassified');
         await wait(()=>!img(),'both failed should hide without looping');
+        check(document.querySelector('.chat-sticker-label')?.textContent.includes('哭哭'),'standalone art failure needs a visible description');
         data.message=row(4,'thanks');await nextTick();
         await wait(()=>src()==='/avatars/stickers/coder-thanks.webp'&&img()?.naturalWidth===256,'old history did not decode');
         data.groupId='g';await nextTick();check(!img(),'group must not show sticker');
@@ -65,7 +73,9 @@ test("real Vue chat sticker fallback reloads the next message and never loops on
           await wait(()=>src()==='/avatars/stickers/doctor-think.webp'&&img()?.naturalWidth===256,'new doctor art did not decode');
           check(img().alt.includes('思考'),'exact doctor variant label');
         }
-        out.textContent='ok';
+        sessionStorage.setItem('standalone-sticker',JSON.stringify({...row(8,'cheer'),text:''}));
+        location.reload();
+        }
       } catch(error){out.textContent=error.stack||String(error)}
       finally{app.unmount()}
     `);

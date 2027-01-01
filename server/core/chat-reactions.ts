@@ -24,6 +24,13 @@ export function socialCue(text: string): LegacyStickerKind | undefined {
   if (cue && !rest.replace(socialWords, "")) return cue;
 }
 
+/** A standalone gesture must cover the whole request, not praise introducing a work item. */
+export function standaloneStickerTurn(text: string): boolean {
+  const s = text.trim();
+  return !!socialCue(s) || /^(?:棒|赞|好耶|耶+|你好|您好|嗨+|早安|早上好|晚上好|再见|拜拜|hi|hello|bye|nice|awesome|(?:请)?(?:给我)?(?:发|来)(?:一[个张])?(?:贴纸|表情包))[！!。~～\s]*$/iu.test(s) ||
+    /^(?:[👍👏🎉🥳🤣😂❤🥰🤗👋😁🙌✨💪😊🎊⭐🌟][\uFE0F\u{1F3FB}-\u{1F3FF}]*){1,8}$/u.test(s);
+}
+
 export function stickerPreference(text: string): boolean | undefined {
   const clean = text.trim().replace(/[。！!~～]+$/u, "");
   if (/^(?:以后|接下来)?(?:请|你)?(?:不要|别|不用|禁止|停止)(?:再)?(?:给我)?(?:发|发给我|发送|用|使用)(?:任何)?(?:表情包|贴纸)(?:了|啦)?$/.test(clean)) return false;

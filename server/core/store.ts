@@ -1,3 +1,4 @@
+import { projectChatSticker } from "../../shared/employee-stickers";
 import { createHash } from "node:crypto";
 import * as localFs from "node:fs/promises";
 import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
@@ -156,7 +157,7 @@ export function isUnreadAssistantMessage(m: Partial<Message> | undefined): boole
   if (!m || m.role !== "assistant" || m.notice) return false;
   if (Array.isArray(m.calls) && m.calls.length > 0 && !m.delivery) return false;
   if (m.progress && !m.delivery && !m.deliveryVersion) return false;
-  return Boolean(m.text?.trim() || m.delivery || m.images?.length);
+  return Boolean(m.text?.trim() || m.delivery || m.images?.length || (!m.error && !m.group && projectChatSticker(m.sticker)));
 }
 export function isUnreadMessage(m: Partial<Message> | undefined, user: string): boolean {
   if (!m || m.notice) return false;

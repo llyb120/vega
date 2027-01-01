@@ -182,7 +182,8 @@ function artifactSummaryMessage(artifact: TriggerArtifact, rawText: string) {
 import { assert, clip, Redactor, ResponseByteLimitError, sleep, type Obj } from "./util";
 import { usageScope, type OutputLengthDiagnostic } from "./request-usage";
 import { opaqueHasStickerText, StickerProjection, stickerTurnHint, stickerTurnKey } from "./sticker-proposal";
-import type { StickerKind } from "../../shared/employee-stickers";
+import { chatStickerImage, stickerGesture, type StickerKind } from "../../shared/employee-stickers";
+import { standaloneStickerTurn } from "./chat-reactions";
 import { reserveChatSticker, seriousStickerContext, buildHiddenToneHint, flushSoulUpdates, isTechnicalCorrection, queueObserveUserMessage } from "./soul";
 
 function modelScene(config: Config, session: Pick<Session, "scene" | "asyncCoordinator" | "phaseRole">) {
@@ -2890,6 +2891,7 @@ export class Engine {
     let dmCadenceCandidate=false,dmRsiControlCandidate=false;
     let dmQuoteDecision:QuoteDecision|undefined;
     let dmReactionKey: string | undefined;
+    let dmStandaloneSticker = false;
     let dmReactionTaskId: string | undefined;
     let dmObservation: Promise<void> | undefined;
     let dmTurnTopicTaskId: string | undefined;
@@ -3742,6 +3744,7 @@ export class Engine {
                 !!latestChat.text?.trim() && !seriousStickerContext(latestChat.text) &&
                 !latestChat.text.includes("[[rx:") && !latestChat.text.includes("[[bubble:")
                 ? stickerTurnKey(key, dmActor, latestChat.seq) : undefined;
+              dmStandaloneSticker = !!dmReactionKey && !latestChat.quote && !latestChat.topicTaskId && standaloneStickerTurn(latestChat.text!);
               dmReactionTaskId = undefined;
               dmTurnTopicTaskId = latestChat.topicTaskId;
               dmTurnTaskIds.clear();
@@ -4142,7 +4145,11 @@ export class Engine {
           const media = await tools!.context.state();
           nativeFallback = !!media.videoNativeFallback;
           return Promise.all(canonicalView.map(async (m, index) => {
-            if (m.cliActivity || m.diagnostics || m.sticker || m.bubbleParts) { const { cliActivity, diagnostics, sticker, bubbleParts, ...rest } = m; m = rest; }
+            if (m.cliActivity || m.diagnostics || m.sticker || m.bubbleParts) {
+              const { cliActivity, diagnostics, sticker, bubbleParts, ...rest } = m;
+              const gesture = sticker && m.role === "assistant" && !m.text?.trim() && chatStickerImage(sticker)?.alt;
+              m = gesture ? { ...rest, text: `（已发贴纸：${gesture}）` } : rest;
+            }
             if (m.images?.length) m = this.applyImageOverrides(m, media.sanitizedImages);
             if (m.role === "tool" && m.privateResultRef && !m.error) {
               let secret = secrets.get(m.privateResultRef);
@@ -4293,6 +4300,8 @@ export class Engine {
         const reactionKey = !wrapUpTurn && !combinedPhaseNotice && !state.phase &&
           !dmTurnTaskIds.size && !dmCreatedIds.size ? dmReactionKey : undefined;
         let proposal: StickerKind | undefined;
+        let proposalOnly = false;
+        const allowSolo = !!reactionKey && dmStandaloneSticker && !dmReactionTaskId;
         let proposedBubbles: string[] | undefined;
         const emptyRecoveryHint = session.phaseRole
           ? "[运行提示：上一段生成未返回正文或工具调用，不能算完成。请继续执行本阶段委派任务中尚未完成的必要工具调用与核验；已执行的操作以历史工具结果为准，不得重放；仅当全部目标完成或遇到真实阻塞需以 [BLOCKED] 交回时再汇报结论。]"
@@ -4359,15 +4368,16 @@ export class Engine {
             }
             if ((lengthRecovery || protocolRetried || protocolResume) && state.steer.length) continue modelTurn;
             // Each upstream retry gets a fresh decoder. Nothing from a failed attempt is committed.
-            const live = dmActor ? new StickerProjection(reactionKey) : undefined;
+            const soloAttempt = allowSolo && !repair && !protocolResume && !protocolRetried;
+            const live = dmActor ? new StickerProjection(reactionKey, soloAttempt) : undefined;
             const thought = live ? new StickerProjection(reactionKey) : undefined; // redact, never select from reasoning
-            let sawText = false, streamOpen = true;
+            let sawText = false, sawVisibleText = false, streamOpen = true;
             const stream: Emit = live ? (type, data) => {
               if (!streamOpen || control.signal.aborted) return;
               if ((type !== "text_delta" && type !== "thinking_delta") || typeof data !== "string") { emit(type, data); return; }
               if (type === "text_delta" && data) sawText = true;
               const visible = (type === "text_delta" ? live : thought!).push(data);
-              if (visible) emit(type, visible);
+              if (visible) { if (type === "text_delta" && visible.trim()) sawVisibleText = true; emit(type, visible); }
             } : emit;
             if (lengthRecoveryEligible && !lengthRetryUsed)
               lengthAttempt = { rows: requestView, definitions, calibration: ctxCalibration };
@@ -4386,7 +4396,7 @@ export class Engine {
               tools.context.historyOptions(),
               ctxCalibration,
               lengthRecovery ? lengthRecoveryHint : (protocolRetried || protocolResume) ? PROTOCOL_REPAIR_HINT :
-                repair?.hint ?? (reactionKey ? stickerTurnHint(reactionKey) : undefined),
+                repair?.hint ?? (reactionKey ? stickerTurnHint(reactionKey, soloAttempt) : undefined),
               protocolProjection ? (protocolGuard ? true : "isolate") : chatDsml && definitions.length ? "dsml" : false,
             ).finally(() => { streamOpen = false; });
             if (protocolRetried || protocolResume) {
@@ -4450,7 +4460,7 @@ export class Engine {
               if (tail) emit("text_delta", tail);
               // A nonstreaming provider has no deltas. Its final text is the authority for
               // committing a sticker; never use a preview, provisional delta or provider sticker.
-              const final = new StickerProjection(reactionKey);
+              const final = new StickerProjection(reactionKey, soloAttempt);
               const rawText = reply.text || "";
               const body = final.push(rawText);
               const cleaned = final.finish();
@@ -4463,8 +4473,9 @@ export class Engine {
               proposedBubbles = turnAttempts === 1 && !reply.calls?.length && (!sawText || sameBubbles(cleaned.bubbles, streamedBubbles))
                 ? cleaned.bubbles
                 : undefined;
-              if (!reply.text?.trim() && !reply.calls?.length && !reply.images?.length && !reply.files?.length && !reply.preview && rawText.trim()) {
-                // A control line is never a replacement for a reply.
+              proposalOnly = !!proposal && !reply.text?.trim() && !sawVisibleText && !tail.trim();
+              if (!proposalOnly && !reply.text?.trim() && !reply.calls?.length && !reply.images?.length && !reply.files?.length && !reply.preview && rawText.trim()) {
+                // A malformed, unscoped or unconfirmed control frame is not a reply.
                 reply = { ...reply, text: "模型没有返回回复正文，请重试。", error: true };
               }
             }
@@ -4845,7 +4856,7 @@ export class Engine {
           !state.phase && !state.steer.length && !reply.calls?.length && !reply.error && !reply.images?.length &&
           !reply.files?.length && !reply.preview && reply.role === "assistant" &&
           (!safeFinishReason || /^(stop|end_turn|complete|completed)$/i.test(safeFinishReason)) &&
-          Boolean(reply.text?.trim());
+          (Boolean(reply.text?.trim()) || (proposalOnly && !dmTopicTaskId));
         const reaction = dmCasualEligible && proposal ? proposal : undefined;
         const bubbleParts = dmCasualEligible && !dmTopicTaskId && proposedBubbles ? proposedBubbles.map((part) => String(redact.value(part))) : undefined;
         dmReactionKey = undefined; // No follow-up after a tool call, dispatch or approval.
@@ -4861,8 +4872,12 @@ export class Engine {
           const sticker = reaction && topicStillDone && dmActor && employeeProfile && !state.steer.length
             ? await reserveChatSticker(this.store, employeeProfile.id, dmActor, employeeProfile.avatar, reaction, Date.now(), { session: key, seq: dmTurnUserSeq })
             : undefined;
+          // Do not retry a model/tool turn just because the recipient muted or throttled art.
+          const fallback = proposalOnly && !sticker && !reply.text?.trim() && !reply.images?.length && !reply.files?.length && !reply.preview
+            ? reaction && !state.steer.length ? { text: stickerGesture(reaction) } : { text: "模型没有返回回复正文，请重试。", error: true }
+            : undefined;
           const saved=await this.store.append(key, {
-            ...redactMessage(replyWithoutDiag, redact),
+            ...redactMessage(replyWithoutDiag, redact), ...fallback,
             ...(sticker ? { sticker } : {}),
             ...(bubbleParts ? { bubbleParts } : {}),
             ...(safeFinishReason ? { finishReason: safeFinishReason } : {}),
@@ -4894,6 +4909,7 @@ export class Engine {
           if (await refreshDm()) continue;
           throw Error("任务上下文已清理，本轮回复未提交，请重新发送");
         }
+        if (proposalOnly && !savedReply.sticker) Object.assign(reply, { text: savedReply.text, error: savedReply.error });
         tools.runtimeCallSeq=savedReply.seq;
         if (isEmployeeDm) this.employeeMessage(session.employeeId!, key, savedReply);
         emit(
