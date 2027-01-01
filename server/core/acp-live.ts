@@ -102,7 +102,9 @@ export function samplePassingRows(raw: string, exit: number) {
   if (passed < 8 || failed < 0 || (failed === 0) !== (exit === 0) ||
       count(0,"tests") !== passed + failed || count(1,"suites") !== 0 ||
       count(4,"cancelled") !== 0 || count(5,"skipped") !== 0 || count(6,"todo") !== 0 ||
-      !lines[summary+7]?.startsWith("ℹ duration_ms ")) return;
+      !/^ℹ duration_ms [0-9]+(?:\.[0-9]+)?\r?$/.test(lines[summary+7] ?? "") ||
+      lines.slice(summary+8).some(line => line.startsWith("ℹ tests "))) return;
+  if (lines.slice(0, summary).filter(line => line.startsWith("✖ ")).length !== failed) return;
   const ids: number[] = [];
   for (let i = 0; i < summary; i++)
     if (/^✔ .+ \([0-9]+(?:\.[0-9]+)?ms\)\r?$/.test(lines[i])) ids.push(i);
@@ -172,14 +174,43 @@ export function profitable(saved: number, suffix: number, reads: number) {
   return saved * 4 > suffix + 512 + Math.min(4, reads) * saved;
 }
 
+// Lossless shorthand for adjacent grep/rg records. A literal marker or a
+// non-record breaks the run. Never remove a line number, separator or payload.
+export function compactPaths(text: string) {
+  if (text.length > 32768 || !text.includes("/")) return;
+  const bytes = Buffer.byteLength(text);
+  if (bytes < 512 || bytes > 32768 || text.includes("\0") || /(?:^|\n)=[-:]/.test(text)) return;
+  const lines = text.split("\n");
+  let prior = "", saved = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const match = /^([A-Za-z0-9_@./-]{8,256}\.[A-Za-z0-9_]{1,12})(?::[0-9]{1,10}:|-[0-9]{1,10}-)/.exec(line);
+    const path = match?.[1] ?? "";
+    if (path && path === prior && path.includes("/")) {
+      lines[i] = "=" + line.slice(path.length);
+      saved += path.length - 1;
+    }
+    prior = path;
+  }
+  if (saved >= 256) return "[= repeats the preceding file path]\n" + lines.join("\n");
+}
+
 export function shrinkLogs(rows: Message[], arm: Arm): Map<number, string> {
   const edits = new Map<number, string>();
   if (arm === "A") return edits;
-  for (const m of rows)
-    if (m.acpLog && m.seq && m.role === "tool" && !m.images?.length && !m.asyncPending &&
-        !m.privateResultRef && !m.historicalRead && (m.name === "bash" || m.name === "bash_poll"))
+  let archived = false;
+  for (const m of rows) {
+    if (!m.seq || m.role !== "tool" || m.images?.length || m.asyncPending ||
+        m.privateResultRef || m.historicalRead || (m.name !== "bash" && m.name !== "bash_poll")) continue;
+    if (m.acpLog) {
+      archived = true;
       edits.set(m.seq, m.acpLog.preview);
-  if (!edits.size) return edits;
+    } else if (arm === "C" && !m.error && m.text) {
+      const grouped = compactPaths(m.text);
+      if (grouped) edits.set(m.seq, grouped);
+    }
+  }
+  if (!archived) return edits;
   const groups = units(rows);
   const paths = new Set<string>();
   const readIds = new Set<string>();
@@ -189,7 +220,7 @@ export function shrinkLogs(rows: Message[], arm: Arm): Map<number, string> {
     if (row.acpLog) paths.add(row.acpLog.path);
     for (const call of row.calls || [])
       if (call.name === "read" && paths.has(call.arguments?.path)) readIds.add(call.id);
-    bytes.push(bytes.at(-1)! + Buffer.byteLength(row.acpLog?.preview ?? row.text ?? "") +
+    bytes.push(bytes.at(-1)! + Buffer.byteLength((row.seq ? edits.get(row.seq) : undefined) ?? row.text ?? "") +
       (row.calls ? Buffer.byteLength(JSON.stringify(row.calls)) : 0));
     const reread = row.role === "tool" && !row.error && (row.name === "recall" ||
       row.name === "search_context" || (row.name === "read" && readIds.has(row.callId || "")));

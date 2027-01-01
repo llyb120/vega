@@ -167,9 +167,31 @@ test("C samples only timed passes in a complete spec report", () => {
   assert.ok(body.includes("case 0") && body.includes("case 7") && !body.includes("case 3"));
   assert.ok(body.endsWith(report.slice(report.indexOf("warning:"))));
   assert.equal(samplePassingRows(report, 0), undefined);
+  for (const invalid of [report.replace("duration_ms 50","duration_ms ..."),
+    report.replace("✖ failed","other"),report + "\nℹ tests 1"])
+    assert.equal(samplePassingRows(invalid,1),undefined);
   assert.equal(samplePassingRows(report.replace("pass 8","pass 7"), 1), undefined);
   assert.equal(samplePassingRows(report.replace("skipped 0","skipped 1"), 1), undefined);
   assert.equal(samplePassingRows(report.replace("✔ case 4","other"), 1), undefined);
   assert.equal(testReport(report, 1, "C"), undefined);
   assert.equal(reportPreview(body, "", 1), undefined);
+});
+
+test("path shorthand is reversible, preserves context and resets across gaps", () => {
+  const p = "src/alpha-beta/components/File.tsx";
+  const q = "src/alpha-beta/components/Other.tsx";
+  const raw = [p+":10:中文", p+"-11-   ", "--", ...Array.from({length:16}, (_,i)=>q+":"+(100+i)+":v="+i),
+    "warning",q+":123:keep", p+":124:end"].join("\r\n");
+  const row: Message = {role:"tool",seq:4,name:"bash",text:raw};
+  const shown = shrinkLogs([row],"C").get(4)!;
+  assert.ok(shown.includes(p+":10:中文\r\n=-11-   \r\n--\r\n"+q+":100:v=0\r\n=:101:v=1"));
+  assert.ok(shown.endsWith("warning\r\n"+q+":123:keep\r\n"+p+":124:end"));
+  const restored = shown.split("\n").slice(1).map(l=>l.startsWith("=") ?
+    (l.startsWith("=-") ? p : q)+l.slice(1) : l).join("\n");
+  assert.equal(restored,raw);
+  assert.equal(row.text,raw);
+  for (const arm of ["A","B"] as const) assert.equal(shrinkLogs([row],arm).size,0);
+  for (const change of [{text:raw+"\n=:55:literal"},{text:"\0"+raw},{text:p+":1:tiny"},
+    {name:"read"},{asyncPending:true},{error:true},{privateResultRef:"p"},{historicalRead:true}])
+    assert.equal(shrinkLogs([{...row,...change} as Message],"C").size,0);
 });
