@@ -108,3 +108,9 @@ test("short diagnostics share a byte budget and long lines keep end identifiers"
   assert.ok(sample.includes("module p") && sample.includes("final-reference"));
   assert.ok(Buffer.byteLength(sample)<=8192);
 });
+
+test("counter normalization never merges distinct failure IDs", () => {
+  const padding = "working\n".repeat(6000);
+  const result=logPreview(padding+"error: ref aabbcc22\nerror: ref aabbcc33\n"+padding,path,1,"B")!;
+  assert.ok(result.includes("aabbcc22") && result.includes("aabbcc33"));
+});

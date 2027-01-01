@@ -31,14 +31,17 @@ export function logPreview(raw: string, path: string, exit: number, arm: Arm) {
     const after = line.slice(at);
     const sample = edge(line.slice(0, at), 120, true) + (Buffer.byteLength(after) <= 480
       ? after : edge(after, 320) + " […] " + edge(after, 152, true));
-    const key = sample.replace(/\b[a-fA-F0-9]{6,}\b|[0-9]+/g, "#");
+    const key = match ? sample : sample.replace(/\b[a-fA-F0-9]{6,}\b|[0-9]+/g, "#");
     const hit = shapes.get(key);
     if (hit) { hit.count++; continue; }
     if (shapes.size >= 128) return; // High diversity, e.g. source or data. Keep baseline.
     shapes.set(key, {line:i+1, sample, count:1, diagnostic:!!match});
   }
   const ranked = [...shapes.values()].filter(x=>x.diagnostic || x.count === 1);
-  if (!ranked.some(x=>x.diagnostic) && (lines.length < 100 || ranked.length > 6)) return;
+  // Highly repetitive progress with a few unique status lines is still a log.
+  // Do not collapse separate error codes, paths or identifiers into one hit.
+  if (!ranked.some(x=>x.diagnostic) && (lines.length < 100 ||
+      ![...shapes.values()].some(x => x.count >= lines.length / 2))) return;
   // Bound by bytes, not a fixed line count. Do not drop distinct diagnostics
   // to make the new preview fit: use the normal archive view on overflow.
   const hits = ranked.map(x=>"L"+x.line+" "+x.sample);
