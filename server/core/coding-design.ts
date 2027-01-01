@@ -379,8 +379,33 @@ export function parsePlannerOutput(answer: string, revision: number, pending?: s
 export function reconNotice(r: PlannerReconNeeded) {
   return "规划暂缓（前置条件未就位，尚未生成实现方案，不新增授权）\n缺口：" + r.missing + "\n请先完成探查：" + r.nextRecon;
 }
+// Old saved plans also carry the planner's original heading. Never infer intent
+// from a mention in the body, a code example or the current task classification.
+// Bind unambiguous user-requested checks to the same normalized labels
+// used by designEvidence. This only inspects receipts. It never runs text.
+export function missingRequestedChecks(request: string, results: readonly Pick<Proof, "subject" | "detail">[]) {
+  if (/```|~~~/.test(request)) return [];
+  const required = new Set<string>();
+  for (const clause of request.split(/[。！；;\n]/u)) {
+    if (clause.length > 256) continue;
+    const match = /^\s*(?:请|然后|并|并且|最后|再)?\s*(?:执行|运行|跑一下|跑|run\s+|execute\s+)\s*(?:`([^`]+)`|([a-zA-Z.][\w. /@:-]*?))(?:\s*(?:并报告结果|并汇报结果|并确保通过|并确认通过|并通过|[.]))?\s*$/i.exec(clause);
+    const command = (match?.[1] || match?.[2] || "").trim();
+    const label = command && checkLabel(command);
+    // Only standalone canonical commands. A prose suffix, file arguments
+    // and private script names must not be inferred as mandatory targets.
+    if (label && command === label && !label.includes(" && ")) required.add(label);
+  }
+  return [...required].filter(label => {
+    const last = results.findLast(r => r.subject.split(" && ").includes(label));
+    return !last || !/^(?:job \d+ )?exit=0$/.test(last.detail);
+  });
+}
+
+export function isResearchDesign(d?: Design) {
+  return d?.format === "text" && /^调研方案(?:[：:\s（(。—-]+|$)/.test(heading(d.approach.split("\n", 1)[0]));
+}
 export function designNotice(d: Design) {
-  if (d.format === "text") return [(heading(d.approach.split("\n", 1)[0]) === "调研方案" ? "调研方案 v" : "实现方案 v") + d.revision + "（不新增授权）", d.approach,
+  if (d.format === "text") return [(isResearchDesign(d) ? "调研方案 v" : "实现方案 v") + d.revision + "（不新增授权）", d.approach,
     ...d.criteria.filter(c => c.basis !== "implementation").map(c => c.decision + "：" + c.acceptance)].join("\n");
   return "实现方案 v"+d.revision+"（设计约束，不是步骤，不新增授权）\n"+d.approach+"\n"+d.criteria.map(c=>c.id+" "+c.decision+"；验收："+c.acceptance).join("\n");
 }

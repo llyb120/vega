@@ -7,7 +7,10 @@ export function architectureQuery(task:string){return /架构|主链路|整体|�
 export function locationOnlyQuery(task:string){
   const location=/定位|位置|在哪|\bwhere\b|\blocations?\b/i.test(task);
   const expanded=/完整(?:实现|代码|函数|正文)|(?:展开|返回|查看|给出)(?:完整)?(?:实现|正文|函数体)|调用链|依赖实现|\b(?:full|complete)\s+(?:implementation|body)\b|\b(?:show|return|include)\s+(?:the\s+)?(?:implementation|body|dependencies)\b/i.test(task);
-  return location&&!expanded;
+  // A change request may also ask where the behavior lives. Match an
+  // affirmative instruction at a clause boundary, not identifiers or negations.
+  const change=/(?:^|[。！？；，,;!\n])\s*(?:(?:请|帮我|请帮我|同时|并|再|直接)\s*){0,3}(?:修复|更改|改造|新增|修改|重构)(?!位置|点|处|记录|历史|说明)|(?:^|[.!?;\n])\s*(?:please\s+)?(?:fix|refactor|implement|modify|change)\s+\S/i.test(task);
+  return location&&!expanded&&!change;
 }
 export function explicitCodeNames(task:string,limit=12):string[]|undefined{
   const names=new Set<string>();
