@@ -311,13 +311,13 @@ test("stage expert sees scoped authority only for opted-in current frame; disabl
       return {role:"assistant",text:JSON.stringify({approach:"核对当前源声明",criteria:[{decision:"只查看 current.ts",acceptance:"读到当前值"}]})};
     }
     if(++main===1) return call("scope","task_progress",{message:"核对范围",alignment:{goal:"只查询当前源声明",acceptance:"读到当前值",counterexample:"误查其他模块"}});
-    if(main<=3) return call("read"+main,"read",{path:join(dir,"fixture/current.ts")});
-    assert.equal(main,4);
+    if(main===2) return call("read"+main,"read",{path:join(dir,"fixture/current.ts")});
+    assert.equal(main,3);
     return complete();
   };
   const task=await run(job.id);
   assert.equal(task.status,"done");
-  assert.equal(plans,1);
+  assert.equal(plans,0);
   const session=(await store.session(task.workSession!))!;
   const profile=await emp.profile();
   assert(activeProgressiveQuery(session,task,profile));

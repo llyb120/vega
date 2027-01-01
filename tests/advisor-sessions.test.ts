@@ -829,6 +829,7 @@ test("V2 distinguishes preparation from downloads that write a source file", asy
     }
     assert.equal(plans, 0);
     const lookup = {id:"search", name:"bash", arguments:{ command:`git -C ${workDir} grep -n --recurse-submodules -E "OpinionsSources|DataMap"` }};
+    // git grep is not classified as an independent read-only shell probe.
     assert.equal((await gate.before(t,[lookup],sig))?.value.code, "coding_plan_ready");
     assert.equal(await gate.before(t,[lookup],sig), undefined);
     assert.equal(plans, 1);
@@ -1090,9 +1091,9 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
         modelTextV1: true,
         advisorRolesFrozen: ["planner", "verifier"],
         phaseToolsFrozen: ["browser_agent", "ui_polish_agent"],
-        frozenSystem: "stale-v8-system-without-research-plan-rule",
+        frozenSystem: "stale-v12-system-without-research-plan-rule",
         frozenPrefixLayout: 1,
-        frozenSystemVersion: 8,
+        frozenSystemVersion: 12,
       });
       await emp.update((s) => {
         const t = emp.task(s, id);
@@ -1138,14 +1139,14 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
         assert.ok(mainTurns < 12);
         assert.ok(defs.some((d: any) => d.name === "consult"));
         if (mainTurns === 1) {
-          return {role:"assistant", calls:[{id:"source-probe",name:"read",arguments:{path:targetFile}}]};
-        }
-        if (mainTurns === 2) {
-          assert.equal(rows.find(r=>r.callId==="source-probe")?.codingAdvice?.status, "planned");
           return {role:"assistant",calls:[
             {id:"t1-read",name:"read",arguments:{path:targetFile}},
             {id:"t1-plan",name:"task_progress",arguments:{message:"登记计划",plan:planSteps}},
           ]};
+        }
+        if (mainTurns === 2) {
+          assert.ok(rows.some(r=>r.callId==="t1-read" && !r.error && r.text?.includes("2025-12-24")));
+          return {role:"assistant",calls:[{id:"t1-consult",name:"consult",arguments:{role:"planner",question:"根据已查到的日期下限制定实现方案"}}]};
         }
         if (mainTurns === 3) {
           assert.ok(rows.some(r=>r.callId==="t1-read" && r.text?.includes("2025-12-24")));
@@ -1238,9 +1239,9 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
       assert.deepEqual(graph.calls.map((c) => c.role), ["planner", "verifier"], "planner runs once before change-plan output and is reused for coding");
 
       const upgradedSession = await store.session(preRoot.id);
-      assert.equal(upgradedSession.frozenSystemVersion, 10, "modern coordinator upgrades its own frozen prefix version");
-      assert.doesNotMatch(observedSystems[0], /stale-v8-system/);
-      assert.match(observedSystems[0], /开始代码调研.*先单独调用 consult/);
+      assert.equal(upgradedSession.frozenSystemVersion, 13, "modern coordinator upgrades its own frozen prefix version");
+      assert.doesNotMatch(observedSystems[0], /stale-v12-system/);
+      assert.match(observedSystems[0], /第一次源码操作选 read.*先取入口原文.*同批并行 read.*下一步必须单独调用 consult.*先规划再交付/);
       assert.match(observedSystems[0], /单纯拉取仓库.*无需规划/);
       assert.ok(observedSystems.every((s) => s === observedSystems[0]), "upgraded frozenSystem stays byte-identical across subsequent turns");
     } finally {

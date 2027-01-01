@@ -732,7 +732,7 @@ test("worker executes two independent MCP queries once before planning, retainin
   } finally { await engine.close();await store.close();await rm(dir,{recursive:true,force:true}); }
 });
 
-test("code reads and writes wait for pending planner context", async () => {
+test("read-only probes can run while planning and writes wait for pending context", async () => {
   const store = await Store.open(":memory:");
   try {
     const root = await store.newSession({taskId:"a", employeeId:"b", asyncCoordinator:true, codingDesignV2:true});
@@ -752,7 +752,8 @@ test("code reads and writes wait for pending planner context", async () => {
     assert.equal(await pending([env,dirs,build]),undefined);
     assert.equal(await pending([call("read",{path:"src/records.json"}),bash("cat src/settings.yaml")]),undefined);
     assert.equal((await pending([call("edit",{path:"src/settings.yaml"})]))?.value.code,"coding_plan_pending");
-    assert.equal((await pending([call("read",{path:"src/a.ts"})]))?.value.code,"coding_plan_pending");
+    assert.equal(await pending([call("read",{path:"src/a.ts"})]),undefined);
+    assert.equal((await pending([call("read",{path:"src/a.ts"}),call("edit",{path:"src/b.ts"})]))?.value.code,"coding_recon_first");
     assert.equal((await pending([env,dirs,call("edit",{path:"src/a.ts"})]))?.value.code,"coding_recon_first");
     assert.deepEqual([...independentRecon([env,dirs,build],false,{})],[env,dirs]);
     for (const command of ["npm config set registry example", "pip config set global.index-url example",
@@ -1705,7 +1706,7 @@ test("planner recovers a first confirmable correction only in its original sessi
  }finally{await store.close();}
 });
 
-test("V2 skips checkout and builds, then plans once for source research through implementation",async()=>{
+test("V2 skips setup and first rg, then plans once when expanding a coding investigation",async()=>{
   const store=await Store.open(":memory:");
   try{
     const root=await store.newSession({taskId:"w",employeeId:"bot",asyncCoordinator:true,codingAdvisersV1:true,codingDesignV2:true});
@@ -1740,14 +1741,19 @@ test("V2 skips checkout and builds, then plans once for source research through 
 echo "=== sync call sites >13400 ==="
 rg -n "syncTemplateFromChild" server/core/employee.ts | awk -F: '$1>13400'`,
     ];
-    assert.equal((await g.before(task,[bash(queries[0])],signal))?.value.code,"coding_plan_ready");
+    const lookup = bash(queries[0]);
+    assert.equal(await g.before(task,[lookup],signal),undefined);
+    assert.deepEqual(roles,[]);
+    await store.append(root.id,{role:"assistant",calls:[lookup]});
+    await store.append(root.id,{role:"tool",callId:lookup.id,name:"bash",commandReceipt:{exit:0},text:"server/core/employee.ts:27:const deliveredRuns = []"});
+    assert.equal((await g.before(task,[bash(queries[1])],signal))?.value.code,"coding_plan_ready");
     for (const command of queries) assert.equal(await g.before(task,[bash(command)],signal),undefined);
     assert.equal(await g.before(task,[bash("git --version"),bash("echo text > src.ts")],signal),undefined);
     assert.deepEqual(roles,["planner"]);
   }finally{await store.close();}
 });
 
-test("read-only code research plans once, including call chains, architecture and root cause reports", async () => {
+test("read-only code research collects source before planning call chains, architecture and root cause reports", async () => {
   const store = await Store.open(":memory:");
   try {
     for (const probe of [call("read", {path:"src/jobs.ts"}), call("polaris",{task:"查调用链"}), call("bash",{command:"rg -n runJob src"})]) {
@@ -1760,12 +1766,18 @@ test("read-only code research plans once, including call chains, architecture an
         roles.push(role);
         assert.equal(verify,false);
         assert.match(q,/纯代码调研/);
+        assert.match(q,/function runJob/);
         return "调研方案\n从 jobs.ts 的 runJob 追踪调用方，核实失败路径。\n## 验收标准\n给出调用链及触发问题的源码位置。";
       },new Redactor(),p=>p.endsWith(".ts"));
       const gate=make();
       const report = call("task_complete",{summary:"已分析现有实现",evidence:"src/jobs.ts 调用链"});
       assert.equal((await gate.before(task,[report],signal))?.value.code,"coding_plan_needed");
-      const plan = await gate.before(task,[probe],signal);
+      assert.equal(await gate.before(task,[probe],signal),undefined);
+      assert.deepEqual(roles,[]);
+      await store.append(root.id,{role:"assistant",calls:[probe]});
+      await store.append(root.id,{role:"tool",callId:probe.id,name:probe.name,text:"src/jobs.ts:9:function runJob() {}",
+        ...(probe.name==="bash" && {commandReceipt:{exit:0}})});
+      const plan = await make().before(task,[call("read",{path:"src/caller.ts"})],signal);
       assert.equal(plan?.value.code,"coding_plan_ready");
       assert.match(plan?.value.reason,/调研方案 v1/);
       assert.equal(await make().before(task,[probe],signal),undefined);

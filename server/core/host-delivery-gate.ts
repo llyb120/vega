@@ -8,7 +8,7 @@ import { auditCriterion, isSandboxObservation, pageObservation, fileReview, miss
 import { phaseReceiptAliases, requestedMainRefs, type PhaseReceiptAlias } from "./phase-receipt-aliases";
 import { framePinnedCommits, scopedFramePhase } from "./frame-evidence";
 import { currentCodingDesign, hasCodingDesign, PLAN_DOC_EXT_RE } from "./coding-adviser-gate";
-import { designEvidence } from "./coding-design";
+import { designEvidence, missingRequestedChecks } from "./coding-design";
 import { filterRetiredRows, retiredContext } from "./retired-task-history";
 import { assignmentClosureCurrent, coverageCycle, loadTaskBrief } from "./phase-context";
 import { replyBody, replyLengthIssue, replyTarget } from "./review-input";
@@ -160,6 +160,10 @@ export class HostDeliveryGate {
       if (plannedChecks.some(c => c.basis === "verification") &&
           !checkResults.some(r => /^(?:job \d+ )?exit=0$/.test(r.detail)))
         gaps.push("方案中的检查项缺少当前工作区的成功回执。请执行相关检查或如实披露未通过、未核实的部分。");
+      if (design && hasSourceMutation) {
+        const missing = missingRequestedChecks(task.lastSupplement || task.text, checkResults);
+        if (missing.length) gaps.push("本轮明确要求的命令缺少当前版本成功回执：" + missing.join("、") + "。请检查结果或披露未核实项。");
+      }
       for (const c of plannedChecks) {
         if (c.basis === "artifact" && !proofs.some(p => p.ok && p.pinnedGit?.commit === c.commit))
           gaps.push(c.id + " 缺少本轮指定提交 " + c.commit + " 的精确 Git 对象回执。请核实该提交或明确披露缺口。");

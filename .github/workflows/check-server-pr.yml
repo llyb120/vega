@@ -101,6 +101,7 @@ jobs:
           tests/employee-session-ui.test.ts
           tests/ui-perf-fixes.test.ts
           tests/coding-adviser-gate.test.ts
+          tests/context-first.test.ts
           tests/frame-evidence.test.ts
           tests/git-sync-guard.test.ts
           tests/employee-scenes.test.ts
