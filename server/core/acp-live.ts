@@ -6,6 +6,16 @@ export function liveArm(value = process.env.VEGA_ACP_EXPERIMENT): Arm {
   return value === "B" || value === "C" ? value : "A";
 }
 
+// Only append to a new, eligible system prefix. No per-turn history edits.
+export function developmentGuide(arm: Arm, enabled = process.env.VEGA_ACP_WORKFLOW) {
+  if (arm !== "C" || enabled !== "1") return "";
+  return `
+Repository edits: use three dependent rounds when safe under tool policy.
+1. Get definition, caller and test fixture together. With shell-only access, make the FIRST call a single script combining basename resolution and exact-symbol searches with nearby lines (git grep -n -w -C4 with paths or globs). No directory guesses, whole-file dumps or separate scouting round. Fill only specific gaps.
+2. Add regression and run only that test together. Check units and boundary expectations against the source.
+3. Batch remaining edits and verification where permitted. Chain required tests, git diff --check and a scoped git diff -U1 with failure propagation. Inspect diagnostics before retrying. Only repeat for changes, incomplete evidence or transient failure. Never skip required checks.`;
+}
+
 // Measure the wire text, and never split a UTF-8 code point.
 function edge(text: string, size: number, tail = false) {
   const bytes = Buffer.from(text);
@@ -195,9 +205,21 @@ export function compactPaths(text: string) {
   if (saved >= 256) return "[= repeats the preceding file path]\n" + lines.join("\n");
 }
 
+// A later command can succeed after a failed test. This is an advisory
+// about the visible report, never a synthetic process status or a retry.
+export function developmentView(text: string, workflow: boolean) {
+  if (workflow && text.length <= 32768 && text.includes("ℹ fail ") &&
+      /(?:^|\n)ℹ tests [0-9]+\r?\nℹ suites [0-9]+\r?\nℹ pass [0-9]+\r?\nℹ fail [1-9][0-9]*\r?(?:\n|$)/.test(text)) {
+    const annotated = "[Test report includes failures. Check diagnostics before treating the run as passed.]\n" + text;
+    if (Buffer.byteLength(annotated) <= 32768) return annotated;
+  }
+  return compactPaths(text);
+}
+
 export function shrinkLogs(rows: Message[], arm: Arm): Map<number, string> {
   const edits = new Map<number, string>();
   if (arm === "A") return edits;
+  const workflow = arm === "C" && process.env.VEGA_ACP_WORKFLOW === "1";
   let archived = false;
   for (const m of rows) {
     if (!m.seq || m.role !== "tool" || m.images?.length || m.asyncPending ||
@@ -206,7 +228,7 @@ export function shrinkLogs(rows: Message[], arm: Arm): Map<number, string> {
       archived = true;
       edits.set(m.seq, m.acpLog.preview);
     } else if (arm === "C" && !m.error && m.text) {
-      const grouped = compactPaths(m.text);
+      const grouped = developmentView(m.text, workflow);
       if (grouped) edits.set(m.seq, grouped);
     }
   }

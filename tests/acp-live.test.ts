@@ -195,3 +195,24 @@ test("path shorthand is reversible, preserves context and resets across gaps", (
     {name:"read"},{asyncPending:true},{error:true},{privateResultRef:"p"},{historicalRead:true}])
     assert.equal(shrinkLogs([{...row,...change} as Message],"C").size,0);
 });
+
+test("workflow hints are opt-in and never touch baseline prompts", async () => {
+  const {developmentGuide} = await import("../server/core/acp-live");
+  for (const arm of ["A", "B"] as const) assert.equal(developmentGuide(arm,"1"), "");
+  for (const flag of ["", "0", "false"]) assert.equal(developmentGuide("C",flag), "");
+  const text = developmentGuide("C","1");
+  assert.ok(text.startsWith("\n") && text.length <= 1100);
+  assert.match(text,/verification/);
+  assert.match(text,/required/);
+});
+
+test("compound shell success does not mask visible Node test failures", async () => {
+  const {developmentView} = await import("../server/core/acp-live");
+  const raw = "ℹ tests 2\r\nℹ suites 0\r\nℹ pass 1\r\nℹ fail 1\r\nactual: 2\r\nexpected: 1\r\ndiff --git a/file b/file";
+  const annotated = developmentView(raw,true)!;
+  assert.ok(annotated.startsWith("[Test report") && annotated.endsWith(raw));
+  assert.equal(developmentView(raw,false),undefined);
+  assert.equal(developmentView("ℹ fail 1",true),undefined);
+  assert.equal(developmentView(raw.replace("fail 1","fail 0"),true),undefined);
+  assert.equal(developmentView(raw+"x".repeat(32768),true),undefined);
+});

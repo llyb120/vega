@@ -52,7 +52,7 @@ import { credentialValues } from "./credentials";
 import { createHash } from "node:crypto";
 import { MCP } from "./mcp";
 import { createMcpOAuthRuntime, McpOAuthManager } from "./mcp-oauth";
-import { liveArm, logPreview, testReport, reportPreview } from "./acp-live";
+import { developmentGuide, liveArm, logPreview, testReport, reportPreview } from "./acp-live";
 import { archivedResult, compactPhaseResult, governToolText, refName, TOOL_OUTPUT_CONTEXT_MAX_BYTES, POLARIS_OUTPUT_MAX_BYTES } from "./history";
 import { polarisThinkingOffModel } from "./polaris";
 import { CHROME_TOOLS, STANDALONE_TOOLS, checkArgs, toInternal } from "./public-tools";
@@ -3347,6 +3347,10 @@ export class Engine {
           bashYieldSecs: bashYieldSecs(session),
         });
         if (frozenToolRules) built += frozenToolRules;
+        if (acpEnabled && !session.readOnly && initialToolNames.has("bash") &&
+            (!session.phaseRole || session.phaseRole === "code_agent")) {
+          built += developmentGuide(liveArm());
+        }
         if (session.phaseRole && !isAdvisorPhaseRole(session.phaseRole) && session.asyncCoordinator)
           built += "\n缺少关键事实或主控决策且无法自行核实时，单独调用 ask_parent 说明问题与依据，保留当前会话等待补充。不得自行申请外部授权或派发其他专家。";
         const epic = hadFrozenSystem ? !!session.boostFrozen : /\/variant\/niu-m$/.test(session.model || "");
