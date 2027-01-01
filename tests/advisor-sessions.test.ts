@@ -1091,9 +1091,9 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
         modelTextV1: true,
         advisorRolesFrozen: ["planner", "verifier"],
         phaseToolsFrozen: ["browser_agent", "ui_polish_agent"],
-        frozenSystem: "stale-v12-system-without-research-plan-rule",
+        frozenSystem: "stale-v10-system-without-research-plan-rule",
         frozenPrefixLayout: 1,
-        frozenSystemVersion: 12,
+        frozenSystemVersion: 10,
       });
       await emp.update((s) => {
         const t = emp.task(s, id);
@@ -1240,8 +1240,10 @@ test("V2 engine workflows: (1) coding research-stage change plan via stepOutput.
 
       const upgradedSession = await store.session(preRoot.id);
       assert.equal(upgradedSession.frozenSystemVersion, 13, "modern coordinator upgrades its own frozen prefix version");
-      assert.doesNotMatch(observedSystems[0], /stale-v12-system/);
-      assert.match(observedSystems[0], /第一次源码操作选 read.*先取入口原文.*同批并行 read.*下一步必须单独调用 consult.*先规划再交付/);
+      assert.doesNotMatch(observedSystems[0], /stale-v10-system/);
+      assert.match(observedSystems[0], /先取证再决定是否规划.*查单一位置或事实.*精确搜索或 read/);
+      assert.match(observedSystems[0], /全部关键路径.*同批并行 read.*只知道入口.*一次 polaris 作为首个源码操作/);
+      assert.match(observedSystems[0], /复杂调研.*首批取证后下一步必须单独调用 consult.*先规划再交付/);
       assert.match(observedSystems[0], /单纯拉取仓库.*无需规划/);
       assert.ok(observedSystems.every((s) => s === observedSystems[0]), "upgraded frozenSystem stays byte-identical across subsequent turns");
     } finally {

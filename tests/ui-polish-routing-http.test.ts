@@ -203,7 +203,7 @@ test("only configured scope is considered for resolved vision and modern prefix 
  const mismatched=await resolveUiPolishModel(cfg,async()=>({selection:"other/vision",supportsImages:true} as Model));
  assert.equal(mismatched.model,undefined);assert.equal(mismatched.unresolved,true);
  const ordinary={id:"fixture",taskId:"t",asyncCoordinator:true} as any;
- assert.equal(frozenSystemVersion(ordinary),10);
+ assert.equal(frozenSystemVersion(ordinary),13);
  assert.equal(frozenSystemVersion({...ordinary,phaseRole:"ui_polish_agent"}),FROZEN_SYSTEM_VERSION);
  assert.equal(frozenSystemVersion({...ordinary,taskId:undefined}),FROZEN_SYSTEM_VERSION);
  assert.equal(frozenSystemVersion({...ordinary,readOnly:true}),FROZEN_SYSTEM_VERSION);
