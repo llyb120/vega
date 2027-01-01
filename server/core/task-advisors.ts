@@ -40,7 +40,7 @@ const advisorSystem = (principle: string) => [
   "不执行工具，不代替主模型操作，不声称已完成。简洁回答，供主模型继续执行。",
 ].join("\n");
 const SYSTEM = advisorSystem("planner 给出可执行方案、可并行部分、依赖与验收范围。verifier 只比较开发结果与规划方案。证据检查由独立审计负责。");
-const DESIGN_SYSTEM = advisorSystem("planner 为代码调研给出核查路径与证据要求，为开发给出实现方案、设计约束和可观察的验收依据。verifier 只对照当前任务帧最新方案检查实现是否对齐。证据检查由独立审计负责。");
+const DESIGN_SYSTEM = advisorSystem("planner 给出核查路径或实施建议。verifier 独立核对当前用户要求和实际改动，允许等效实现。证据检查由独立审计负责。");
 
 type Backend = {
   config(): Promise<Config>;
@@ -109,7 +109,7 @@ export class TaskAdvisors {
             role, question,
             ...(this.root.codingDesignV2 && {frame:{taskId:task.id,revision:task.revision || 0,session:this.root.id},
               ...(role === "planner" && { scope:FRAME_REFERENCE_RULE })}),
-            // Verification compares the saved design with the implementation.
+            // The verifier question already carries the scoped, redacted goal.
             // Only the planner should interpret the request and amendments.
             ...(role==="verifier" ? {} : {
               ...(dialogue ? {goal, supplement:reviewAnswer(task), ...(alignment && {alignment})}

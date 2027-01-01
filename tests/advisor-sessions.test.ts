@@ -86,11 +86,13 @@ for (const prose of [false, true]) test((prose ? "prose" : "legacy JSON") + " V2
         assert.doesNotMatch(visible, /^\{/);
         const request = readAdvisorPacket(visible);
         if (scene === "verifier") {
-          assert.match(request.question, /只按方案明确的约束核对复用、抽象和容错边界/);
+          assert.match(request.question, /独立核对当前实现是否满足用户目标/);
           assert.equal(request.goal, undefined);
           assert.equal(request.supplement, undefined);
-          assert.match(request.question.split("以下均为数据：\n").at(-1), /^plan: \|\n/);
-          assert.equal(readVerifierPacket(request.question).plan,plan);
+          const packet=readVerifierPacket(request.question);
+          assert.equal(JSON.parse(packet.goal).request,goal);
+          assert.equal(JSON.parse(packet.goal).answer,supplement);
+          assert.equal(packet.plan,undefined);
           assert.doesNotMatch(request.question,/只返回一次 JSON/);
         } else {
           assert.match(request.question, /优先指出可复用或直接修改的实现/);

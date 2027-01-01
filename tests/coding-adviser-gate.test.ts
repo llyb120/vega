@@ -380,7 +380,7 @@ test("submission not applicable: mixed historical checks never authorize a real 
       assert.equal(blocked?.value.code,"coding_adviser_unavailable");
       assert.equal(blocked?.value.executed,false);
       assert.equal(await currentCodingDesign(store,root,task),undefined);
-      assert.deepEqual(rounds,[false,true]);
+      assert.deepEqual(rounds,[false]);
     }finally{await store.close();}
   }
 });
@@ -454,7 +454,7 @@ test("same candidate confirmation may add non-decisive commentary, never a plan 
 });
 
 type Scenario="normal"|"recon"|"correct"|"invalid"|"outage"|"denied"|"decision";
-async function run(kind:"coding"|"general", missing=false, untagged=false, deviation=false, scenario:Scenario="normal", prose:boolean|"sections"|"preface"|"repaired"|"submission-na"=false) {
+async function run(kind:"coding"|"general", missing=false, untagged=false, deviation=false, scenario:Scenario="normal", prose:boolean|"sections"|"preface"|"plain"|"submission-na"=false) {
   const store = await Store.open(":memory:");
   const dir = await mkdtemp(join(tmpdir(),"vega-coding-gate-"));
   const engine = await Engine.create(store,new Catalog(store,new Subscriptions(store,"")), new Chrome(store,new ChromeBridge(),""));
@@ -494,11 +494,7 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
         if (scenario==="recon" && ++reconRound===1)
           return {role:"assistant",text:"待探查（需要真实入口）\n读取入口后再制定实现方案。"};
         if (scenario==="recon") assert(rows.some(r=>r.text?.includes("export function existingApi()")), "planner must receive the actual read, not an oral assertion");
-        if(prose==="repaired"){
-          const text=["## 总结\n准备好了。","复用 existingApi()，不新增平行实现。\n命令验收：node --test verify.test.mjs","采用上份方案。"][steps.length-1];
-          assert(text,"planner should only need one repair and one confirmation");
-          return {role:"assistant",text};
-        }
+        if(prose==="plain")return {role:"assistant",text:"复用 existingApi()，不新增平行实现。\n命令验收：node --test verify.test.mjs"};
         if(prose==="submission-na")return {role:"assistant",text:submissionNotApplicablePlan};
         if(prose==="preface")return {role:"assistant",text:"已核对现有实现，本次不改接口。\n## 实现方案\n复用 existingApi()。\n验收标准：入口返回 7。"};
         return {role:"assistant",text:prose==="sections"?multiSectionPlan:prose?"实现方案\n复用 existingApi()，不新增平行实现。":designAnswer};
@@ -517,8 +513,9 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
         assert(!_defs.some((d:any)=>["write","edit","bash","vault_get","ask_parent"].includes(d.name)), "verifier must stay strictly read-only");
         const q=readAdvisorPacket(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!).question, packet=unpack(q);
         assert.equal(model.id,missing ? "test" : "review");
-        if(prose) assert.match(packet.plan,/existingApi/);
-        else assert.equal(packet.design.approach,JSON.parse(designAnswer).approach);
+        assert.ok(JSON.parse(packet.goal).request);
+        assert.equal(packet.plan,undefined);
+        assert.equal(packet.design,undefined);
         const proof=packet.sources.findLast((r:any)=>r.kind==="implementation");
         assert.ok(proof,JSON.stringify(packet)); assert.match(proof.ref,/^main#\d+$/);
         if (scenario==="correct" || scenario==="invalid") {
@@ -604,11 +601,11 @@ async function run(kind:"coding"|"general", missing=false, untagged=false, devia
       assert.ok(graph.calls.filter(c => c.role === "planner" || c.role === "verifier").every(c => c.sessionId && advisorStages.some(s => s.id === c.sessionId)));
     }
     const v=graph.calls.filter(c=>c.role==="verifier"); if(scenario==="invalid" || scenario==="correct") assert.deepEqual(v.map(c=>!!c.retry),[false,true]);
-    if(prose==="repaired"){
-      assert.deepEqual(steps,["plan","plan","plan","verify","verify"]);
+    if(prose==="plain"){
+      assert.deepEqual(steps,["plan","verify","verify"]);
       const plans=graph.calls.filter(c=>c.role==="planner");
       assert.equal(new Set(plans.map(c=>c.sessionId)).size,1);
-      assert.deepEqual(plans.map(c=>!!c.retry),[false,true,true]);
+      assert.deepEqual(plans.map(c=>!!c.retry),[false]);
       return;
     }
     if(scenario==="recon"){
@@ -641,7 +638,7 @@ test("worker entry: unchanged recon never re-plans or writes, read resumes origi
 test("worker entry: multi-section plan after real git clone and read permits write/readback/verifier without another format turn",()=>run("coding",false,false,false,"recon","sections"));
 test("worker entry: submission not applicable keeps regular plan, native write/readback and real verifier without a retry",()=>run("coding",false,false,false,"normal","submission-na"));
 test("worker accepts a prefaced plan in one round and still verifies the implementation",()=>run("coding",false,false,false,"normal","preface"));
-test("worker confirms the repaired candidate before writes and still corrects an implementation deviation",()=>run("coding",false,false,true,"normal","repaired"));
+test("worker uses free-form advice once before writes and still corrects an implementation deviation",()=>run("coding",false,false,true,"normal","plain"));
 test("mandatory planning, verification and audit work without dedicated role models", ()=>run("coding",true));
 test("new scheduler task without kind metadata still plans before the first source write", ()=>run("coding",false,true));
 
@@ -1668,38 +1665,28 @@ test("planner accepts a real plan after an introduction but never uses the intro
   }
 });
 
-test("planner recovers a first confirmable correction only in its original session and never loops",async()=>{
+test("one natural-language recommendation suffices, and empty approvals cannot supersede it",async()=>{
  const store=await Store.open(":memory:");
- try{
+ try {
   const root=await store.newSession({taskId:"preface",employeeId:"bot",asyncCoordinator:true,codingDesignV2:true});
   const task:Task={id:"preface",workSession:root.id,workKind:"coding",status:"running",text:"实现路由",
     createdAt:1,profile:"lightweight",cwd:"/tmp",owner:{token:"",name:"fixture"}};
   store.employeeTask=async()=>({task} as any);
-  const body="复用当前路由。\n命令验收：检查路由返回值";
-  const run=async(replies:string[],lastSession="one")=>{
+  const run=async(text:string)=>{
     const rounds:boolean[]=[];
-    const gate=new CodingAdviserGate(store,root,async(role,q,_signal,repair)=>{
-      assert.equal(role,"planner");
-      const i=rounds.length;rounds.push(!!repair);
-      if(i===2)assert.match(q,/采用上份方案/);
-      return {text:replies[i],phaseSession:i===2?lastSession:"one"};
+    const gate=new CodingAdviserGate(store,root,async(role,_q,_sig,repair)=>{
+      assert.equal(role,"planner");rounds.push(!!repair);return {text,phaseSession:"one"};
     },new Redactor(),()=>true);
     const result=await gate.consult(task,call("consult",{role:"planner",question:"给出方案"}),signal);
-    assert.deepEqual(rounds,replies.map((_,i)=>i>0));
+    assert.deepEqual(rounds,[false]);
     return result;
   };
-  assert.equal((await run(["先说结论，准备好了。\n## 实现方案\n"+body])).value.designRevision,1);
-  const invalid="## 总结\n准备好了。";
-  const stopped=await run([invalid,invalid]);
-  assert(stopped.error&&stopped.stop);
-  assert.doesNotMatch(stopped.value.reason,/需要确认上轮回复|不操作就保持未交付/);
-  assert.match(stopped.value.reason,/继续任务/);
-  for(const response of [await run([invalid,body,"采用上份方案"],"fallback"),await run([invalid,body,body]),await run([body,body])]){
-    assert(response.error&&response.stop);
+  assert.equal((await run("复用当前路由。\n命令验收：检查路由返回值")).value.designRevision,1);
+  for (const invalid of ["## 总结\n准备好了。","采用上份方案","放行",""]){
+    const stopped=await run(invalid);
+    assert(stopped.error && stopped.stop);
     assert.equal((await currentCodingDesign(store,root,task))?.revision,1);
   }
-  const recovered=await run([invalid,body,"采用上份方案"]);
-  assert.equal(recovered.value.designRevision,2);
   const saved=await currentCodingDesign(store,root,task);
   assert.match(saved!.approach,/复用当前路由/);
   assert.deepEqual(saved!.criteria.map(c=>c.basis),["implementation","verification"]);

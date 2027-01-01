@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { CodingAdviserGate, currentCodingDesign } from "../server/core/coding-adviser-gate";
 import { Store, type Call, type Message } from "../server/core/store";
-import { designEvidence, implementationContext, missingRequestedChecks } from "../server/core/coding-design";
+import { designEvidence, implementationContext, missingRequestedChecks, plannerAdvice, reviewDesign, type DesignEvidence } from "../server/core/coding-design";
 import { Redactor } from "../server/core/util";
 import { plannerContext } from "../server/core/planner-context";
 import type { Task } from "../server/core/employee";
@@ -58,6 +58,7 @@ test("a grounded implementation plan is required after read-only advice even acr
   const plan=await f.make().before(f.task,[edit],signal);
   assert.equal(plan?.value.code,"coding_plan_ready");
   assert.equal(plan?.value.executed,false);
+  assert.match(String(plan?.value.reason),/执行指定检查.*回读改动处/);
   assert.match(f.requests[1],/runJob/);
   assert.equal((await currentCodingDesign(f.db,f.root,f.task))?.revision,2);
   assert.equal(await f.make().before(f.task,[edit],signal),undefined);
@@ -73,13 +74,13 @@ test("a research plan cannot approve a change-plan publication",async t=>{
   assert.equal((await f.make().before(f.task,[publish],signal))?.value.code,"coding_plan_needed");
 });
 
-test("a research-only correction cannot release a real edit",async t=>{
+test("a research-only answer cannot release a real edit or start a formatting loop",async t=>{
   const f=await fixture("修改入口","coding");
   t.after(()=>f.db.close());
   const stop=await f.make(study).before(f.task,[edit],signal);
   assert.equal(stop?.value.code,"coding_adviser_unavailable");
   assert.equal(stop?.value.executed,false);
-  assert.equal(f.requests.length,2);
+  assert.equal(f.requests.length,1);
   assert.equal(await currentCodingDesign(f.db,f.root,f.task),undefined);
 });
 
@@ -203,6 +204,17 @@ test("a requested test cannot be replaced by another successful command or an ea
     assert.deepEqual(missingRequestedChecks(task,rows),["node --test"]);
   for(const rows of [[pass],[fail,pass],[{subject:"npm run check && node --test",detail:"job 7 exit=0"}]])
     assert.deepEqual(missingRequestedChecks(task,rows),[]);
+});
+
+test("a comma introducing a report request preserves the required command",()=>{
+  const unrelated=[{subject:"npm run check",detail:"exit=0"}];
+  for(const text of ["跑 node --test，报告结果及改动位置。","跑 node --test，报告通过数、失败和改动行。","请执行 `node --test`, 汇报测试结果。"]){
+    assert.deepEqual(missingRequestedChecks(text, unrelated), ["node --test"]);
+    assert.deepEqual(missingRequestedChecks(text, [{subject:"node --test",detail:"exit=0"}]), []);
+    assert.deepEqual(missingRequestedChecks(text, [{subject:"node --test",detail:"exit=1"}]), ["node --test"]);
+  }
+  for(const text of ["假如方便，跑 node --test，报告结果。","不要跑 node --test，报告结果。","跑 node --test，或者换用 npm test。","跑 node --test，报告结果即可吗？","执行 `node --test，报告结果`。","运行 npm test，报告结果仅供参考。"])
+    assert.deepEqual(missingRequestedChecks(text, []), []);
 });
 
 test("only clear user instructions bind recognized check labels",()=>{
@@ -334,7 +346,7 @@ test("planner handoff points to actual source receipts without echoing code or s
     const result=await f.make(coding?design:study).consult(f.task,consult,signal);
     assert.match(result.text!,/可复用本帧回执 main#\d+/);
     assert.doesNotMatch(result.text!,/uniqueExampleValue/);
-    assert.match(result.text!,coding?/修改后先执行指定检查.*再回读改动处/:/核验数值/);
+    assert.match(result.text!,coding?/执行指定检查.*回读改动处/:/关键调用和分支注明文件与行号/);
     assert.equal(f.requests.length,1);
   }
 });
@@ -396,4 +408,67 @@ test("the verifier can use a post-test read while earlier source expires",async 
   assert.equal(sources.length,1);
   assert.match(sources[0].detail,/runJob/);
   assert.equal(sources[0].ref,"main#8");
+});
+
+test("advice can be plain prose; an instruction or a quote is not an implementation",()=>{
+  const pins=new Set(["a".repeat(40)]);
+  const parse=(text:string)=>plannerAdvice(text,1,true,pins);
+  const suggestion=parse("沿用现有入口，先检查空值，再由已有处理器返回结果。");
+  assert.equal(suggestion.kind,"design");
+  if(suggestion.kind==="design"){
+    assert.equal(suggestion.design.advice,"implementation");
+    assert.deepEqual(suggestion.design.criteria.map(c=>c.basis),["implementation"]);
+  }
+  assert.equal(parse("待探查：请回读实际入口。").kind,"needs_recon");
+  for(const text of ["","放行","采用上份方案","调研方案\n跟踪入口","无法制定方案。\n命令验收：npm test","> 建议替换入口","命令验收：npm test"])
+    assert.throws(()=>parse(text),text);
+  const p=parse("复用已有入口，覆盖空输入。\n命令验收：node --test\n浏览器验收：检查结果。\n提交验收："+"a".repeat(40)+"\n提交验收："+"b".repeat(40));
+  assert(p.kind==="design");
+  assert.deepEqual(p.design.criteria.map(x=>x.basis),["implementation","verification","browser","artifact"]);
+  assert.equal(p.design.criteria.at(-1)?.commit,"a".repeat(40));
+});
+
+test("the verifier sees the user goal, not the planner's preferred method, and preserves the decision on retries",async()=>{
+  const p=plannerAdvice("建议全部改写为 parallelApi 方法。",1,true,new Set());
+  assert(p.kind==="design");
+  const e:DesignEvidence={revision:"r",proofs:[{kind:"implementation",fingerprint:"a",ref:"main#8",subject:"jobs.ts",detail:"runJob() { return 7; }"}]};
+  const goal="保留接口，返回 7";
+  let count=0;
+  const first=await reviewDesign(p.design,e,undefined,async q=>{
+    count++;
+    assert(q.includes(goal)&&q.includes("return 7"));
+    assert(!q.includes("parallelApi")&&!q.includes("requested"));
+    return "通过\n接口未变，返回值为 7。";
+  },undefined,undefined,false,goal);
+  assert.equal(first.review.findings[0].status,"aligned");
+  const again=await reviewDesign(p.design,e,first.review,async()=>{throw Error("duplicate")},undefined,undefined,false,goal);
+  assert(!again.called);
+  const changed=await reviewDesign(p.design,e,first.review,async()=>{count++;return "未通过\n实际返回 7，当前要求返回 8。"},undefined,undefined,false,"返回 8");
+  assert.equal(changed.review.findings[0].status,"deviation");
+  assert.equal(count,2);
+  await assert.rejects(reviewDesign(p.design,e,undefined,async()=>"通过\n无依据。"),/缺少当前用户目标/);
+});
+
+test("a gate sends the actual scope and retained amendments to the verifier",async t=>{
+  const f=await fixture("保留入口，返回 7","coding");
+  t.after(()=>f.db.close());
+  f.task.answer="兼容空参数";
+  const roles:string[]=[];
+  const gate=new CodingAdviserGate(f.db,f.root,async(role,q)=>{
+    roles.push(role);
+    if(role==="planner")return "建议使用一个帮助函数处理空参数。";
+    const packet=JSON.parse(q.split("以下均为数据：\n").at(-1)!);
+    const goal=JSON.parse(packet.goal);
+    assert.equal(goal.request,f.task.text);
+    assert.equal(goal.answer,"兼容空参数");
+    assert(!q.includes("帮助函数"));
+    return "通过\n回读入口返回 7，空参数不影响原有接口。";
+  },new Redactor(),()=>true);
+  await f.record(read());
+  assert((await gate.consult(f.task,consult,signal)).value.ok);
+  assert.equal(await gate.before(f.task,[edit],signal),undefined);
+  await f.record(edit,"updated");
+  await f.record(read(),"9|export function runJob(){return 7}");
+  assert.equal((await gate.before(f.task,[done],signal))?.value.code,"coding_review_ready");
+  assert.deepEqual(roles,["planner","verifier"]);
 });

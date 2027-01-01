@@ -363,7 +363,8 @@ test("default-on coding consult checks goal and counterexample first; planner se
       }
       if(scene==="planner")return reply({approach:"核对代码",criteria:[{decision:"核对入口",acceptance:"定位入口"}]});
       const check=readVerifierPacket(packet.question);
-      return reply({findings:check.requested.map((id:string)=>({id,status:"aligned",note:"确认入口",refs:[check.sources[0].ref]}))});
+      assert.ok(JSON.parse(check.goal).request);
+      return reply({findings:[{id:"D1",status:"aligned",note:"确认入口",refs:[check.sources[0].ref]}]});
     }
     assert.notEqual(scene,"delivery-review");
     switch(++n){

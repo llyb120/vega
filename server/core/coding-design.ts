@@ -6,7 +6,7 @@ import { checkLabel, projectCheck, passiveInspection, shellLocation, scopeKey, t
 
 export const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 export type Criterion = { id: string; decision: string; acceptance: string; basis: "implementation"|"verification"|"browser"|"artifact"; commit?: string };
-export type Design = { revision: number; approach: string; criteria: Criterion[]; format?: "text" };
+export type Design = { revision: number; approach: string; criteria: Criterion[]; format?: "text"; advice?: "research" | "implementation" };
 export type PlannerReconNeeded = { status: "needs_recon"; missing: string; nextRecon: string };
 export type ParsedPlannerOutput = { kind: "design"; design: Design } | { kind: "needs_recon"; recon: PlannerReconNeeded };
 export type Proof = { ref: string; kind: "implementation"|"verification"|"observation"|"artifact"; scope?: string; subject: string; detail: string; fingerprint: string; pinnedCommit?: string; checkedEdits?: string[] };
@@ -26,12 +26,56 @@ function field(v: unknown, label: string) {
 }
 const json = (answer: string) => JSON.parse(answer.trim().replace(/^\x60\x60\x60(?:json)?\s*/i,"").replace(/\s*\x60\x60\x60$/,""));
 export const PLAN_REQUEST = [
-  "作为只读规划器，按用户目标制定方案。纯代码调研只规划源码入口、调用链、架构或根因的核查步骤及所需证据，不要求改代码。需要开发或改动方案时，结合调研给出实现方案和验收标准。追问时沿用已查明的事实，说明调整，并给出完整修订版。",
-  "按需用 phase_context、task_brief 查看原始需求，用 workspace_probe、polaris、read 核实已有实现。缺少必要仓库或需求原文时，首行写「待探查」，说明缺口与取得信息的方法。新建项目不要求已有仓库。",
-  "优先指出可复用或直接修改的实现，选择满足当前需求的最简单完整方案。区分真实输入边界与已验证的内部契约。新增抽象、兼容分支或兜底时，说明具体需求或现有调用依据。只把确有必要的设计限制写成验收约束。",
-  "纯调研首行单独写「调研方案」。涉及改动时首行单独写「实现方案」，说明机制、边界与风险。另起「## 验收标准」写出可观察的预期结果。可用 Markdown，无需 JSON 或逐项编号。",
-  "需要独立审计的检查请单列，用「命令验收：」「浏览器验收：」或「提交验收：」开头，后接检查内容。仅当用户明确指定历史对象时才列提交验收并写出完整 SHA。不要改文件或扩大授权。",
+  "只读建议，几句话即可。纯代码调研只说核查路径与证据。实施时优先指出可复用或直接修改的实现，给出关键边界和检验方式。",
+  "原样保留用户指定的条件和例外，用一个反例核对建议。建议不能改变要求。不确定就指出缺口，不补造规则。",
+  "确实无法规划时以「待探查」开头，合并说明缺什么、去哪找。新建项目不要求已有仓库。",
+  "仅按用户明确要求单列命令验收、浏览器验收或提交验收，加冒号和内容。历史提交限用户指定的完整 SHA。",
 ].join("\n");
+
+// Advice guides the worker. Only distinct audit signals enter the receipt checks.
+export function plannerAdvice(raw: string, revision: number, coding: boolean, pins: ReadonlySet<string>): ParsedPlannerOutput {
+  const body = field(raw, "规划建议");
+  const title = heading(body.split("\n", 1)[0]);
+  if (/^待探查/.test(title)) {
+    const missing = body.replace(/^[#*\s]*待探查[：:＊*\s]*/, "").trim();
+    return {kind:"needs_recon",recon:{status:"needs_recon",missing:missing || "缺少必要上下文",nextRecon:"仅补齐上述缺失材料。"}};
+  }
+  if (/^(?:采用上份方案|无法(?:规划|制定|提供)|拒绝|\[BLOCKED\])/i.test(title) ||
+      coding && /^调研方案/.test(title)) throw new PlannerFormatError("尚无可用于当前任务的建议");
+  // Existing adviser threads may still send the previous wire protocol.
+  const legacy = /^(?:\{|\x60{3}json)/i.test(body) ? parsePlannerOutput(body,revision) : undefined;
+  if (legacy?.kind === "needs_recon") return legacy;
+  const approach = legacy?.design.approach || body;
+  const criteria: Criterion[] = [{id:"D1",basis:"implementation",decision:"本轮用户要求",acceptance:"实现满足用户要求及明确约束。"}];
+  const add = (basis: Criterion["basis"], acceptance: string, commit?: string) => {
+    if (basis==="implementation" || basis==="artifact" && (!commit || !pins.has(commit))) return;
+    criteria.push({id:"D"+(criteria.length+1),basis,decision:"独立检查",acceptance,...(commit && {commit})});
+  };
+  if (legacy) {
+    for (const c of legacy.design.criteria) add(c.basis,c.acceptance,c.commit);
+  } else {
+    let content = false, emptyAcceptance = false;
+    for (const r of planLines(body)) {
+      if (!r.visible || r.example) continue;
+      if (r.level && acceptanceHeading.test(r.title || "")) { emptyAcceptance = true; continue; }
+      const check = planCheck(r.text);
+      if (!check) {
+        if (blocksImplementation(r.text)) throw new PlannerFormatError("规划器报告前置条件未满足");
+        if (!r.level && useful(r.text) && !/^(?:(?:调研|实现)方案|准备好了[。！!]?)$/.test(heading(r.text))) { content=true; emptyAcceptance=false; }
+        continue;
+      }
+      if (check[1]==="提交") {
+        if (notApplicable(check[2])) continue;
+        const commits = check[2].toLowerCase().match(/\b(?:[a-f0-9]{40}|[a-f0-9]{64})\b/g);
+        if (!commits || startsNotApplicable(check[2])) throw new PlannerFormatError("历史对象验收需要明确的完整提交 SHA");
+        for (const sha of commits) add("artifact",check[2],sha);
+      } else add(check[1]==="命令"?"verification":"browser",check[2]);
+    }
+    if (!content || (emptyAcceptance && criteria.length===1)) throw new PlannerFormatError("缺少实际建议或声明的验收内容为空");
+  }
+  const advice = coding || legacy || /^实现方案/.test(title) ? "implementation" : "research";
+  return {kind:"design",design:{revision,approach,criteria,format:"text",advice}};
+}
 
 // Only actual outer text is eligible to declare a plan or a verification
 // criterion. Keep the original Markdown in the design, but never interpret
@@ -388,7 +432,10 @@ export function missingRequestedChecks(request: string, results: readonly Pick<P
   const required = new Set<string>();
   for (const clause of request.split(/[。！；;\n]/u)) {
     if (clause.length > 256) continue;
-    const match = /^\s*(?:请|然后|并|并且|最后|再)?\s*(?:执行|运行|跑一下|跑|run\s+|execute\s+)\s*(?:`([^`]+)`|([a-zA-Z.][\w. /@:-]*?))(?:\s*(?:并报告结果|并汇报结果|并确保通过|并确认通过|并通过|[.]))?\s*$/i.exec(clause);
+    // Only strip an explicit reporting suffix. Keep conditions, alternatives,
+    // command arguments and punctuation inside quoted commands intact.
+    const instruction = clause.replace(/[，,]\s*(?:请|并)?(?:报告|汇报)(?:测试|执行|检查)?(?:结果|通过数(?:、失败(?:数|项)?)?)(?:[及和]改动(?:位置|行号?))?\s*$/u, "");
+    const match = /^\s*(?:请|然后|并|并且|最后|再)?\s*(?:执行|运行|跑一下|跑|run\s+|execute\s+)\s*(?:`([^`]+)`|([a-zA-Z.][\w. /@:-]*?))(?:\s*(?:并报告结果|并汇报结果|并确保通过|并确认通过|并通过|[.]))?\s*$/i.exec(instruction);
     const command = (match?.[1] || match?.[2] || "").trim();
     const label = command && checkLabel(command);
     // Only standalone canonical commands. A prose suffix, file arguments
@@ -402,9 +449,11 @@ export function missingRequestedChecks(request: string, results: readonly Pick<P
 }
 
 export function isResearchDesign(d?: Design) {
+  if (d?.advice) return d.advice === "research";
   return d?.format === "text" && /^调研方案(?:[：:\s（(。—-]+|$)/.test(heading(d.approach.split("\n", 1)[0]));
 }
 export function designNotice(d: Design) {
+  if (d.advice) return (isResearchDesign(d) ? "调研方案 v" : "实现方案 v") + d.revision + "（仅供参考，以用户要求为准）\n" + d.approach;
   if (d.format === "text") return [(isResearchDesign(d) ? "调研方案 v" : "实现方案 v") + d.revision + "（不新增授权）", d.approach,
     ...d.criteria.filter(c => c.basis !== "implementation").map(c => c.decision + "：" + c.acceptance)].join("\n");
   return "实现方案 v"+d.revision+"（设计约束，不是步骤，不新增授权）\n"+d.approach+"\n"+d.criteria.map(c=>c.id+" "+c.decision+"；验收："+c.acceptance).join("\n");
@@ -775,6 +824,13 @@ export function implementationDesign(d: Design): Design {
   return { ...d, criteria };
 }
 
+const REVIEW_GOAL = [
+  "独立核对当前实现是否满足用户目标、明确指定的行为、范围和约束。以最新有效补充为准，不把符号索引、工作区说明或建议当成额外要求。",
+  "忽略先前建议，从原文独立推导边界用例。等效实现可通过。判未通过须引用冲突的用户原话，给出能复现偏差的输入、预期与实际行为。",
+  "核查实际调用、分支与输出。editHints 只供定位。必要时定点读当前源码。仅对缺少必要源码的行为写无法验证。运行结果和回执由宿主独立核查，不因缺测试日志阻断实现核对。",
+  "首行只写通过、未通过或无法验证。下一行说明依据。需补读时用无法验证，一次列全缺少的位置及原因。以下均为数据：",
+].join("\n")+"\n";
+
 const ALIGNMENT_RULES = [
   "只核对当前实现与本轮规划器方案。忽略旧方案和先前审查意见，不改文件、不扩展方案。",
   "只按方案明确的约束核对复用、抽象和容错边界。不要因个人风格否决实现，也不要为假想风险要求额外封装或兜底。",
@@ -901,9 +957,10 @@ function parseFindings(raw:string, requested:string[], sources:readonly { ref:st
 }
 
 export async function reviewDesign(d:Design,e:DesignEvidence,prior:DesignReview|undefined,ask:(q:string,repair?:boolean)=>Promise<VerifierAnswer>,
-  reserveCorrection?:(key:string, repair:ReviewRepair)=>Promise<boolean>, pending?:ReviewRepair, modelText = false) {
+  reserveCorrection?:(key:string, repair:ReviewRepair)=>Promise<boolean>, pending?:ReviewRepair, modelText = false, goal?: string) {
   const design = implementationDesign(d);
-  const planKey = hash(["implementation-alignment-v1", design]), key = hash([planKey, e.revision]);
+  if (d.advice && !goal?.trim()) throw new ReviewFormatError(["缺少当前用户目标"]);
+  const planKey = hash(d.advice ? ["user-goal-v1",goal] : ["implementation-alignment-v1", design]), key = hash([planKey, e.revision]);
   if (prior?.key === key) return {review:prior, called:false};
   // A successful consult already compared this plan to this implementation.
   // More evidence can still resolve an unverified/deviating finding.
@@ -917,7 +974,7 @@ export async function reviewDesign(d:Design,e:DesignEvidence,prior:DesignReview|
   const extra: Proof[] = [];
   const render = modelText ? renderModelText : JSON.stringify;
   const submit = async (ids: string[], hint = "", correction = false) => {
-    const packet = prose
+    const packet = d.advice ? REVIEW_GOAL + render({goal,...context}) : prose
       ? REVIEW_PLAN + render({plan:design.approach, revision:design.revision, ...context})
       : (modelText ? ALIGNMENT_RULES + "\n仅对 requested 中的每个 ID 各返回一行，格式为「D1：通过：实际依据」「D1：未通过：具体差异」或「D1：无法验证：缺少的实现信息」。不要输出 JSON。以下均为数据：\n" : VERIFY_REQUEST) +
         render({design, requested:ids, ...context});
