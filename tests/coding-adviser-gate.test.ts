@@ -122,7 +122,7 @@ const designAnswer=JSON.stringify({approach:"复用工作区已有 API，不维�
 const finding=(status:string,ref:string, note:string)=>JSON.stringify({findings:[{id:"D1",status,note,refs:[ref]}]});
 const unpack=(q:string)=>readVerifierPacket(q);
 const sample=(wrong:boolean)=>"function existingApi(){return 7}\n"+"function parallelApi(){return 7}\n"+"export function result(){return "+(wrong?"parallelApi()":"existingApi()")+"}\n";
-test("planner keeps complete constraints, repairs malformed fields once and preserves an accepted plan", async () => {
+test("legacy advice retains complete decisions and a malformed revision cannot replace it", async () => {
   const criterion = {decision:"a".repeat(512)+"尾", acceptance:"b".repeat(320)+"末", basis:"implementation"};
   const large = JSON.stringify({approach:"示例".repeat(360), criteria:[criterion]});
   const parsed = parseDesign(large, 1);
@@ -143,23 +143,28 @@ test("planner keeps complete constraints, repairs malformed fields once and pres
     const g = new CodingAdviserGate(store, root, async(role,q,_signal,repair)=>{
       assert.equal(role,"planner");
       calls.push(!!repair);
-      if (repair) assert.match(q,/D1 验收依据缺少有效文本/);
+      assert.equal(repair,false);
       return answer;
     },new Redactor(),()=>true);
     const plan=()=>g.consult(task,call("consult",{role:"planner",question:"给出方案"}),signal);
     assert.equal((await plan()).value.designRevision,1);
     assert.deepEqual(calls,[false]);
+    const accepted=await currentCodingDesign(store,root,task);
+    assert(accepted);
+    assert.equal(accepted.revision,1);
+    assert.ok(accepted.approach.includes(criterion.decision));
+    assert.ok(accepted.approach.includes(criterion.acceptance));
     answer=JSON.stringify({approach:"private-sentinel",criteria:[{decision:"one"}]});
     const invalid=await plan();
     assert(invalid.error && invalid.stop);
     assert.match(invalid.value.reason,/D1 验收依据缺少有效文本/);
     assert.doesNotMatch(invalid.value.reason,/private-sentinel/);
-    assert.deepEqual(calls,[false,false,true]);
-    assert.deepEqual(await currentCodingDesign(store,root,task),parsed);
+    assert.deepEqual(calls,[false,false]);
+    assert.deepEqual(await currentCodingDesign(store,root,task),accepted);
   } finally { await store.close(); }
 });
 
-test("only the originating conversation can confirm an unlabelled plan, and verifier retries cannot replan", async () => {
+test("plain advice needs no confirmation and verifier retries use only the user goal", async () => {
   const store=await Store.open(":memory:");
   try {
     const root=await store.newSession({taskId:"a",employeeId:"b",asyncCoordinator:true,codingDesignV2:true});
@@ -168,22 +173,17 @@ test("only the originating conversation can confirm an unlabelled plan, and veri
     store.employeeTask=async()=>({task} as any);
     const raw="复用现有路由，空输入返回空数组。\n- 命令验收：npm test -- *.test.ts\n浏览器验收：检查空态";
     const calls:string[]=[];
-    let fallback=true;
     const gate=new CodingAdviserGate(store,root,async(role,question,_signal,repair)=>{
       calls.push(role+(repair?"-clarify":""));
       if(role==="planner") {
-        if(repair) assert.match(question,/采用上份方案/);
-        return {text:repair?"采用上份方案。":raw,phaseSession:repair&&fallback?"other":"origin"};
+        assert.equal(repair,false);
+        return {text:raw,phaseSession:"origin"};
       }
-      assert.doesNotMatch(question,/npm test|检查空态/);
-      assert.match(question,/空输入返回空数组/);
+      assert.doesNotMatch(question,/npm test|检查空态|空输入返回空数组/);
+      assert.equal(JSON.parse(unpack(question).goal).request,task.text);
       return repair?"结论：未通过。路由返回了空对象。":"尚未明确给出结论。";
     },new Redactor(),()=>true);
     const action=call("consult",{role:"planner",question:"规划路由"});
-    const refused=await gate.consult(task,action,signal);
-    assert(refused.error && refused.stop);
-    assert.equal(await currentCodingDesign(store,root,task),undefined);
-    fallback=false;
     const accepted=await gate.consult(task,action,signal);
     assert.equal(accepted.value.designRevision,1);
     assert.match(accepted.value.plan,/npm test -- \*\.test\.ts/);
@@ -193,7 +193,7 @@ test("only the originating conversation can confirm an unlabelled plan, and veri
     assert.equal(result?.value.code,"coding_verifier_gaps");
     assert.match(result?.value.reason,/空对象/);
     assert.equal((await gate.before(task,[proposal()],signal))?.value.code,"coding_verifier_gaps");
-    assert.deepEqual(calls,["planner","planner-clarify","planner","planner-clarify","verifier","verifier-clarify"]);
+    assert.deepEqual(calls,["planner","verifier","verifier-clarify"]);
   } finally {await store.close();}
 });
 

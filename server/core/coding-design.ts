@@ -45,7 +45,11 @@ export function plannerAdvice(raw: string, revision: number, coding: boolean, pi
   // Existing adviser threads may still send the previous wire protocol.
   const legacy = /^(?:\{|\x60{3}json)/i.test(body) ? parsePlannerOutput(body,revision) : undefined;
   if (legacy?.kind === "needs_recon") return legacy;
-  const approach = legacy?.design.approach || body;
+  // In legacy replies the specific implementation advice often lives only
+  // in criteria. Preserve it for the worker without binding the verifier.
+  const approach = legacy ? [legacy.design.approach, ...legacy.design.criteria
+    .filter(c => c.basis !== "artifact" || c.commit && pins.has(c.commit))
+    .map(c => c.decision + "：" + c.acceptance)].join("\n") : body;
   const criteria: Criterion[] = [{id:"D1",basis:"implementation",decision:"本轮用户要求",acceptance:"实现满足用户要求及明确约束。"}];
   const add = (basis: Criterion["basis"], acceptance: string, commit?: string) => {
     if (basis==="implementation" || basis==="artifact" && (!commit || !pins.has(commit))) return;
