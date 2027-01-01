@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { browserObservations, isNewWork, receipts, type Proof } from "../server/core/delivery-review";
 import { HostDeliveryGate } from "../server/core/host-delivery-gate";
 import { CODING_ADVISER_GATE_KIND, Store, type Message } from "../server/core/store";
-import { parseDesign } from "../server/core/coding-design";
 import { codingAdviserScope } from "../server/core/coding-adviser-gate";
 import { mainCoverage, openPhaseCoverage, recordPhaseInBrief } from "../server/core/phase-context";
 import { Redactor } from "../server/core/util";

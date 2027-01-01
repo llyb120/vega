@@ -4,19 +4,20 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { designEvidence, parseDesign, parsePlannerOutput, reviewDesign, type DesignEvidence } from "../server/core/coding-design";
-import { CodingAdviserGate, savedCodingDesign } from "../server/core/coding-adviser-gate";
+import { upgradeStoredAdvice } from "../server/core/coding-adviser-history";
+import { designEvidence, plannerAdvice, parsePlannerOutput, reviewDesign, type DesignEvidence } from "../server/core/coding-design";
+import { CodingAdviserGate, codingAdviserScope, savedCodingDesign } from "../server/core/coding-adviser-gate";
 import { HostDeliveryGate } from "../server/core/host-delivery-gate";
-import { Store, type Message } from "../server/core/store";
+import { CODING_ADVISER_GATE_KIND, Store, type Message } from "../server/core/store";
 import { Redactor } from "../server/core/util";
 import type { Task } from "../server/core/employee";
 
-const draft=(name:string)=>JSON.stringify({approach:"Use "+name,criteria:[{decision:"Reuse "+name+"()",acceptance:"The handler calls "+name+".",basis:"implementation"}]});
+const draft=(name:string)=>"Reuse "+name+"() in the handler.";
+const verdict=(status:string,note:string)=>({aligned:"通过",deviation:"未通过",unverified:"无法验证"}[status]+"\n"+note);
 const control=new AbortController().signal;
 const edit = [{id:"change", name:"edit", arguments:{path:"src/a.ts"}}];
 const close=(summary:string,caveats?:string[])=>[{id:"close",name:"task_complete",arguments:{summary,evidence:"Current implementation",...(caveats && {caveats})}}];
 const parsed=(q:string)=>JSON.parse(q.split("以下均为数据：\n").at(-1)!);
-const review=(id:string,status:"aligned"|"deviation"|"unverified",refs:string[],note="check")=>({id,status,note,refs});
 test("real SQLite reopen and model/history independence: current advice to worker and effective goal to verifier; wording never re-verifies; scope change does",async()=>{
   const temp=await mkdtemp(join(tmpdir(),"vega-design-")), db=join(temp,"state.db");
   let store=await Store.open(db);
@@ -33,7 +34,8 @@ test("real SQLite reopen and model/history independence: current advice to worke
       assert.equal(p.design,undefined);
       assert.equal(goal.request,t.text);
       assert.equal(goal.supplement,plans===1?undefined:"Use newApprovedApi rather than existingApi.");
-      return JSON.stringify({findings:[review("D1",plans===1?"aligned":"deviation",[p.sources[0].ref])]});
+      assert.ok(p.sources[0].ref);
+      return verdict(plans===1?"aligned":"deviation","Checked the handler.");
     },new Redactor(),()=>true);
   };
   try {
@@ -89,18 +91,16 @@ test("bounded revision evidence excludes private content, fake stdout and obsole
   }finally{await store.close();}
 });
 
-test("alignment uses only the implementation and plan, independent of receipt changes and optional refs",async()=>{
-  const d=parseDesign(JSON.stringify({approach:"Reuse the endpoint.",criteria:[
-    {decision:"Use existing endpoint",acceptance:"Inspect the call"},
-    {decision:"Verify resulting build",acceptance:"Successful build",basis:"verification"},
-  ]}),1);
+test("goal verification excludes planned checks and optional refs",async()=>{
+  const d="Use the existing endpoint.";
   const e:DesignEvidence={revision:"a",proofs:[{ref:"main#2",kind:"implementation",subject:"x.ts",detail:"return existingApi()",fingerprint:"a2"}]};
   const first=await reviewDesign(d,e,undefined,async q=>{
     const packet=parsed(q);
-    assert.deepEqual(packet.requested,["D1"]);
-    assert.equal(packet.design.criteria.length,1);
+    assert.equal(packet.requested,undefined);
+    assert.equal(packet.goal,d);
+    assert.equal(packet.design,undefined);
     assert.equal(packet.receipts,undefined);
-    return JSON.stringify({findings:[{id:"D1",status:"aligned",note:"The route calls existingApi."}]});
+    return "通过\nThe route calls existingApi.";
   });
   assert.equal(first.review.findings[0].status,"aligned");
   assert.deepEqual(first.review.findings[0].refs,[]);
@@ -110,7 +110,7 @@ test("alignment uses only the implementation and plan, independent of receipt ch
   await assert.rejects(reviewDesign(d,{...e2,revision:"changed"},first.review,async()=>JSON.stringify({findings:[]})));
   const different=await reviewDesign(d,e2,undefined,async q=>{
     assert.doesNotMatch(JSON.stringify(parsed(q)),/npm run build|exit=1|main#4|Successful build/);
-    return JSON.stringify({findings:[review("D1","deviation",["main#4","invented#99"],"Route bypasses existingApi.")]});
+    return "未通过\nRoute bypasses existingApi. main#4 invented#99";
   });
   assert.equal(different.review.findings[0].status,"deviation");
   assert.deepEqual(different.review.findings[0].refs,[]);
@@ -133,11 +133,11 @@ test("checks invalidate old code while preserving only safe edit locations for a
     assert.deepEqual(e.changedPaths,["src/router.ts"]);
     assert.ok(!e.proofs.some(p=>p.kind==="implementation"));
     assert.ok(e.proofs.some(p=>p.kind==="verification"));
-    await reviewDesign(parseDesign(draft("existingApi"),1),e,undefined,async q=>{
+    await reviewDesign(draft("existingApi"),e,undefined,async q=>{
       assert.deepEqual(parsed(q).changedPaths,["src/router.ts"]);
       assert.deepEqual(parsed(q).editHints,[{path:"src/router.ts",ref:"main#2",lines:[1]}]);
       assert.doesNotMatch(q,/oldApi|privateApi|secret.ts|exit=0/);
-      return JSON.stringify({findings:[{id:"D1",status:"unverified",note:"Cannot inspect route."}]});
+      return "无法验证\nCannot inspect route.";
     });
   } finally {await store.close();}
 });
@@ -173,14 +173,14 @@ test("conversational reviews retain the full explanation and require an unambigu
   const evidence = {revision:"same",proofs:[]};
   for (const [line,status] of [["结论：通过。","aligned"],["**未通过**","deviation"],["无法验证","unverified"]]) {
     const body="检查既有入口和边界。".repeat(2000)+"保留最后的判断";
-    const {review}=await reviewDesign(planned.design,evidence,undefined,async()=>line+"\n"+body);
+    const {review}=await reviewDesign("复用旧入口",evidence,undefined,async()=>line+"\n"+body);
     assert.equal(review.findings[0].status,status);
     assert.equal(review.findings[0].detail,body);
     assert.ok([...review.findings[0].note].length<=240);
-    assert.equal((await reviewDesign(planned.design,evidence,review,async()=>assert.fail("duplicate verifier"))).called,false);
+    assert.equal((await reviewDesign("复用旧入口",evidence,review,async()=>assert.fail("duplicate verifier"))).called,false);
   }
   for(const reply of ["结论：通过","结论：通过\n有风险\n结论：未通过","不能判断是否通过。","{\"findings\":[","检查后将给出结论：通过"]) {
-    await assert.rejects(reviewDesign(planned.design,evidence,undefined,async()=>reply));
+    await assert.rejects(reviewDesign("复用旧入口",evidence,undefined,async()=>reply));
   }
   assert.throws(()=>parsePlannerOutput("实现方案：",1));
   assert.throws(()=>parsePlannerOutput('{"approach":"not complete"',1));
@@ -228,13 +228,14 @@ test("explicitly inapplicable submission checks never create a historical criter
   for(const commit of ["a1".repeat(20),"b2".repeat(32)]){
     const p=parsePlannerOutput(ordinary+"\n提交验收：核验用户指定历史提交 "+commit,1);
     assert(p.kind==="design");assert.equal(p.design.criteria[1].basis,"artifact");assert.equal(p.design.criteria[1].commit,commit);
-    const jsonPlan=parseDesign(JSON.stringify({approach:"保留原 JSON 协议",criteria:[{decision:"核验历史对象",acceptance:"核对提交",basis:"artifact",commit}]}),1);
-    assert.equal(jsonPlan.criteria[0].commit,commit);
+    const jsonPlan=upgradeStoredAdvice({design:{revision:1,approach:"迁移历史对象",criteria:[{id:"D1",decision:"核验历史对象",acceptance:"核对提交",basis:"artifact" as const,commit}]}}).design;
+    assert.equal(jsonPlan.criteria[1].commit,commit);
   }
   for(const raw of ["提交验收：核验用户指定历史提交 abc1234","提交验收：不适用？仍须核验历史提交 abc1234","提交验收：不适用（新工作流）仍需核验 abc1234","提交验收：不适用（仍须核验历史提交 abc1234）"]){
     assert.throws(()=>parsePlannerOutput(ordinary+"\n"+notes[0]+"\n"+raw,1),/完整提交 SHA/);
   }
-  assert.throws(()=>parseDesign(JSON.stringify({approach:"新增工作流",criteria:[{decision:"提交验收",acceptance:"不适用",basis:"artifact"}]}),1),/完整提交 SHA/);
+  const bad=upgradeStoredAdvice({plan:"old",legacyPlan:JSON.stringify({approach:"新增工作流",criteria:[{decision:"提交验收",acceptance:"不适用",basis:"artifact"}]})});
+  assert.equal(bad.plan,undefined);
   const legacy="新增工作流并复用现有入口。\n命令验收：运行路由测试\n"+notes[1];
   assert.throws(()=>parsePlannerOutput(legacy,1),/原规划器确认/);
   const confirmed=parsePlannerOutput("采用上份方案",1,legacy);
@@ -276,34 +277,28 @@ console.log("bounded actual parser and internal branch slash preserved");`;
   assert.match(child.stdout,/bounded actual parser/);
 });
 
-test("protocol errors preserve real criteria and categories without echoing arbitrary model output", async()=>{
-  const d=parseDesign(JSON.stringify({approach:"A",criteria:[{decision:"one",acceptance:"mechanism"},{decision:"two",acceptance:"run check",basis:"verification"}]}),1);
-  const e:DesignEvidence={revision:"a",proofs:[]};
-  const invalid=JSON.stringify({findings:[{id:" D1 ",status:"private-invalid",note:"x"},review("bad-secret","unverified",[])]});
-  await assert.rejects(reviewDesign(d,e,undefined,async()=>invalid),err=>{
-    assert(err instanceof Error);assert.match(err.message,/D1（实现约束）没有有效的对齐判断/);
-    assert.match(err.message,/不属于本次方案/);assert.doesNotMatch(err.message,/private-invalid|bad-secret/);return true;
-  });
-  const normalized=await reviewDesign(d,e,undefined,async()=>JSON.stringify({findings:[review(" D1 ","aligned",[])]}));
-  assert.equal(normalized.review.findings[0].status,"aligned");
+test("only persisted advice is converted; live JSON, fenced and truncated replies never grant a verdict", async()=>{
+  const old=JSON.stringify({approach:"private-invalid",criteria:[{decision:"one",acceptance:"two"}]});
+  for (const raw of [old, JSON.stringify({status:"needs_recon",missing:"a",nextRecon:"b"}),old.slice(0,-1),
+    JSON.stringify({ready:true,note:"bad-secret"}),JSON.stringify({findings:[{id:"D1",status:"aligned",note:"ok"}]}),
+    "```json\n"+old+"\n```","[{}]"]) {
+    assert.throws(()=>plannerAdvice(raw,1,true,new Set()),/自然语言/);
+    await assert.rejects(reviewDesign("keep route",{revision:"a",proofs:[]},undefined,async()=>raw),err=>{
+      assert(err instanceof Error); assert.doesNotMatch(err.message,/private-invalid|bad-secret/); return true;
+    });
+  }
 });
-test("correct only invalid implementation findings, preserving the actual deviation and original order",async()=>{
-  const d=parseDesign(JSON.stringify({approach:"A",criteria:[
-    {decision:"full list",acceptance:"compare full length"},
-    {decision:"retain search",acceptance:"search only changes visible items"},
-    {decision:"run tests",acceptance:"unit checks",basis:"verification"},
-  ]}),1);
-  const requests:string[][]=[];
-  const result=await reviewDesign(d,{revision:"a",proofs:[]},undefined,async(q,repair)=>{
-    const packet=JSON.parse(q.split("以下均为数据：\n").at(-1)!);
-    requests.push(packet.requested);
-    assert.match(q,/等价写法/);
-    assert.deepEqual(packet.design.criteria.map((c:any)=>c.id),["D1","D2"]);
-    return JSON.stringify({findings:repair ? [review("D1","aligned",[])] :
-      [review("D2","deviation",[]),{id:"D1",status:"invalid"}]});
+test("a single correction preserves the scope and cannot change a negative verdict",async()=>{
+  let turns=0;
+  const goal="Return the full list; search only filters visible items.";
+  const result=await reviewDesign(goal,{revision:"a",proofs:[]},undefined,async(q,repair)=>{
+    turns++;
+    assert.equal(parsed(q).goal,goal);
+    assert.doesNotMatch(q,/findings|requested|只输出 JSON/);
+    return repair ? "未通过\n搜索改变了列表总数" : "未通过";
   },async()=>true);
-  assert.deepEqual(requests,[["D1","D2"],["D1"]]);
-  assert.deepEqual(result.review.findings.map(f=>[f.id,f.status]),[["D1","aligned"],["D2","deviation"]]);
+  assert.equal(turns,2);
+  assert.equal(result.review.findings[0].status,"deviation");
 });
 test("repair allowance survives SQLite gate reload; a stale scope cannot initiate a correction",async()=>{
   const db=await Store.open(":memory:");
@@ -328,7 +323,7 @@ test("repair allowance survives SQLite gate reload; a stale scope cannot initiat
 });
 
 
-for (const prose of [false,true]) test((prose ? "prose" : "legacy JSON") + " verifier pass cannot supply missing or stale test evidence to the delivery audit", async () => {
+for (const prose of [false,true]) test((prose ? "prose" : "migrated historical advice") + " verifier pass cannot supply missing or stale test evidence to the delivery audit", async () => {
   const store = await Store.open(":memory:");
   try {
     await store.save("employee","dev",{ownerId:"test"});
@@ -338,23 +333,24 @@ for (const prose of [false,true]) test((prose ? "prose" : "legacy JSON") + " ver
     const task = {id:"t",status:"running",workSession:root.id,workKind:"coding",text:user,answer:supplement,
       createdAt:1,profile:"coding",cwd:tmpdir(),owner:{name:"test",token:""}} as Task;
     store.employeeTask = async()=>({task} as any);
+    if (!prose) await store.save(CODING_ADVISER_GATE_KIND,root.id,{kind:"coding",plan:codingAdviserScope(task),
+      design:{revision:1,approach:"Reuse route",criteria:[
+        {id:"D1",decision:"Reuse route",acceptance:"Call the route",basis:"implementation"},
+        {id:"D2",decision:"Run tests",acceptance:"Tests pass",basis:"verification"},
+      ]}});
     const gate = new CodingAdviserGate(store,root,async(role,q)=>{
-      if (prose) {
-        if (role === "planner") return "# 实现方案\n调用既有路由并保留回退逻辑\n- 命令验收：npm test";
-        assert.doesNotMatch(q,/npm test/);
-        return "结论：通过\n路由使用了既有调用。";
+      if (role === "planner") {
+        assert.ok(prose,"migration should not need a new plan");
+        return "# 实现方案\n调用既有路由并保留回退逻辑\n- 命令验收：npm test";
       }
-      if (role === "planner") return JSON.stringify({approach:"Reuse route",criteria:[
-        {decision:"Reuse route",acceptance:"Call the route"},
-        {decision:"Run tests",acceptance:"Tests pass",basis:"verification"},
-      ]});
+      assert.doesNotMatch(q,/npm test/);
       const packet=parsed(q);
       const goal=JSON.parse(packet.goal);
       assert.equal(goal.request,user);
       assert.equal(goal.answer,supplement);
       assert.equal(packet.design,undefined);
       assert.doesNotMatch(q,/Tests pass/);
-      return JSON.stringify({findings:[{id:"D1",status:"aligned",note:"The handler calls the route."}]});
+      return "通过\nThe handler calls the route.";
     },new Redactor(),()=>true);
     await gate.before(task,edit,control);
     const rows:Message[]=[
@@ -388,11 +384,11 @@ for (const prose of [false,true]) test((prose ? "prose" : "legacy JSON") + " ver
 });
 
 test("a long explanation never changes the verdict or consumes a verifier retry", async () => {
-  const d = parseDesign(draft("existingApi"), 3);
+  const d = draft("existingApi");
   const e = { revision: "same", proofs: [] };
   for (const status of ["aligned", "deviation", "unverified"] as const) {
     for (const note of ["x".repeat(180)+"。", "x".repeat(187), "🌎".repeat(239)+"。", "start"+"a".repeat(300)+"end"]) {
-      const r = await reviewDesign(d,e,undefined,async()=>JSON.stringify({findings:[{id:"D1",status,note}]}),
+      const r = await reviewDesign(d,e,undefined,async()=>verdict(status,note),
         async()=>assert.fail("no correction needed"));
       const f = r.review.findings[0];
       assert.equal(f.status,status);
@@ -402,7 +398,7 @@ test("a long explanation never changes the verdict or consumes a verifier retry"
     }
   }
   for (const note of [null, "", " ", 42])
-    await assert.rejects(reviewDesign(d,e,undefined,async()=>JSON.stringify({findings:[{id:"D1",status:"aligned",note}]})),/缺少有效说明/);
+    await assert.rejects(reviewDesign(d,e,undefined,async()=>verdict("aligned",typeof note==="string"?note:"")),/说明实际实现/);
 });
 
 test("supplemental reads reuse a successful consult, but a conflicting read, edit or unresolved finding needs verification", async t => {
@@ -416,7 +412,7 @@ test("supplemental reads reuse a successful consult, but a conflicting read, edi
   const make=()=>new CodingAdviserGate(store,root,async role=>{
     if (role==="planner") return draft("existingApi");
     calls++;
-    return JSON.stringify({findings:[review("D1",calls===2?"unverified":"aligned",[])]});
+    return verdict(calls===2?"unverified":"aligned","Read the handler.");
   },new Redactor(),()=>true);
   await make().before(task,edit,control);
   const result=await make().consult(task,{id:"c",name:"consult",arguments:{role:"verifier",question:"Check the call"}},control);
@@ -450,7 +446,7 @@ test("an aligned implementation survives opaque work only on a stable live snaps
     if (role==="planner") return draft("existingApi");
     calls++;
     if (race) snapshot="moved";
-    return JSON.stringify({findings:[review("D1","aligned",[])]});
+    return verdict("aligned","Read the handler.");
   },new Redactor(),()=>true,async paths=>{
     assert.deepEqual(paths,["src/a.ts"]);
     return snapshot;
@@ -478,14 +474,12 @@ test("formatting cannot reverse an explicit negative verdict on the same plan an
   const plan = parsePlannerOutput("实现方案\n只使用既有入口。",1);
   assert(plan.kind==="design");
   const e={revision:"r1",proofs:[]};
-  for(const d of [plan.design, parseDesign(draft("existingApi"),1)]) {
-    const answer=(status:string,note:string)=>d.format==="text"
-      ? (status==="deviation"?"结论：未通过":status==="unverified"?"结论：无法验证":"结论：通过")+"\n"+note
-      : JSON.stringify({findings:[review("D1",status as "aligned"|"unverified"|"deviation",[],note)]});
+  for(const d of [plan.design.approach, draft("existingApi")]) {
+    const answer=verdict;
     for (const status of ["deviation","unverified"]) {
       let saved:import("../server/core/coding-design").ReviewRepair|undefined;
       await assert.rejects(reviewDesign(d,e,undefined,async(q,fix)=>{
-        assert.match(q,/等价写法/);
+        assert.match(q,/等效实现/);
         return fix ? answer("aligned","可以通过") : answer(status,"");
       },async(_,r)=>{saved=structuredClone(r);return true}),/判断冲突/);
       assert(saved);
@@ -496,30 +490,21 @@ test("formatting cannot reverse an explicit negative verdict on the same plan an
       assert.equal(revised.review.findings[0].status,"aligned");
     }
   }
-  await assert.rejects(reviewDesign(plan.design,e,undefined,async(_,fix)=>
+  await assert.rejects(reviewDesign(plan.design.approach,e,undefined,async(_,fix)=>
     fix?"结论：通过\n现已符合。":"结论：未通过\n还存在旧路径。\n结论：通过",async()=>true),/判断冲突/);
 });
 
-test("new structured fallback uses per-ID text verdicts, preserves reasons and rejects a negative-to-positive format repair",async()=>{
-  const d=parseDesign(JSON.stringify({approach:"Reuse existing API",criteria:[
-    {decision:"Use existing API",acceptance:"Inspect route"},{decision:"Preserve errors",acceptance:"Check error handling"}]}),1);
+test("verifier accepts a single prose conclusion, not per-ID instructions",async()=>{
+  const goal="Reuse existing API and preserve errors";
   const e:DesignEvidence={revision:"text-revision",proofs:[{ref:"main#2",kind:"implementation",subject:"src/a.ts",detail:"return existingApi()",fingerprint:"proof"}]};
   let turns=0;
-  const result=await reviewDesign(d,e,undefined,async q=>{
+  const result=await reviewDesign(goal,e,undefined,async q=>{
     turns++;
-    assert.match(q,/不要输出 JSON/);
-    assert.match(q.split("以下均为数据：\n").at(-1)!,/^design:\n/);
+    assert.doesNotMatch(q,/findings|requested/);
     assert.match(q,/return existingApi\(\)/);
-    return "D1：通过：实际调用已有 API\nD2：无法验证：缺少错误处理入口";
+    return "无法验证\n实际调用已有 API，但缺少错误处理入口";
   },undefined,undefined,true);
   assert.equal(turns,1);
-  assert.deepEqual(result.review.findings.map(f=>[f.id,f.status]),[["D1","aligned"],["D2","unverified"]]);
-  assert.equal(result.review.findings[1].explicitUnverified,true);
-  turns=0;
-  await assert.rejects(reviewDesign(d,e,undefined,async q=>{
-    if (++turns===1) return "D1：通过：入口一致\nD2：未通过";
-    assert.match(q,/保留已指出的D2 未通过/);
-    return "D2：通过：忘记了之前的差异";
-  },async()=>true,undefined,true),/原判断冲突/);
-  assert.equal(turns,2);
+  assert.equal(result.review.findings[0].explicitUnverified,true);
+  await assert.rejects(reviewDesign(goal,e,undefined,async()=>"D1：通过：入口一致\nD2：未通过"));
 });

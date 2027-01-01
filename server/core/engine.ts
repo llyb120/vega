@@ -31,6 +31,7 @@ import { HostDeliveryGate } from "./host-delivery-gate";
 import { phaseResult } from "./delivery-evidence";
 import { renderModelText, usesModelText as sessionUsesModelText } from "./model-protocol";
 import { TaskAdvisors, MissingAdviserConfiguration, adviserModels, type AdvisorRole } from "./task-advisors";
+import { migrateStoredAdvice } from "./coding-adviser-history";
 import { CodingAdviserGate, codingAdviserScope, isIndependentShellProbe, hasCodingDesign, savedCodingDesign } from "./coding-adviser-gate";
 import { MAIN_OWNS_CODING, AsyncCoordinator, COORDINATOR_RULES, HOST_COORDINATOR_RULES } from "./async-coordinator";
 import { AbortableSlotQueue } from "./slot-queue";
@@ -1216,6 +1217,7 @@ export class Engine {
 
   /** Load the vault key and budget before accepting turns. */
   static async create(store: Store, catalog: Catalog, chrome: Chrome) {
+    await migrateStoredAdvice(store);
     const capacity = await loadServerTabCapacity(store);
     const engine = new Engine(store, catalog, chrome, capacity);
     // Key files a crashed run left behind (KeyFiles removes them when a run ends).
@@ -3657,7 +3659,7 @@ export class Engine {
             appendLoopNotice(gitConflictDelegationNotice);
           }
         }
-        const phaseNotice = [codingGate?.missingWorkerDesign(canonicalView), phaseOpts?.notice, pendingLoopNotice, wrapUpTurn ? forceWrapUpReason : ""].filter(Boolean).join("\n");
+        const turnNotice = [phaseOpts?.notice, pendingLoopNotice, wrapUpTurn ? forceWrapUpReason : ""];
         pendingLoopNotice = "";
         if (observing) {
           assigned=(await this.store.employeeTask(session.taskId!))?.task;
@@ -4136,6 +4138,7 @@ export class Engine {
             else adaptiveOpening=[adaptiveOpening,hint].filter(Boolean).join("\n");
           }
         }
+        const phaseNotice = [await codingGate?.workerAdvice(assigned,canonicalView), ...turnNotice].filter(Boolean).join("\n");
         const combinedPhaseNotice = [phaseNotice, alignmentHint, activeBgNotice, queryHint].filter(Boolean).join("\n");
         let initialCanonicalView: Message[] | undefined = canonicalView;
         let nativeFallback = false;

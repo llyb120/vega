@@ -40,7 +40,7 @@ const advisorSystem = (principle: string) => [
   "不执行工具，不代替主模型操作，不声称已完成。简洁回答，供主模型继续执行。",
 ].join("\n");
 const SYSTEM = advisorSystem("planner 给出可执行方案、可并行部分、依赖与验收范围。verifier 只比较开发结果与规划方案。证据检查由独立审计负责。");
-const DESIGN_SYSTEM = advisorSystem("planner 给出核查路径或实施建议。verifier 独立核对当前用户要求和实际改动，允许等效实现。证据检查由独立审计负责。");
+const DESIGN_SYSTEM = advisorSystem("用自然语言回复。planner 给出核查路径或实施建议。verifier 独立核对当前用户要求和实际改动，允许等效实现。证据检查由独立审计负责。");
 
 type Backend = {
   config(): Promise<Config>;
@@ -87,6 +87,9 @@ export class TaskAdvisors {
         const key = "adv-" + createHash("sha256").update(JSON.stringify([
           this.root.ownerId, this.root.employeeId, this.root.id, this.root.taskId, model.providerScope,
           model.providerUserId, model.provider, model.api, model.baseURL, model.localAuth, model.id,
+          // Keep the work session and its tool contract, not obsolete requests
+          // in a cached adviser dialogue that still demand structured replies.
+          ...(this.root.codingAdvisersV1 || this.root.codingDesignV2 ? ["prose-advice-v1"] : []),
           ...(isolatedFrame ? ["frame-scoped-v1"] : []),
         ])).digest("hex").slice(0, 40);
         const lock = this.locks.get(key) ?? new AbortableSlotQueue(1);
@@ -165,7 +168,7 @@ export class TaskAdvisors {
           await pool.acquire(signal);
           let answer: string;
           try {
-            answer = this.redact.text((await this.backend.chat(model, this.root.codingDesignV2 ? DESIGN_SYSTEM : SYSTEM, history, key, role, signal, sent++ > 0 || correction)).trim());
+            answer = this.redact.text((await this.backend.chat(model, this.root.codingDesignV2 || this.root.codingAdvisersV1 ? DESIGN_SYSTEM : SYSTEM, history, key, role, signal, sent++ > 0 || correction)).trim());
           } finally { pool.release(); }
           signal.throwIfAborted();
           assert(answer, "顾问返回空内容");

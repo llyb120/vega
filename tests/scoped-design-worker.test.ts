@@ -38,8 +38,7 @@ test("Employee: real background check is host evidence separate from verifier; g
     let n=0,verified=0,audited=0;
     const note="Observed parallelApi instead of existingApi.";
     engine.providers.chat=async(model,_sys,rows,_defs,_signal,_emit,_key,_cache,_defer,_scope,scene)=>{
-      if(scene==="planner")return {role:"assistant",text:JSON.stringify({approach:"Reuse existingApi",criteria:[
-        {decision:"Use existingApi",acceptance:"read route"},{decision:"Run node tests",acceptance:"node --test completed",basis:"verification"}]})};
+      if(scene==="planner")return {role:"assistant",text:"Reuse existingApi, read route.\n命令验收：node --test completed"};
       if(scene==="verifier"){
         verified++;
         const packet=readVerifierPacket(readAdvisorPacket(rows.findLast((r:any)=>r.role==="user" && !r.runtime)!.text!).question);
@@ -48,7 +47,7 @@ test("Employee: real background check is host evidence separate from verifier; g
         assert.equal(JSON.parse(packet.goal).request,"Check route against design");
         assert.equal(packet.receipts,undefined);
         assert.doesNotMatch(JSON.stringify(packet),/untrusted-counts|\/tmp\/|900 passed|exit=0|Run node tests/);
-        return {role:"assistant",text:JSON.stringify({findings:[{id:"D1",status:"deviation",note}]})};
+        return {role:"assistant",text:"未通过\n"+note};
       }
       if(scene==="delivery-review"||scene==="delivery-preview"){
         audited++;

@@ -278,13 +278,13 @@ test("a built-in adaptive coding task still enters planner and verifier; planner
         planner++;
         assert.match(JSON.stringify(packet),/检查当前样本文件读取逻辑，做工程验收/);
         assert.match(JSON.stringify(packet),/新增调查建议或推测不视为用户要求的验收项/);
-        return {role:"assistant",text:JSON.stringify({approach:"核对当前入口",criteria:[{decision:"核对当前文件入口",acceptance:"读到当前值"}]})};
+        return {role:"assistant",text:"核对当前文件入口，读到当前值。"};
       }
       verifier++;
       for(const key of ["goal","supplement","scope"]) assert.equal(packet[key],undefined);
       const check=readVerifierPacket(packet.question);
       assert.ok(JSON.parse(check.goal).request);
-      return {role:"assistant",text:JSON.stringify({findings:[{id:"D1",status:"aligned",note:"读取到当前值",refs:[check.sources[0].ref]}]})};
+      return {role:"assistant",text:"通过\n读取到当前值。"+check.sources[0].ref};
     }
     if(scene==="delivery-review") { throw Error("retired independent model audit invoked"); }
     switch(++main){
@@ -309,7 +309,7 @@ test("stage expert sees scoped authority only for opted-in current frame; disabl
   engine.providers.chat=async(_m,_s,_rows,_d,_a,_e,_k,_c,_defer,_scope,scene)=>{
     if(scene==="planner"){
       plans++;
-      return {role:"assistant",text:JSON.stringify({approach:"核对当前源声明",criteria:[{decision:"只查看 current.ts",acceptance:"读到当前值"}]})};
+      return {role:"assistant",text:"核对当前源声明，只查看 current.ts，读到当前值。"};
     }
     if(++main===1) return call("scope","task_progress",{message:"核对范围",alignment:{goal:"只查询当前源声明",acceptance:"读到当前值",counterexample:"误查其他模块"}});
     if(main===2) return call("read"+main,"read",{path:join(dir,"fixture/current.ts")});
