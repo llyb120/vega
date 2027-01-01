@@ -105,7 +105,7 @@ test("a mixed read and edit allows only dispatcher-selected independent reads",a
 test("failed, historical and private probes cannot trigger an ungrounded expansion",async t=>{
   const f=await fixture("分析调用链");
   t.after(()=>f.db.close());
-  for(const flag of [{error:true},{historicalRead:true},{privateResultRef:"private"}]){
+  for(const flag of [{error:true},{historicalRead:true as const},{privateResultRef:"private"}]){
     assert.equal(await f.make().before(f.task,[read()],signal),undefined);
     await f.record(read(),"stale-sentinel",flag);
   }

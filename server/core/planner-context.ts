@@ -263,7 +263,7 @@ export function plannerContext(task: Task, rows: readonly Readonly<Message>[], r
     const slot = direct && row.name === "read" && path
       ? digest(JSON.stringify([path,a?.target,a?.clientId,a?.cwd,a?.offset ?? 1,a?.limit,a?.ranges]))
       : key;
-    const test = direct && /(?:^|[./_-])(?:tests?|specs?|__tests__)(?:[./_-]|$)/i.test(local);
+    const test = direct && /(?:^|[./_-])(?:tests?|specs?|__tests__)(?:[./_-]|$)/i.test(local ?? "");
     entries.push({seq:row.seq, source, text:excerpt, page, code, direct, slot, test, file:local});
   }
   const latest = new Map(entries.map(e => [e.slot,e] as const));
