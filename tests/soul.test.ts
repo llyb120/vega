@@ -540,7 +540,7 @@ test("real DM submissions can celebrate a full delivery, but not progress, anoth
   const notice = await store.append(chat.id, { role: "assistant", text: "正在整理", progress: true,
     tasks: [{ id: taskId, title: "排版", status: "running" }] });
   const progressQuote = await store.quote(chat.id, notice.seq!);
-  let calls = 0, offered = false, stopDuringRequest = false;
+  let calls = 0, offered = false, stopDuringRequest = false, solo = false;
   const answer = "这次配合得真好。";
   engine.providers.chat = async (...args) => {
     calls++;
@@ -548,9 +548,9 @@ test("real DM submissions can celebrate a full delivery, but not progress, anoth
     offered = !!key;
     if (stopDuringRequest) await change({ status: "stopped" });
     // A model/proxy may emit a stale proposal even when no control was offered.
-    return { role: "assistant", text: answer + "\n[[rx:" + (key || "deadbeef00") + ":cheer]]" };
+    return { role: "assistant", text: (solo ? "" : answer + "\n") + "[[rx:" + (key || "deadbeef00") + ":cheer]]" };
   };
-  const send = async (text: string, context: object, offer: boolean, attaches: boolean) => {
+  const send = async (text: string, context: object, offer: boolean, attaches: boolean, expectedText = answer) => {
     const before = calls;
     const ended = new Promise<any>((resolve, reject) => {
       const timer = setTimeout(() => { engine.events.off("event", onEvent); reject(Error("no final DM reply")); }, 3000);
@@ -567,11 +567,14 @@ test("real DM submissions can celebrate a full delivery, but not progress, anoth
     const stored = await store.message(chat.id, live.seq);
     assert.equal(calls - before, 1, text + ": no selection model");
     assert.equal(offered, offer, text);
-    assert.equal(live.text, answer);
+    assert.equal(live.text, expectedText);
+    assert(!live.error);
     assert.deepEqual(stored?.sticker, live.sticker);
     assert.deepEqual(live.sticker, attaches ? { role: "coder", kind: "cheer" } : undefined, text);
   };
-  await send("终于拿下了！", { quote: goodQuote }, true, true);
+  solo = true;
+  await send("这次终于可以和大家一起好好庆祝了。", { quote: goodQuote }, true, true, "");
+  solo = false;
   await send("这是进度回复", { quote: progressQuote, topicTaskId: taskId }, false, false);
   await change({ deliveryReviewStatus: "skipped_by_setting" });
   // An owner disabling optional review doesn't make a completed delivery a failure.
@@ -587,8 +590,8 @@ test("real DM submissions can celebrate a full delivery, but not progress, anoth
   // Outside the burst window, so only the changed task state can block this proposal.
   const peer = await ensureBond(store, bot.id, owner, true);
   await store.save(BOND_KIND, bondStorageId(bot.id, peer.peerKey), { ...peer, lastSticker: undefined });
-  stopDuringRequest = true;
-  await send("还有一个好消息。", { topicTaskId: taskId }, true, false);
+  stopDuringRequest = solo = true;
+  await send("还有一个好消息。", { topicTaskId: taskId }, true, false, "关联任务的交付状态已变化，不能确认先前的结果。");
   assert.equal((await store.message(chat.id, card.seq!))?.sticker, undefined, "no sticker on automatic delivery itself");
 });
 
@@ -619,7 +622,7 @@ test("retry discards any previous candidate, late deltas and tooling cannot crea
         return {role:"assistant",text:`这一轮要用工具。\n[[rx:${key}:cheer]]`,
           calls:[{id:"status-call", name:"employee_status", arguments:{}}]};
       case 4:
-        return {role:"assistant",text:`读完了。\n[[rx:${keys[2]}:thanks]]`};
+        return {role:"assistant",text:`[[rx:${keys[2]}:thanks]]`};
       case 5:
         return {role:"assistant",text:`[[rx:${key}:cheer]]`};
       default: throw Error("Unexpected call");
@@ -632,8 +635,11 @@ test("retry discards any previous candidate, late deltas and tooling cannot crea
   assert.equal(count,5,"only normal tool continuation and upstream retry");
   const replies=(await store.messages(session.id)).filter(m=>m.role==="assistant");
   assert(replies.length>=4);
-  assert(!replies.some(m=>m.sticker||m.text?.includes("[[rx:")));
+  assert(!replies.slice(0,-1).some(m=>m.sticker));
+  assert(!replies.some(m=>m.text?.includes("[[rx:")));
   assert(!visible.join("").includes("迟到内容"));
   assert(!visible.join("").includes("[[rx:"));
-  assert(replies.at(-1)?.error && replies.at(-1)?.text?.includes("正文"));
+  assert(replies.at(-2)?.error && replies.at(-2)?.text?.includes("正文"),"a tool-result turn still needs an answer");
+  assert.deepEqual(replies.at(-1)?.sticker,{role:"coder",kind:"cheer"},"a fresh human turn can choose just a sticker");
+  assert.equal(replies.at(-1)?.text,"");assert(!replies.at(-1)?.error);
 });

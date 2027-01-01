@@ -55,32 +55,64 @@ test("plain DM can deliver one sticker: live, refresh, dedup, next prompt and ne
   const ends:any[]=[],deltas:string[]=[];
   engine.events.on("event",ev=>{if(ev.type==="message_end")ends.push(ev.data);if(ev.type==="text_delta")deltas.push(ev.data);});
   let count=0;
-  async function send(text:string,id="sticker-message-num-"+(++count)) {
-    const r=await call(base+"/messages",{text,clientMessageId:id});
+  async function send(text:string,id="sticker-message-num-"+(++count),context:object={}) {
+    const r=await call(base+"/messages",{text,clientMessageId:id,...context});
     for(let i=0;i<250&&engine.active.has(r.id);i++)await new Promise(d=>setTimeout(d,20));
     assert(!engine.active.has(r.id));
     return (await call(base+"/chat?limit=30")).messages.filter((m:any)=>m.role==="assistant").at(-1);
   }
-  const first=await send("棒","sticker-message-initial");
+  const story="刚在楼下遇到一只橘猫，它一路跟着我到了单元门口。\n我正想说小家伙今天怎么这么亲，结果它绕开我，跑去迎接后面提着猫粮的邻居了。";
+  const first=await send(story,"sticker-message-initial");
   assert.deepEqual(first.sticker,{role:"coder",kind:"cheer"});assert.equal(first.text,"");assert(!first.error);assert(first.replyToSeq);
   assert.deepEqual(ends.at(-1).sticker,first.sticker);assert.equal(ends.at(-1).text,first.text);assert.equal(deltas.join("").trim(),"");
   assert.equal(employeeChatMessages([first]).length,1);assert(isUnreadAssistantMessage(first));
   assert.deepEqual(dialogRow(first)[0].sticker,first.sticker);
-  assert.equal((await send("棒","sticker-message-initial")).seq,first.seq);assert.equal(requests.length,1,"duplicate HTTP send must not produce a second reply");
+  assert.equal((await send(story,"sticker-message-initial")).seq,first.seq);assert.equal(requests.length,1,"duplicate HTTP send must not produce a second reply");
   const mutedByCadence=await send("太棒了");
   assert(!mutedByCadence.sticker);assert(!mutedByCadence.error);assert.equal(mutedByCadence.text,"（欢呼）");assert.equal(ends.at(-1).text,mutedByCadence.text);
   const previous=requests[1].messages.find((m:any)=>m.role==="assistant");
   assert.match(JSON.stringify(previous),/已发贴纸：.*欢呼/);assert(!JSON.stringify(previous).includes("[[rx:"));assert(!JSON.stringify(previous).includes('"sticker"'));
+  modelText=()=>"橘猫认得那个袋子！";
+  const plain=await send("它还回头看了我一眼。");
+  modelText=k=>`[[rx:${k}:laugh]]`;
+  const quoted=await send("所以它是把我当成开门的啦？",undefined,{quoteSeq:plain.seq});
+  assert(!quoted.sticker);assert(quoted.error,"quoting an ordinary row was not an eligible sticker context");
+  assert.equal(requests.length,4,"no extra request for the chosen sticker or invalid marker");
+
+  // Output validation is not a second semantic judge. Even for the former negative
+  // weather case, a scoped sticker is visible output, not a host error or a task receipt.
+  const only=await send("请告诉我今天的天气");
+  assert.deepEqual(only.sticker,{role:"coder",kind:"laugh"});assert.equal(only.text,"");assert(!only.error);
+  assert(!only.delivery);assert(!only.tasks?.length);assert.equal(requests.length,5);
+  // The same eligible question can also receive an ordinary text answer.
+  modelText=()=>"我还不知道你所在的城市。";
+  const question=await send("请告诉我今天的天气");
+  assert.equal(question.text,"我还不知道你所在的城市。");assert(!question.sticker);assert(!question.error);
+
+  modelText=()=>"好，只用文字。";
+  await send("以后别发表情包了");
+  modelText=k=>`[[rx:${k}:hug]]`;
+  const muted=await send("今天有人在我桌上悄悄放了朵小花。");
+  assert(!muted.sticker);assert(!muted.error);assert(muted.text?.trim());
+  const missingRef=await send("它的近况呢？",undefined,{taskRefs:[{id:"unavailable-task-id"}]});
+  assert(missingRef.error);assert(!missingRef.sticker,"a missing task reference cannot turn a work reply into a gesture");
+  const beforeBad=requests.length;
   for(const [text,output] of [
-    ["请告诉我今天的天气",(k:string)=>`[[rx:${k}:cheer]]`],
     ["代码报错了",(k:string)=>`[[rx:${k}:cheer]]`],
+    ["同一张又出现了",(k:string)=>`[[rx:${k}:cheer]]\n[[rx:${k}:cheer]]`],
     ["厉害",(k:string)=>`[[bubble:${k}]]`],
     ["谢谢",()=>`[[rx:0000000000:cheer]]`],
     ["晚安",(k:string)=>`[[rx:${k}:nope]]`],
   ] as const) {
     modelText=output;const row=await send(text);assert(row.error,text);assert(!row.sticker);assert(!row.text.includes("[["));
   }
-  assert.equal(requests.length,7);assert.equal(ends.length,7);
+  assert.equal(requests.length,beforeBad+5);assert.equal(ends.length,requests.length);
+  assert.equal(beforeBad,9,"mute and burst suppression must not trigger a second model request");
+  let emptyAttempts=0;
+  modelText=()=>++emptyAttempts===1?"":"我在。";
+  const recovered=await send("还在听吗？");
+  assert.equal(emptyAttempts,2,"genuinely empty output must still recover");
+  assert.equal(recovered.text,"我在。");assert(!recovered.sticker);assert.equal(recovered.diagnostics.emptyRetries,1);
   assert.equal((await call(base+"/chat?limit=30")).messages.filter((m:any)=>m.calls?.length||m.role==="tool").length,0);
   assert.equal((await (await engine.employee.for(bot.id)).state({runs:false})).tasks.length,0);
 });

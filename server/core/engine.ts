@@ -184,7 +184,6 @@ import { assert, clip, Redactor, ResponseByteLimitError, sleep, type Obj } from 
 import { usageScope, type OutputLengthDiagnostic } from "./request-usage";
 import { opaqueHasStickerText, StickerProjection, stickerTurnHint, stickerTurnKey } from "./sticker-proposal";
 import { chatStickerImage, stickerGesture, type StickerKind } from "../../shared/employee-stickers";
-import { standaloneStickerTurn } from "./chat-reactions";
 import { reserveChatSticker, seriousStickerContext, buildHiddenToneHint, flushSoulUpdates, isTechnicalCorrection, queueObserveUserMessage } from "./soul";
 
 function modelScene(config: Config, session: Pick<Session, "scene" | "asyncCoordinator" | "phaseRole">) {
@@ -2893,7 +2892,6 @@ export class Engine {
     let dmCadenceCandidate=false,dmRsiControlCandidate=false;
     let dmQuoteDecision:QuoteDecision|undefined;
     let dmReactionKey: string | undefined;
-    let dmStandaloneSticker = false;
     let dmReactionTaskId: string | undefined;
     let dmObservation: Promise<void> | undefined;
     let dmTurnTopicTaskId: string | undefined;
@@ -3739,14 +3737,13 @@ export class Engine {
                 ?await resolveQuoteDecision(this.store,session!,await this.store.message(key,latestChat.seq)):undefined;
               dmReactionKey = dmActor && dmHumanSeq === latestChat.seq && latestChat.actorId === dmActor &&
                 !latestChat.runtime && !latestChat.group && !latestChat.newTask && !latestChat.tagCommand &&
-                !latestChat.taskRefs?.length && !latestChat.taskNoticeId && !latestChat.privateResultRef &&
+                !latestChat.taskRefs?.length && !latestChat.taskRefUnavailable && !latestChat.taskNoticeId && !latestChat.privateResultRef &&
                 !latestChat.files?.length && !latestChat.images?.length && !latestChat.assistChoice &&
                 !latestChat.taskInput && !latestChat.notice && !latestChat.phaseWork && !latestChat.decisionSeq &&
                 !latestChat.tasks?.length && !latestChat.delivery && !latestChat.progress && !latestChat.backgroundReceipt &&
                 !!latestChat.text?.trim() && !seriousStickerContext(latestChat.text) &&
                 !latestChat.text.includes("[[rx:") && !latestChat.text.includes("[[bubble:")
                 ? stickerTurnKey(key, dmActor, latestChat.seq) : undefined;
-              dmStandaloneSticker = !!dmReactionKey && !latestChat.quote && !latestChat.topicTaskId && standaloneStickerTurn(latestChat.text!);
               dmReactionTaskId = undefined;
               dmTurnTopicTaskId = latestChat.topicTaskId;
               dmTurnTaskIds.clear();
@@ -4304,7 +4301,6 @@ export class Engine {
           !dmTurnTaskIds.size && !dmCreatedIds.size ? dmReactionKey : undefined;
         let proposal: StickerKind | undefined;
         let proposalOnly = false;
-        const allowSolo = !!reactionKey && dmStandaloneSticker && !dmReactionTaskId;
         let proposedBubbles: string[] | undefined;
         const emptyRecoveryHint = session.phaseRole
           ? "[运行提示：上一段生成未返回正文或工具调用，不能算完成。请继续执行本阶段委派任务中尚未完成的必要工具调用与核验；已执行的操作以历史工具结果为准，不得重放；仅当全部目标完成或遇到真实阻塞需以 [BLOCKED] 交回时再汇报结论。]"
@@ -4371,7 +4367,8 @@ export class Engine {
             }
             if ((lengthRecovery || protocolRetried || protocolResume) && state.steer.length) continue modelTurn;
             // Each upstream retry gets a fresh decoder. Nothing from a failed attempt is committed.
-            const soloAttempt = allowSolo && !repair && !protocolResume && !protocolRetried;
+            // The host scopes eligible turns; only the model decides whether a sticker answers this message.
+            const soloAttempt = !!reactionKey && turnAttempts === 1 && !repair && !protocolResume && !protocolRetried;
             const live = dmActor ? new StickerProjection(reactionKey, soloAttempt) : undefined;
             const thought = live ? new StickerProjection(reactionKey) : undefined; // redact, never select from reasoning
             let sawText = false, sawVisibleText = false, streamOpen = true;
@@ -4859,7 +4856,7 @@ export class Engine {
           !state.phase && !state.steer.length && !reply.calls?.length && !reply.error && !reply.images?.length &&
           !reply.files?.length && !reply.preview && reply.role === "assistant" &&
           (!safeFinishReason || /^(stop|end_turn|complete|completed)$/i.test(safeFinishReason)) &&
-          (Boolean(reply.text?.trim()) || (proposalOnly && !dmTopicTaskId));
+          (Boolean(reply.text?.trim()) || proposalOnly);
         const reaction = dmCasualEligible && proposal ? proposal : undefined;
         const bubbleParts = dmCasualEligible && !dmTopicTaskId && proposedBubbles ? proposedBubbles.map((part) => String(redact.value(part))) : undefined;
         dmReactionKey = undefined; // No follow-up after a tool call, dispatch or approval.
@@ -4877,7 +4874,9 @@ export class Engine {
             : undefined;
           // Do not retry a model/tool turn just because the recipient muted or throttled art.
           const fallback = proposalOnly && !sticker && !reply.text?.trim() && !reply.images?.length && !reply.files?.length && !reply.preview
-            ? reaction && !state.steer.length ? { text: stickerGesture(reaction) } : { text: "模型没有返回回复正文，请重试。", error: true }
+            ? reaction && !state.steer.length
+              ? { text: topicStillDone ? stickerGesture(reaction) : "关联任务的交付状态已变化，不能确认先前的结果。" }
+              : { text: "模型没有返回回复正文，请重试。", error: true }
             : undefined;
           const saved=await this.store.append(key, {
             ...redactMessage(replyWithoutDiag, redact), ...fallback,
