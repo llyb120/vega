@@ -120,3 +120,23 @@ test("unanchored rare lines retain middle values or use the baseline", () => {
   assert.ok(logPreview(body,path,0,"C")!.includes("unique-id"));
   assert.equal(logPreview(body+"a".repeat(4000),path,0,"C"),undefined);
 });
+
+test("failed retry storms retain rare diagnostics, endpoints and a pointer to omitted IDs", () => {
+  const retry=Array.from({length:200},(_,n)=>"error: reconnect id="+n.toString(16).padStart(8,"0"));
+  const padding="progress event\n".repeat(3000);
+  retry.splice(112,0,"fatal: disk full on volume Z");
+  const raw=padding+retry.join("\n")+"\n"+padding;
+  const result=logPreview(raw,path,3,"C")!;
+  for(const token of ["200 occurrences","id=00000000","id=000000c7","fatal: disk full",path,"exit=3"])
+    assert.ok(result.includes(token), token);
+  assert.ok(Buffer.byteLength(result)<=8192);
+  assert.equal(logPreview(raw,path,0,"B"),undefined);
+  assert.equal(logPreview(raw,path,3,"A"),undefined);
+});
+
+test("preserve the first and last IDs of a short series in source order", () => {
+  const padding="progress event\n".repeat(3000);
+  const raw=padding+"build=0123abcd\nbuild=aa776655\nbuild=89abcdef\n"+padding;
+  const result=logPreview(raw,path,0,"B")!;
+  assert.match(result,/0123abcd.*89abcdef/s);
+});
