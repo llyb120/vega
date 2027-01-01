@@ -42,12 +42,50 @@ function diagnosticStorm(raw: string, lines: string[], path: string, exit: numbe
   if (Buffer.byteLength(text) <= 8192) return text;
 }
 
+// Successful test runners often emit hundreds of consecutive numbered rows.
+// Only replace ranges we can reconstruct exactly. Preserve gaps, exceptions
+// and every other line. This preview is final on entry to keep the prefix stable.
+function counterPreview(lines: string[], path: string) {
+  const out: string[] = ["[Partial log, consecutive counters]"];
+  let removed = 0, bytes = 0;
+  for (let i = 0; i < lines.length;) {
+    const line = lines[i];
+    if (Buffer.byteLength(line) > 2048) return;
+    const hit = /^(.* )([0-9]{1,9})$/.exec(line);
+    let end = i + 1;
+    if (hit && hit[0] === line && hit[2] === String(Number(hit[2])) && !diagnostic.test(line)) {
+      const first = Number(hit[2]);
+      while (end < lines.length && lines[end] === hit[1] + (first + end - i)) end++;
+    }
+    if (end - i >= 16) {
+      const item = [line, "[… " + (end - i - 2) + " consecutive counters omitted …]", lines[end-1]].join("\n");
+      out.push(item);
+      removed += end - i - 2;
+      bytes += Buffer.byteLength(item) + 1;
+      i = end;
+    } else {
+      out.push(line);
+      bytes += Buffer.byteLength(line) + 1;
+      i++;
+    }
+    if (bytes > 4096) return;
+  }
+  if (removed < lines.length / 2) return;
+  const preview = [...out,
+    "[exit=0 / " + lines.length + " lines / read " + path + " for exact output]"].join("\n");
+  if (Buffer.byteLength(preview) <= 4096) return preview;
+}
+
 // Never treat a string printed by a command as its exit status.
 export function logPreview(raw: string, path: string, exit: number, arm: Arm) {
   if (arm === "A" || !path || !Number.isSafeInteger(exit) || Buffer.byteLength(raw) <= 32768) return;
   if (Buffer.byteLength(raw) > 2_000_000) return;
   const lines = raw.split("\n");
   if (lines.length > 50000) return;
+  if (arm === "C" && exit === 0) {
+    const result = counterPreview(lines, path);
+    if (result) return result;
+  }
   // Distinct line shapes keep a retry storm from crowding out rare failures.
   // Keep verbatim samples, never substitute normalized numbers into the result.
   const shapes = new Map<string, {line:number; last:number; sample:string; count:number; diagnostic:boolean}>();
@@ -127,6 +165,7 @@ export function shrinkLogs(rows: Message[], arm: Arm): Map<number, string> {
         m.role !== "tool" || m.acpLog?.exit !== 0 || !m.seq || !m.text || m.error || m.images?.length ||
         m.asyncPending || m.privateResultRef || m.historicalRead || m.reviewEvidence?.evidenceClass === "counterevidence" ||
         (m.name !== "bash" && m.name !== "bash_poll")) continue;
+    if (m.acpLog.preview.startsWith("[Partial log, consecutive counters]")) continue;
     const compact = m.acpLog.preview.split("\n[Head]\n", 1)[0] + "\n[… older log, exit=0, read " + m.acpLog.path + " …]\n" + edge(m.acpLog.preview, 640, true);
     const gain = Buffer.byteLength(m.acpLog.preview) - Buffer.byteLength(compact);
     if (gain >= 1024 && (arm === "B" || profitable(gain, bytes[end] - bytes[start+2], reads[end])))

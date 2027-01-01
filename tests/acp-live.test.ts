@@ -140,3 +140,19 @@ test("preserve the first and last IDs of a short series in source order", () => 
   const result=logPreview(raw,path,0,"B")!;
   assert.match(result,/0123abcd.*89abcdef/s);
 });
+
+test("C collapses only consecutive counters in successful logs and keeps their prefix stable", () => {
+  const lines = Array.from({length:1400}, (_,i) => "PASS merge status for record " + i);
+  lines[511] = "warning: skipped segment 511";
+  lines[750] = "PASS merge status for record 000750";
+  lines[801] = "ERROR unexpected delay 801";
+  const raw = lines.join("\n");
+  const result = logPreview(raw,path,0,"C")!;
+  assert.ok(Buffer.byteLength(result) < 1200);
+  for (const i of [0,510,511,512,749,750,751,801,1399]) assert.ok(result.split("\n").includes(lines[i]));
+  assert.doesNotMatch(logPreview(raw,path,1,"C")!, /consecutive counters/);
+  assert.doesNotMatch(logPreview(raw,path,0,"B")!, /consecutive counters/);
+  const history = rows();
+  history[1].acpLog!.preview = result;
+  assert.equal(shrinkLogs(history,"C").get(2),result);
+});
