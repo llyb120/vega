@@ -67,9 +67,11 @@ for(const kind of ["mixed","chain","single","multi","all"]){
 const csv=(name,rows)=>writeFileSync(join(root,name+".csv"),
   [Object.keys(rows[0]).join(","),...rows.map(row=>Object.values(row).join(","))].join("\n")+"\n");
 if (!process.argv.includes("--partial")) {
-  assert.equal(details.length,27);
-  assert.equal(new Set(details.map(r=>r.arm+"/"+r.kind+"/"+r.n)).size,27);
-  assert(summary.length===15 && summary.filter(r=>r.kind==="all").every(r=>r.items===21 && r.runs===9));
+  const followup=process.argv.includes("--followup");
+  assert.equal(details.length,followup?6:27);
+  assert.equal(new Set(details.map(r=>r.arm+"/"+r.kind+"/"+r.n)).size,details.length);
+  if (followup) assert(details.every(r=>r.arm==="C" && r.kind!=="single") && sum(details,"items")===18);
+  else assert(summary.length===15 && summary.filter(r=>r.kind==="all").every(r=>r.items===21 && r.runs===9));
   csv("summary",summary);
   csv("trials",details);
   csv("requests",requests);

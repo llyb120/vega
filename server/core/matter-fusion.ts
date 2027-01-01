@@ -53,6 +53,7 @@ export class WakeGroup {
   }
 }
 
+export const READ_WAVE_MS=480;
 type Watch = { wave:WakeGroup; session:string; revision:string };
 
 /** A tool-only reply already tells the host which sessions can produce a
@@ -60,7 +61,7 @@ type Watch = { wave:WakeGroup; session:string; revision:string };
  * client-provided tag. A closed wave does not retain any prompts or results. */
 export class FusionWaves {
   private watches = new WeakMap<AbortSignal,Watch>();
-  constructor(private windowMs=480) {}
+  constructor(private windowMs=READ_WAVE_MS) {}
   watch(rows:{session:string;revision:string;signal:AbortSignal}[]) {
     if (!rows.length) return;
     const wave=new WakeGroup(rows.map(x=>x.session),{mode:"all"},this.windowMs);

@@ -253,3 +253,58 @@ test("a solo turn following a joint decision cannot dispatch a stale routing tag
   await assert.rejects(pool.ask(turn("b",{solo:async()=>answer(call("m1"))})),/工具未派发/);
   assert.equal((await pool.ask(turn("b"))).text,"b");
 });
+
+test("shared completion requires a paired local observation, pending or historical evidence is insufficient",async()=>{
+  const read={id:"r",name:"read",arguments:{path:"x"}};
+  const result={role:"tool",name:"read",callId:"r",text:"observed"};
+  for(const row of [result,{...result,callId:"other"},{...result,error:true},
+    {...result,asyncPending:{batch:1,index:1}},{...result,historicalRead:true},{...result,retiredContextReceipt:true}]) {
+    const pool=setup(async()=>answer(call("m1","a","task_complete"),call("m2","b","task_complete")));
+    const jobs=["a","b"].map((id,i)=>{
+      const t=turn(id);
+      t.tools.push({name:"task_complete",description:"finish",parameters:{type:"object",properties:{}}});
+      t.rows.push(answer(read),i?result:row);
+      return pool.ask(t);
+    });
+    const [a,b]=await Promise.all(jobs);
+    assert.equal(!!a.calls,row===result);
+    assert.equal(b.calls?.[0].id,"b");
+  }
+});
+
+test("an isolated mixed read and completion is rejected before dispatch, with one bounded correction",async()=>{
+  let attempts=0;
+  const pool=setup(async()=>assert.fail("unexpected shared decision"));
+  const reply=await pool.ask(turn("a",{solo:async hint=>{
+    attempts++;
+    if(!hint) return answer({id:"x",name:"read",arguments:{path:"f"}},
+      {id:"y",name:"task_complete",arguments:{summary:"invalid"}});
+    assert.match(hint,/整批未执行/);
+    return answer({id:"ok",name:"read",arguments:{path:"mine"}});
+  }}));
+  assert.deepEqual(reply.calls?.map(c=>c.id),["ok"]);
+  assert.equal(attempts,2);
+});
+
+test("C folds a late peer into a fresh read after an active model decision",async t=>{
+  const before=process.env.VEGA_MATTER_COROUTINES;
+  process.env.VEGA_MATTER_COROUTINES="C";
+  t.after(()=>{if(before===undefined)delete process.env.VEGA_MATTER_COROUTINES;else process.env.VEGA_MATTER_COROUTINES=before});
+  const gate=gateFor<void>(),started=gateFor<void>();
+  let decisions=0;
+  const pool=new MatterTurns({chat:async()=>{
+    if(++decisions===1){started.resolve();await gate.promise}
+    return answer(call("m1"),call("m2"));
+  }},50);
+  const a=turn("a"),b=turn("b"),c=turn("c");
+  const initial=Promise.all([pool.ask(a),pool.ask(b)]);
+  await started.promise;
+  const late=pool.ask(c);
+  await wait(65);
+  gate.resolve();
+  await initial;
+  await wait(5);
+  const [x,y]=await Promise.all([late,pool.ask(a)]);
+  assert(x.calls && y.calls);
+  assert.equal(decisions,2);
+});

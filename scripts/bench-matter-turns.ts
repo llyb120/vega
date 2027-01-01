@@ -232,13 +232,14 @@ async function run(arm:"A"|"B"|"C",kind:string,n:number) {
 }
 
 async function main(){
+  const followup=process.argv.includes("--followup");
   if(luna) await ready();
   const orders=["ABC","BCA","CAB"] as const;
   for(let n=1;n<=(luna?3:1);n++){
     for (const [i,kind] of ["mixed","chain","single"].entries()){
       for(const arm of orders[(n-1+i)%orders.length]) {
         if (arm!=="A" && arm!=="B" && arm!=="C") throw Error("invalid arm");
-        await run(arm,kind,n);
+        if(!followup || (arm==="C" && kind!=="single")) await run(arm,kind,n);
       }
     }
   }

@@ -1,4 +1,4 @@
-import { FusionWaves, projectDeltas, type WakeGroup } from "./matter-fusion";
+import { FusionWaves, projectDeltas, READ_WAVE_MS } from "./matter-fusion";
 import { createHash } from "node:crypto";
 import type { Model } from "./config";
 import type { Task } from "./employee";
@@ -36,10 +36,10 @@ export function sameBinding(a: Binding, b?: Binding) {
 export type MatterTurn = {
   binding: Binding; model: Model; system: string; rows: Message[]; tools: Tool[];
   signal: AbortSignal; scene?: string; current: () => Promise<boolean>;
-  solo: () => Promise<Message>;
+  solo: (repair?:string) => Promise<Message>;
 };
 type Pending = MatterTurn & {
-  wave?: WakeGroup; view: string; signature: string; deadline: number; settled: boolean;
+  urgent: boolean; extended?: boolean; view: string; signature: string; deadline: number; settled: boolean;
   resolve: (reply: Message) => void; reject: (error: unknown) => void;
 };
 type Lane = { pending: Pending[]; active: boolean; timer?: NodeJS.Timeout };
@@ -107,6 +107,19 @@ function groupedRows(group: Pending[], tags: string[]): Message[] {
   return rows;
 }
 
+// Before a shared completion, require a real observation in that session.
+// Neither a peer's answer nor a pending/failed tool can supply this proof.
+function localObservation(rows:Message[]) {
+  const issued=new Map<string,string>();
+  for(const m of rows) {
+    if (m.role==="assistant") {
+      for(const c of m.calls??[]) if(c.id && ["read","polaris","workspace_probe"].includes(c.name)) issued.set(c.id,c.name);
+    } else if(m.role==="tool" && m.name && m.callId && m.name===issued.get(m.callId) &&
+        !m.asyncPending && !m.error && !m.historicalRead && !m.retiredContextReceipt &&
+        !m.privateResultRef && !m.codingGate && m.text?.trim()) return true;
+  }
+  return false;
+}
 function routedTools(tools: Tool[], tags: string[]): Tool[] {
   const scoped = tools.filter(t => sharedTools.has(t.name));
   scoped.push({name:independent,description:"把本事项交回原会话独立判断。",parameters:{type:"object",properties:{}}});
@@ -125,6 +138,7 @@ function route(reply: Message, group: Pending[], tags: string[]) {
     if (i < 0) return []; // ambiguous destination: no effect was dispatched
     const {_matter, ...args} = c.arguments;
     if (!c.id || !sharedTools.has(c.name) || Object.hasOwn(args,"__invalidJson") ||
+        (c.name==="task_complete" && !localObservation(group[i].rows)) ||
         !group[i].tools.some(t=>t.name===c.name) || buckets[i].some(x=>x.id===c.id)) {
       bad.add(i);
       continue;
@@ -167,8 +181,8 @@ export class MatterTurns {
         t.signal.removeEventListener("abort",abort);
         return true;
       };
-      const delay = urgent && fused ? 0 : wave ? 480 : this.windowMs;
-      const p: Pending = {...t,wave,view,signature,deadline: Date.now()+delay,settled:false,
+      const delay = urgent && fused ? 0 : wave ? READ_WAVE_MS : this.windowMs;
+      const p: Pending = {...t,urgent:!!urgent,view,signature,deadline: Date.now()+delay,settled:false,
         resolve:m=>{if (settle()) resolve(m)}, reject:e=>{if (settle()) reject(e)}};
       t.signal.addEventListener("abort",abort,{once:true});
       lane.pending.push(p);
@@ -209,14 +223,14 @@ export class MatterTurns {
         group.push(p);
         return false;
       });
-      void this.decide(group).catch(e=>group.forEach(p=>p.reject(e))).finally(()=>{
+      void this.decide(group,lane).catch(e=>group.forEach(p=>p.reject(e))).finally(()=>{
         lane.active=false;
         this.arm(key,lane);
       });
     },Math.max(0,Math.min(...lane.pending.map(p=>p.deadline))-Date.now()));
   }
 
-  private async decide(batch: Pending[]) {
+  private async decide(batch: Pending[],lane:Lane) {
     const eligible = await Promise.all(batch.map(async p => {
       try { if (!p.settled && await p.current()) return p; }
       catch (e) { p.reject(e); return; }
@@ -248,6 +262,16 @@ export class MatterTurns {
             ["read","polaris","workspace_probe"].includes(c.name))
             ? [{session:p.binding.session,revision:p.binding.revision,signal:p.signal}] : []);
           this.waves.watch(expected);
+          // One late result may already be queued behind this inference.
+          // Give a freshly dispatched peer read one short chance to catch up.
+          // Never renew an extension or wait for an unrelated source.
+          const backlog=lane.pending.filter(p=>!p.settled);
+          const peer=backlog[0];
+          if(expected.length && backlog.length===1 && !peer.urgent && !peer.extended &&
+              peer.signature===first.signature && peer.deadline<=Date.now()){
+            peer.extended=true;
+            peer.deadline=Date.now()+Math.min(100,this.windowMs);
+          }
         }
       } finally { for (const p of group) p.signal.removeEventListener("abort",abort); }
     }
@@ -265,9 +289,15 @@ export class MatterTurns {
       if (p.settled) continue;
       try {
         if (!await p.current()) throw new StaleMatterTurn();
-        const reply = await p.solo();
-        if (reply.calls?.some(c=>Object.hasOwn(c.arguments,"_matter") || c.name===independent))
-          throw Error("单事项请求中收到多事项路由，工具未派发");
+        const invalid=(m:Message)=>m.calls?.some(c=>Object.hasOwn(c.arguments,"_matter") || c.name===independent)
+          || ((m.calls?.length??0)>1 && m.calls?.some(c=>c.name==="task_complete")
+            && m.calls?.some(c=>["read","polaris","workspace_probe"].includes(c.name)));
+        let reply = await p.solo();
+        if(invalid(reply)) {
+          if(p.settled || !await p.current()) throw new StaleMatterTurn();
+          reply=await p.solo("上一轮含失效路由或查询与交付混发，整批未执行。只处理本项，查询与最终交付请分开。");
+          if (invalid(reply)) throw Error("单事项请求中收到多事项路由或查询交付混发，工具未派发");
+        }
         if (!await p.current()) throw new StaleMatterTurn();
         p.resolve(reply);
       } catch(e) { p.reject(e); }

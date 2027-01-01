@@ -4392,9 +4392,9 @@ export class Engine {
               !lengthRecovery && !protocolRetried && !protocolResume && !wrapUpTurn && !state.steer.length &&
               !secrets.size && !redact.values.size && employeeProfile?.ownerId === session.ownerId
               ? matterBinding(session,assigned) : undefined;
-            const solo = () => this.providers.chat(
+            const solo = (feedback?:string) => this.providers.chat(
               model,
-              binding ? system+"\n当前为单事项独立请求。只处理本项，工具参数按当前定义填写，勿带 _matter 或引用其他事项编号。" : system,
+              binding ? system+"\n当前为单事项独立请求。只处理本项，工具参数按当前定义填写，勿带 _matter 或引用其他事项编号。"+(feedback??"") : system,
               requestView,
               definitions,
               control.signal,
