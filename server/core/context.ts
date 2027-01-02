@@ -1,3 +1,4 @@
+import { liveArm, shrinkLogs } from "./acp-live";
 import { createHash } from "node:crypto";
 import { isTaskControlEcho, type Store, type Message, type Session } from "./store";
 import { archivePath, visibleArchiveRow } from "./message-archive";
@@ -489,6 +490,7 @@ export class Context {
           .filter((n): n is number => n !== undefined),
       ),
       out: Message[] = [];
+    const edits = shrinkLogs(rows, liveArm());
     let skip = 0;
     for (const row of rows) {
       const fold = live.find((f) => f.start === row.seq);
@@ -496,7 +498,12 @@ export class Context {
         out.push(this.block(fold, rows));
         skip = fold.end;
       }
-      if (row.seq! > skip) out.push(this.render(row, s, refs, repairable));
+      if (row.seq! > skip) {
+        const edit = edits.get(row.seq!);
+        const rendered = this.render(edit && !s.truncated.includes(row.seq!) ? {...row, text: edit} : row, s, refs, repairable);
+        delete rendered.acpLog;
+        out.push(rendered);
+      }
     }
     return out;
   }
@@ -536,11 +543,11 @@ export class Context {
     };
     if (rows || staged) return (await render(rows ?? await this.messages(), false)).projected;
     const shared = await modelHistoryRows(this.store, this.session), last = shared.rows.at(-1);
-    const key = JSON.stringify([shared.revision, this.scene, this.mode, state.generation, state.trimImages, state.truncated, state.eviction]);
+    const key = JSON.stringify([liveArm(), shared.revision, this.scene, this.mode, state.generation, state.trimImages, state.truncated, state.eviction]);
     if (!shrinkOnce && this.projection?.key === key && this.projection.last === last) return this.projection.rows;
     const { projected, advanced } = await render(this.timeline(shared.rows), true);
     const nextKey = advanced
-      ? JSON.stringify([shared.revision, this.scene, this.mode, state.generation, state.trimImages, state.truncated, state.eviction])
+      ? JSON.stringify([liveArm(), shared.revision, this.scene, this.mode, state.generation, state.trimImages, state.truncated, state.eviction])
       : key;
     this.projection = { key: nextKey, last, rows: projected };
     return projected;

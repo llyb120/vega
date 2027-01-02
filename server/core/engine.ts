@@ -53,6 +53,7 @@ import { credentialValues } from "./credentials";
 import { createHash } from "node:crypto";
 import { MCP } from "./mcp";
 import { createMcpOAuthRuntime, McpOAuthManager } from "./mcp-oauth";
+import { developmentGuide, liveArm, logPreview, testReport, reportPreview } from "./acp-live";
 import { archivedResult, compactPhaseResult, governToolText, refName, TOOL_OUTPUT_CONTEXT_MAX_BYTES, POLARIS_OUTPUT_MAX_BYTES } from "./history";
 import { polarisThinkingOffModel } from "./polaris";
 import { CHROME_TOOLS, STANDALONE_TOOLS, checkArgs, toInternal } from "./public-tools";
@@ -3346,6 +3347,10 @@ export class Engine {
           bashYieldSecs: bashYieldSecs(session),
         });
         if (frozenToolRules) built += frozenToolRules;
+        if (acpEnabled && !session.readOnly && initialToolNames.has("bash") &&
+            (!session.phaseRole || session.phaseRole === "code_agent")) {
+          built += developmentGuide(liveArm());
+        }
         if (session.phaseRole && !isAdvisorPhaseRole(session.phaseRole) && session.asyncCoordinator)
           built += "\n缺少关键事实或主控决策且无法自行核实时，单独调用 ask_parent 说明问题与依据，保留当前会话等待补充。不得自行申请外部授权或派发其他专家。";
         const epic = hadFrozenSystem ? !!session.boostFrozen : /\/variant\/niu-m$/.test(session.model || "");
@@ -6821,8 +6826,13 @@ export class Engine {
     const raw = isPlainText ? redact.text(o.text!) : JSON.stringify(value);
     const maxBytes = call.name === "polaris" ? POLARIS_OUTPUT_MAX_BYTES : TOOL_OUTPUT_CONTEXT_MAX_BYTES;
     let text = raw;
+    let acpLog: Message["acpLog"];
     let planArchive: string | undefined;
     let reviewEvidence:ReviewEvidencePointer|undefined;
+    const eligible = isPlainText && (call.name === "bash" || call.name === "bash_poll") &&
+      !o.secret && !o.privateResultRef && !o.historicalRead && !o.asyncPending && !o.images?.length &&
+      !value?.running && !value?.killed && !value?.truncated &&
+      Number.isSafeInteger(value?.exitCode) && (!o.error || value.exitCode !== 0);
     if (Buffer.byteLength(raw) > maxBytes) {
       // Provider IDs can embed long signatures; hash the filename, keeping the original ID in history.
       const ext = isPlainText ? ".txt" : ".json";
@@ -6840,6 +6850,10 @@ export class Engine {
       if (o.codingAdvice?.status === "planned") planArchive = path;
       if (isPlainText) {
         text = governToolText(raw, maxBytes, path, warning);
+        if (!warning && eligible) {
+          const preview = logPreview(raw, path, value.exitCode, liveArm());
+          if (preview) acpLog = {path, exit: value.exitCode, preview};
+        }
       } else {
         const compactedPhase = isPhaseName(call.name)
           ? compactPhaseResult(raw, path, maxBytes, warning)
@@ -6849,6 +6863,17 @@ export class Engine {
       if(sessionObj.taskId&&!o.privateResultRef&&!o.historicalRead&&!o.secret&&!o.codingGate)
         reviewEvidence=await saveReviewEvidence(this.store,sessionObj,call,raw,text,value?.truncated===true||value?.previewTruncated===true||value?.inlineTruncated===true,
           (o.error===true||["bash","bash_poll"].includes(call.name)&&!value?.killed&&Number.isInteger(value?.exitCode)&&value.exitCode!==0)?"counterevidence":undefined);
+    } else if (eligible && !o.codingGate && !value.previewTruncated && !value.inlineTruncated) {
+      const body = testReport(raw, value.exitCode, liveArm());
+      if (body && reportPreview(body, "-", value.exitCode)) {
+        // Optional archive. A write failure must leave the receipt untouched.
+        try {
+          const name = "output-" + createHash("sha256").update(call.id).digest("hex") + ".txt";
+          const path = await this.store.files.write(session || await this.store.session(key), name, raw);
+          const preview = reportPreview(body, path, value.exitCode);
+          if (preview) acpLog = { path, exit: value.exitCode, preview };
+        } catch { /* Show original text. Never retry the command. */ }
+      }
     }
     return {
       role: "tool",
@@ -6870,6 +6895,7 @@ export class Engine {
       ...(o.coverageRecorded ? { coverageRecorded: true } : {}),
       ...(o.diagnostics && { diagnostics: redact.value(o.diagnostics) }),
       ...(o.consultation ? { consultation: o.consultation } : {}),
+      ...(acpLog && {acpLog}),
       ...(reviewEvidence && {reviewEvidence}),
       ...(o.privateResultRef ? { privateResultRef: o.privateResultRef } : {}),
       ...(call.name === "read" && o.secret ? { skillReplayHash: createHash("sha256").update(o.secret).digest("hex") } : {}),
