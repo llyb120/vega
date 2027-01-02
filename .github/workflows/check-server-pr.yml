@@ -100,6 +100,7 @@ jobs:
           tests/audit-input-archive.test.ts
           tests/employee-session-ui.test.ts
           tests/ui-perf-fixes.test.ts
+          tests/inside-work.test.ts
           tests/coding-adviser-gate.test.ts
           tests/context-first.test.ts
           tests/frame-evidence.test.ts

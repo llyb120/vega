@@ -163,6 +163,13 @@ export class AsyncCoordinator {
     this.pool = new AbortableSlotQueue(concurrency);
   }
 
+  // Private file lanes borrow the same per-task request seats as specialists,
+  // only for the inference itself (never during file I/O or a sibling join).
+  async withModelSeat<T>(signal:AbortSignal, infer:()=>Promise<T>):Promise<T> {
+    await this.pool.acquire(signal);
+    try {signal.throwIfAborted();return await infer()} finally {this.pool.release()}
+  }
+
   get busy() { return !!(this.requests.length || this.advice.length || this.staged.size || this.running.size || this.ready.length || this.observations.length || this.fatal); }
   // A ready result (including an interrupted read recovered on restart) must
   // be delivered, never mistaken for a still-running independent read.

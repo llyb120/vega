@@ -295,7 +295,8 @@ export class HostDeliveryGate {
     }
     const pageRefs = new Set<string>();
     const lastEdit = (messages: readonly Readonly<Message>[]) => messages.findLast(r =>
-      r.role === "tool" && (r.name === "edit" || r.name === "write") && !r.error && !r.codingGate)?.seq || 0;
+      (r.insideWave || r.role === "tool" && (r.name==="split_work" && r.insideChanged?.length ||
+        (r.name === "edit" || r.name === "write") && !r.error && !r.codingGate)))?.seq || 0;
     const mainLastEdit = lastEdit(recent);
     const stageEditInfo = new Map<string, { childEditSeq: number; launchSeq: number; completionSeq: number }>();
     for (const entry of entries) {

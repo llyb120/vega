@@ -347,6 +347,10 @@ export type Message = {
   /** Host-owned job outcomes, never parsed from command stdout. */
   backgroundJobs?: import("./background-result").JobOutcome[];
   /** Structured process metadata from the tool's return value (stdout cannot forge it). */
+  /** Verified file mutations in one joined local work wave. Never sourced from branch prose. */
+  insideChanged?: string[];
+  insideWave?: true; // host-admitted split; a crash may precede its joined receipt
+  insideWaveSeq?: number; // author sequence, on both admission and join (absent on legacy rows)
   commandReceipt?: { scope?: import("./coding-receipt-scope").ShellScope; git?: import("./coding-receipt-scope").GitObject; job?: number; identity?: string; running?: true; exit?: number };
   cliActivity?: { steps: { action: string; detail: string; exitCode?: number }[]; omitted: number };
   thinking?: string;
@@ -685,6 +689,7 @@ export class Store {
   files: Files;
   /** Optional post-commit hook fired whenever a row is inserted into `token_usage`. */
   onTokenUsageRecorded?: (at: number, total: number, missingUsage: boolean) => void;
+  private insideAdmissionEpoch = 0; // rare in-place admission, no unbounded per-session revision map
   private rowCache = new Map<string, { max: number; rows: Readonly<Message>[] }>();
   private settingsCache = new Map<string, any>();
   private objectCache = new Map<string, any>();
@@ -2251,11 +2256,13 @@ export class Store {
    * are parsed; any other change (clear, delete) is detected by the count/maximum and reloads the session.
    */
   async sharedMessages(key: string): Promise<{ rows: readonly Readonly<Message>[]; revision: string }> {
+    const admissionEpoch=this.insideAdmissionEpoch;
     const top = (await this.one("SELECT COALESCE(MAX(seq),0) m, COUNT(*) n FROM messages WHERE session=?", key)) as { m: number; n: number };
     const max = Number(top.m), count = Number(top.n);
     let cached = this.rowCache.get(key);
     if (cached && max > cached.max) {
       const from = cached.max, more = await this.all("SELECT seq,data FROM messages WHERE session=? AND seq>? ORDER BY seq", key, from);
+      if(this.insideAdmissionEpoch!==admissionEpoch)return this.sharedMessages(key);
       // Another caller may have extended the same cache meanwhile.
       if (cached.max === from) {
         for (const r of more) cached.rows.push(Object.freeze(this.parseMessage(r)));
@@ -2266,6 +2273,9 @@ export class Store {
       cached = { max, rows: (await this.messages(key)).map((m) => Object.freeze(m)) };
       cached.max = cached.rows.at(-1)?.seq ?? 0;
     }
+    // A delayed cold/delta read must not reinstall pre-admission rows after
+    // the writer invalidates the cache. The admission never appends a message.
+    if(this.insideAdmissionEpoch!==admissionEpoch)return this.sharedMessages(key);
     this.rowCache.delete(key);
     this.rowCache.set(key, cached);
     while (this.rowCache.size > 32) this.rowCache.delete(this.rowCache.keys().next().value!);
@@ -2422,6 +2432,17 @@ export class Store {
     assert(row?.role==="assistant"&&row.rsiNaturalChoice?.id===decision&&row.rsiNaturalChoice.owner===owner,"RSI choice card has changed");
     const now=Date.now(),updated:Message={...row,updatedAt:now,rsiNaturalChoice:{...row.rsiNaturalChoice,resolved:true}};
     await this.persistMessageUpdate(session,seq,updated,now);return updated;
+  }
+  async markInsideWave(key:string,author:Message,callId:string) {
+    const seq=author.seq;
+    assert(this.db.inTransaction && seq && Number.isSafeInteger(seq) && seq>0 && callId,"Invalid work wave admission");
+    const row=await this.message(key,seq);
+    assert(row?.role==="assistant" && !row.insideWave && !row.error && !row.runtime && !row.retiredContextReceipt &&
+      row.at===author.at && row.calls?.length===1 && row.calls[0].name==="split_work" && row.calls[0].id===callId &&
+      JSON.stringify(row.calls)===JSON.stringify(author.calls),"Work wave proposal has changed");
+    const now=Date.now();
+    await this.persistMessageUpdate(key,seq,{...row,insideWave:true,insideWaveSeq:seq,updatedAt:now},now);
+    this.afterCommit(()=>{this.insideAdmissionEpoch++;});
   }
   async updateControlReceipt(key: string, row: Message) {
     assert(this.db.inTransaction && row.seq && row.role === "tool" && row.name === "vega_control" && row.vegaControl,

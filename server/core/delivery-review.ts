@@ -5,7 +5,7 @@ import { posix, win32 } from "node:path";
 import { CHAIN_TMP_DIR, isChainWorkspace } from "./cloud";
 import { isSuccessfulObservation, isUiSandboxUrl, checkCoverage } from "./agent-phase";
 import { buildCoverageSummary, coverageAnchors, receiptDigest, EVIDENCE_GUIDE, type Coverage, type CoverageSummary } from "./coverage";
-import { indexedReceipt } from "./frame-receipt-index";
+import { indexedReceipt, insideReadbacks } from "./frame-receipt-index";
 import { containsSensitiveEnvelope } from "./review-evidence-store";
 import { isSource, focusedExcerpt, linkEvidence, pageExcerpt, renderedPage, type ReviewFile } from "./delivery-evidence";
 import { checkedExcerpt, type CheckedExcerpt } from "./interim-delivery";
@@ -25,7 +25,7 @@ export { addReviewReminder, reviewAnswer } from "./review-input";
 
 // Coordination, bookkeeping and rereading an old receipt cannot prove new work.
 const META = new Set([
-  "consult", "delegate", "send_message", "ask_parent", "phase_context", "context_budget", "acp_status",
+  "split_work", "consult", "delegate", "send_message", "ask_parent", "phase_context", "context_budget", "acp_status",
   "compress", "decompress", "recall", "search_context", "coverage", "employee_status", "browser_video",
 ]);
 
@@ -335,6 +335,7 @@ export function receipts(rows: readonly Readonly<Message>[], source: string, aft
   const writes = new Map<string, string>();
   const pages = new Map<string, string>();
   const jobs = new Map<string, RunningJob>();
+  const branchReads=insideReadbacks(rows);
   for (const row of rows) {
     if ((row.seq || 0) <= after) continue;
     for (const call of row.calls || []) calls.set(call.id, call.arguments);
@@ -388,7 +389,8 @@ export function receipts(rows: readonly Readonly<Message>[], source: string, aft
     }
     const path = a && typeof a.path === "string" && a.path ? JSON.stringify([a.target, a.clientId, a.path]) : undefined;
     if (path && ok && (row.name === "write" || row.name === "edit")) writes.set(path, ref);
-    const readBackOf = row.name === "read" && path ? writes.get(path) : undefined;
+    const branch=branchReads.get(row);
+    const readBackOf = branch!==undefined ? source+"#"+branch : row.name==="read" && path ? writes.get(path) : undefined;
     const checksDelivery = typeof target === "string" && (row.name === "bash" || row.name === "read") &&
       files.some(f => f.text && target.includes(f.name));
     const probes = row.name === "browser_eval" && a && typeof a.code === "string"
@@ -780,6 +782,12 @@ export function fileReview(rows: readonly Readonly<Message>[], session: Session,
   const chain = !session.localAgent && isChainWorkspace(session.cwd, session.employeeId);
   for (const row of rows) {
     for (const call of row.calls || []) calls.set(call.id, call.arguments);
+    if(row.role==="tool" && row.name==="split_work" && row.seq && row.insideChanged){
+      for(const path of row.insideChanged){
+        const key=JSON.stringify(["cloud",process.platform==="win32"?path.toLowerCase():path]);
+        readbacks?.delete(key);pending.set(key,{path,seq:row.seq});
+      }
+    }
     const proof = successful.get("main#" + row.seq);
     if (!proof || !row.seq) continue;
     const args = (row.callId && calls.get(row.callId)) || {};

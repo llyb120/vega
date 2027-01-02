@@ -96,6 +96,7 @@ import {
   type CopyEmployeeResult,
 } from "./employee-copy";
 import { Chrome } from "./chrome";
+import { insideEnabled, insideBinding, invalidInside, prepareInside, separateInsideFiles, runInside, splitTool, StaleMatterTurn } from "./inside-work";
 import { Catalog } from "./catalog";
 import { Providers, ProviderError, outputBudget, type Emit, type Tool } from "./provider";
 import { PROTOCOL_REPAIR_HINT, PROTOCOL_BLOCKER, repairReplaysCall, protocolExecution, sameProtocolExecution, protocolRepeatAudienceMatches, sameProtocolGoal, PROTOCOL_REPAIR_BUDGET_KIND, type ProtocolExecution } from "./assistant-output-protocol";
@@ -3552,6 +3553,7 @@ export class Engine {
       // another request recreating the failed generation.
       let lengthRecoveryInitialized = false, lengthRetryUsed = false;
       let protocolRecoveryInitialized = false, protocolRepairUsed = false;
+      let splitWaves=0,splitSteered=false;
       modelTurn: while (true) {
         control.signal.throwIfAborted();
         let wrapUpTurn = !!forceWrapUpReason;
@@ -3560,6 +3562,9 @@ export class Engine {
         let blockedIntake=false;
         for (const m of state.steer.splice(0)) {
           if (!(await this.admitWorkSteer(session, m))) continue;
+          // A free-form correction may narrow permissions without changing
+          // task.text. Do not offer a wave prepared from the old snapshot.
+          splitSteered=true;
           hop = Math.max(hop, m.hop || 0);
           answered = false;
           inspectedHistory = otherTool = false;
@@ -4235,7 +4240,12 @@ export class Engine {
           lastModelKey = this.modelAccountingKey(model);
         }
         const roundModel = model;
-        const roundDefs = await tools.definitions(model);
+        const within=insideEnabled() && coordinator && worker && !employeeProfile?.sleeping && !splitSteered && !phaseOpts && !wrapUpTurn && splitWaves<2 &&
+          !state.steer.length && !secrets.size && !redact.values.size &&
+          assigned && codingGate?.hasInsidePlan(assigned) ?
+          insideBinding(session,assigned,employeeProfile?.ownerId,employeeProfile?.chatSession) : undefined;
+        const withSplit=(defs:Tool[])=>within && defs.some(d=>d.name==="read") ? [...defs,splitTool] : defs;
+        const roundDefs = withSplit(await tools.definitions(model));
         const baseTokens = lastSystemTokens + this.estimateDefs(roundDefs);
         let view: Message[];
         if (!combinedPhaseNotice) {
@@ -4358,7 +4368,7 @@ export class Engine {
           turnAttempts++;
           const attemptStartAt = Date.now();
           try {
-            const definitions = model === roundModel ? roundDefs : await tools.definitions(model), names = new Set(definitions.map((tool) => tool.name));
+            const definitions = model === roundModel ? roundDefs : withSplit(await tools.definitions(model)), names = new Set(definitions.map((tool) => tool.name));
             const ctxCalibration = (await tools.context.state()).calibration;
             const requestView = modelEmptyRetries > 0
               ? [...view, { role: "user", text: emptyRecoveryHint }]
@@ -4843,9 +4853,11 @@ export class Engine {
         }
         dmAcknowledgement = "";
         // Strip provider metadata before both persistence and the live event.
-        if (reply.sticker || reply.bubbleParts || reply.hostDeliveryTailV1 || (!rsiNatural&&reply.rsiNaturalChoice)) {
+        if (reply.sticker || reply.bubbleParts || reply.hostDeliveryTailV1 || (!rsiNatural&&reply.rsiNaturalChoice) ||
+            "insideWave" in reply || "insideChanged" in reply || "insideWaveSeq" in reply) {
           const clean: Message = { ...reply };
           delete clean.sticker; delete clean.bubbleParts; delete clean.hostDeliveryTailV1; if(!rsiNatural)delete clean.rsiNaturalChoice;
+          delete clean.insideWave; delete clean.insideChanged; delete clean.insideWaveSeq;
           reply = clean;
         }
         const { finishReason: _rawFinishReason, diagnostics: _rawDiagnostics,
@@ -5007,6 +5019,31 @@ export class Engine {
         if (queryEnabledLast && calls.some(c => !["task_progress", "task_ask_user", "task_complete", "task_wait", "task_request_approval", "task_reschedule"].includes(c.name))) queryBatches++;
         let codingReview: Outcome | undefined;
         let deferredByPlan: Map<Call, Outcome> | undefined;
+        let inside: Awaited<ReturnType<typeof prepareInside>> | undefined;
+        const split=insideEnabled()?calls.find(c=>c.name===splitTool.name):undefined;
+        const pending=()=>!!(coordinator?.busy || coordinator?.unanswered.length || hasPendingBash(key));
+        if(split){
+          if(within && calls.length===1 && offered.has(split.name) && assigned)
+            inside=await prepareInside(split.arguments,{cwd:session.cwd,goal:assigned.text,definitions:roundDefs})
+              .catch(()=>undefined);
+          if(!inside){
+            for(const c of calls)await this.outcome(key,c,invalidInside(),emit,redact,true,undefined,session);
+            continue;
+          }
+        }
+        const footprint=inside?.flatMap(p=>p.paths);
+        const windowOpen=async(reads=coordinator?.onlyRunningReads)=>{
+          if(!assigned||!footprint||!codingGate)return false;
+          if(reads && !await separateInsideFiles(session!.cwd,reads.map(c=>c.arguments.path),footprint))return false;
+          return codingGate.insideWindow(assigned,footprint,pending());
+        };
+        const closedWindow=():Outcome=>({codingGate:true,error:true,value:{executed:false,code:"coding_plan_pending",
+          reason:"分支范围与待处理工作不能证明独立；先取得实际回执再继续。"}});
+        const checkedReads=inside?coordinator?.onlyRunningReads:undefined;
+        if(inside && !await windowOpen(checkedReads)){
+          await this.outcome(key,split!,closedWindow(),emit,redact,true,undefined,session);
+          continue;
+        }
         if (codingGate && assigned) {
           const eligible = calls.filter(c => offered.has(c.name) && !Object.hasOwn(c.arguments || {}, "__invalidJson") &&
             !(session?.asyncCoordinator && c.name === "delegate" && c.arguments?.scene === "coding"));
@@ -5014,7 +5051,8 @@ export class Engine {
           let independent: Set<Call> | undefined;
           let finishReport: ((result?: Outcome) => Promise<void>) | undefined;
           try {
-            if (eligible.length) gate = await codingGate.before(assigned, eligible, control.signal,
+            if (eligible.length) gate = await codingGate.before(assigned, footprint
+              ? footprint.map(path=>({id:"",name:"edit",arguments:{path}})) : eligible, control.signal,
               !!(coordinator?.busy || coordinator?.unanswered.length || hasPendingBash(key)), async (task, call) => {
                 if (worker && tools?.hostDeliveryGate && calls.length === 1 && call.name === "task_complete" &&
                     (call.arguments.reportBody===undefined || JSON.stringify(redact.value(call.arguments))===JSON.stringify(call.arguments)))
@@ -5186,6 +5224,89 @@ export class Engine {
           // These two history lookups are read-only. Every other tool,
           // including a mixed batch, permanently closes the retry window.
           mayHaveActed ||= calls.some(c => c.name !== "employee_status" && c.name !== "employee_task_inspect");
+          if(inside && within && assigned && split){
+            const root=tools, target=session, task=assigned, gate=codingGate!, sig=control.signal;
+            const wave=key+"/work/"+crypto.randomUUID();
+            const lanes=inside.map(()=>root.insideFileTools()), changed=new Set<string>();
+            const current=async()=>{
+              if (!insideEnabled() || state.steer.length || secrets.size || redact.values.size)return false;
+              await guardTaskHistory();
+              const [live,profile,frame]=await Promise.all([this.store.employeeTask(task.id),worker!.profile(),this.store.session(key)]);
+              return !!live && !profile.sleeping && live.employee===target.employeeId &&
+                within===insideBinding(frame,live.task,profile.ownerId,profile.chatSession);
+            };
+            // Serialize stateful gate decisions, not independent file I/O or
+            // inference. All branches use the original shared tool slot queue.
+            let admission=Promise.resolve(), admitted=false;
+            try{
+              // A proposal is not a workspace mutation. Commit the exact author
+              // after the final admission checks and before any lane can run.
+              admitted=await this.store.transaction(async()=>{
+                if(!await current())throw new StaleMatterTurn();
+                // Filesystem scope was checked outside the global writer. Under
+                // it, recheck the same pending read identities and the live gate.
+                const reads=coordinator?.onlyRunningReads;
+                if(reads?.length!==checkedReads?.length || reads?.some((r,i)=>r!==checkedReads?.[i]) ||
+                    !gate.insideWindow(task,footprint!,pending()))return false;
+                sig.throwIfAborted();
+                await this.store.markInsideWave(key,savedReply,split.id);
+                return true;
+              });
+              if(!admitted){
+                await this.outcome(key,split,closedWindow(),emit,redact,true,undefined,session);
+                continue;
+              }
+              splitWaves++;
+              const result=await runInside(inside,{
+                cwd:target.cwd,goal:task.text,definitions:roundDefs.filter(d=>offered.has(d.name)),signal:sig,current,
+                fatal:isTokenBudgetTrippedError,canContinue:windowOpen,
+                decide:async(lane,sys,rows,defs,signal)=>{
+                  const slot=wave+"/"+lane;
+                  const r=await coordinator!.withModelSeat(signal,async()=>{
+                    if(!await current())throw new StaleMatterTurn();
+                    if(!await windowOpen())throw Error("需先交回主控");
+                    return this.providers.chat(model,sys,rows,defs,signal,()=>{},slot,slot,true,
+                      usageScope(target),target.scene,root.context.historyOptions());
+                  });
+                  progressWatchdog?.recordUsage(r.usage);return r;
+                },
+                execute:async(lane,batch)=>{
+                  const hold:Outcome={codingGate:true,error:true,value:{executed:false,code:"coding_plan_pending"}};
+                  const ready=admission.then(async()=>{
+                    if(!await current())throw new StaleMatterTurn();
+                    return !await windowOpen()?hold:await gate.before(task,batch,sig,pending());
+                  });
+                  admission=ready.then(()=>{},()=>{});
+                  const denied=await ready;
+                  if(denied)return batch.map(()=>denied);
+                  let mustRejoin=false;
+                  const receipts=await this.batch(lanes[lane-1],batch,model,offered,undefined,undefined,worker,abortPhases,
+                    async()=>{
+                      if(!await current())throw new StaleMatterTurn();
+                      if(!await windowOpen()){mustRejoin=true;throw Error("本线已暂停；待处理工作发生变化，请主控先核对");}
+                    },undefined,undefined,true);
+                  for(const [i,r] of receipts.entries()){
+                    if(!prerequisiteFailed(r) && !r.secret && !r.privateResultRef && (batch[i].name==="edit"||batch[i].name==="write"))
+                      changed.add(batch[i].arguments.path);
+                  }
+                  return receipts.map(r=>r.secret||r.privateResultRef?r:{...r,...(mustRejoin&&r.error&&{codingGate:true}),text:redact.text(r.text??JSON.stringify(r.value)??"")});
+                },
+              });
+              result.insideChanged=[...changed]; result.insideWaveSeq=savedReply.seq;
+              if(result.value.branches && pending())result.value.next+=" 独立读取将自动交回；命令、验证和交付须等实际回执。若无其他独立工作，本轮不发工具，宿主会在回执就绪时唤醒。";
+              deferredByPlan??=new Map();deferredByPlan.set(split,result);
+            }catch(err){
+              // A steering correction is not a provider failure. Close this
+              // call without replaying writes, then let the parent consume it.
+              if(!(err instanceof StaleMatterTurn) || !state.steer.length || sig.aborted)throw err;
+              deferredByPlan??=new Map();deferredByPlan.set(split,{error:true,...(admitted && {insideChanged:[...changed],insideWaveSeq:savedReply.seq}),
+                value:{partial:true,reason:"事项已调整；停止旧分支。请核对已发生的改动，不要重放。"}});
+              cachedAssigned=undefined;
+            }finally{
+              for(let i=0;i<lanes.length;i++)this.providers.reset(wave+"/"+(i+1));
+              await this.releaseTransientWorkspaceIfIdle(target,worker);
+            }
+          }
           outcomes = await this.batch(tools, calls, model, offered, (i, outcome) => {
             if (outcome.secret) {
               outcome.privateResultRef = crypto.randomUUID();
@@ -6865,6 +6986,7 @@ export class Engine {
       }),
       ...((session?.taskId || session?.phaseRole) && call.name === "bash" && !o.error && !o.codingGate && !o.historicalRead &&
           !o.value?.running && !o.value?.killed && Number.isSafeInteger(o.value?.exitCode) && { protocolCommandExit:o.value.exitCode }),
+      ...(call.name===splitTool.name && o.insideChanged && {insideChanged:o.insideChanged,insideWaveSeq:o.insideWaveSeq}),
       ...(o.codingGate && { codingGate: true }),
       ...(o.asyncPending && { asyncPending: o.asyncPending }),
       ...(o.codingAdvice && { codingAdvice: planArchive ? {...o.codingAdvice, planArchive} : o.codingAdvice }),
@@ -7252,6 +7374,7 @@ export class Engine {
     guardTaskHistory?: () => Promise<void>,
     deferredByPlan?: ReadonlyMap<Call, Outcome>,
     commitObservation?: (index: number, outcome: Outcome) => Promise<void>,
+    privateWave=false,
   ): Promise<Outcome[]> {
     if(tools.dmRouteBatchError){
       const error=tools.dmRouteBatchError;
@@ -7491,7 +7614,7 @@ export class Engine {
                 "Skipped: task_progress failed before task_complete",
               );
               const isPhaseCall = !!runPhase && offered.has(c.name) && isPhaseName(c.name) && !Object.hasOwn(c.arguments, "__invalidJson");
-              if (!isPhaseCall) {
+              if (!isPhaseCall && !privateWave) {
                 activeIds.add(c.id);
                 this.emit({ type: "tool_start", session: tools.session.id, data: c });
                 if (activeIds.size >= 2) {
@@ -7523,7 +7646,7 @@ export class Engine {
             runtimeBatch?.finish(i);
             if (isWorkspaceCall) {
               remainingWorkspaceCalls--;
-              if (remainingWorkspaceCalls === 0) {
+              if (remainingWorkspaceCalls === 0 && !privateWave) {
                 await this.releaseTransientWorkspaceIfIdle(tools.session, worker);
               }
             }
