@@ -3180,7 +3180,9 @@ export class Engine {
         }, redact,
           path => isLightweightSourceEditPath(path, session!.cwd),
           paths => tools!.implementationCheckout(paths),
-          async task => tools!.hostDeliveryGate?.codingPreflight(task));
+          async task => tools!.hostDeliveryGate?.codingPreflight(task),
+          { running: () => !hasPendingBash(key) ? coordinator?.onlyRunningReads : undefined,
+            unreturned: read => !!coordinator?.readUnreturned(read) });
         tools.codingGate = codingGate;
       }
       if (session.asyncCoordinator && tools.offersPhaseTools && session.taskId) {
@@ -5021,7 +5023,7 @@ export class Engine {
                 if (eligible.length !== calls.length) return false;
                 independent = independentRecon(calls, windows, { mcpConfig: tools?.config?.mcp, mcp: tools?.mcp });
                 return independent.size > 0 && independent.size < calls.length;
-              });
+              }, eligible.length === calls.length ? savedReply.seq : undefined);
           } finally {
             await finishReport?.(gate);
           }
@@ -7461,6 +7463,7 @@ export class Engine {
             }
             for (const prior of priorReads) {
               if (c.name === "task_complete" || c.name === "task_progress" || c.name === "task_brief") continue;
+              if (calls.length === 1 && tools.codingGate?.overlap.canPass(c, prior)) continue;
               if (coordinator?.pendingReads.has(prior) && await conflicts(tools.session.cwd, prior, c, conflictOpts))
                 throw Error("相关查询仍在执行，本项未执行。收到后台回执后再判断是否继续。");
             }
