@@ -474,6 +474,7 @@ export type Outcome = {
   /** Ephemeral host metadata; never serialized, inferred from value, or passed by callers. */
   adaptiveObservation?: AdaptiveObservation;
   acpRejected?: Message["acpRejected"];
+  insideChanged?: string[];
   shellEvidence?: Pick<NonNullable<Message["commandReceipt"]>,"scope"|"git">;
   codingAdvice?: Message["codingAdvice"];
   codingGate?: true;
@@ -778,6 +779,14 @@ export class Tools {
     const tools=new Tools(engine, session, config, signal, emit, context, mcp);
     tools.gapReviewOnly=onlyHistory;
     return tools;
+  }
+  /** Independent batch bookkeeping; keep the same actor, task locks, tool
+   * checks and shared permit pool. Never expose the root's full tool set. */
+  insideFileTools() {
+    const t=new Tools(this.engine,this.session,this.config,this.signal,()=>{},this.context);
+    t.actorId=this.actorId; t.coordinator=this.coordinator; t.codingGate=this.codingGate;
+    t.tabStageLease=this.tabStageLease; t.runtimeCallSeq=this.runtimeCallSeq;
+    return t;
   }
   private constructor(
     public engine: Engine,

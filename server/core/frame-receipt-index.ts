@@ -1,3 +1,4 @@
+import {posix} from "node:path";
 import type { Message } from "./store";
 import { isSuccessfulObservation } from "./agent-phase";
 import { coverageAnchors, EVIDENCE_GUIDE, receiptDigest, type CoverageItem, type CoverageAnchor } from "./coverage";
@@ -24,14 +25,45 @@ export function indexedReceipt(m:Readonly<Message>) {
   }
   return true;
 }
+// A crash can leave real edits without a join. No subsequent local file read
+// is independent evidence until the host can account for the changed paths.
+export function insideReadbacks(rows:readonly Readonly<Message>[]) {
+  const result=new Map<Readonly<Message>,number>();
+  if(!rows.some(m=>m.insideWave || m.insideChanged))return result;
+  const calls=new Map<string,Record<string,unknown>>(),open=new Map<string,number>(),changed=new Map<string,number>();
+  const canon=(path:string)=>posix.normalize(path.replace(/\\/g,"/")).normalize("NFC").toLowerCase();
+  for(const row of rows){
+    for(const c of row.calls||[]){
+      if(row.role==="assistant" && row.insideWave && c.name==="split_work")open.set(c.id,row.seq||0);
+      calls.set(c.id,c.arguments);
+    }
+    if(row.role!=="tool" || !row.seq)continue;
+    if(row.name==="split_work" && row.insideChanged){
+      if(row.callId)open.delete(row.callId);
+      for(const p of row.insideChanged)changed.set(canon(p),row.seq);
+    }
+    if(row.name!=="read")continue;
+    const args=calls.get(row.callId||"");
+    if(args?.clientId || args?.target==="client")continue;
+    const path=typeof args?.path==="string"?canon(args.path):"";
+    const relative=path && !/^(?:[a-z]:)?\//.test(path);
+    const known=changed.get(path) ?? (relative?[...changed].find(([p])=>p.endsWith("/"+path))?.[1]:undefined);
+    const boundary=known ?? open.values().next().value ??
+      ((!path || relative && path.startsWith(".."))?changed.values().next().value:undefined);
+    if(boundary!==undefined)result.set(row,boundary);
+  }
+  return result;
+}
 export function originalFrameRows(rows:readonly Readonly<Message>[]) {
   const calls=new Map<string,Record<string,unknown>>(), changed=new Set<string>();
+  const branchReads=insideReadbacks(rows);
   let unknownWrite=false;
   const key=(args:Record<string,unknown>|undefined)=>typeof args?.path==="string"?
     args.path.replace(/\\/g,"/").normalize("NFC").toLowerCase():undefined;
   return rows.filter(row=>{
     for(const c of row.calls||[]) calls.set(c.id,c.arguments);
     const path=key(calls.get(row.callId||""));
+    if(branchReads.has(row))return false;
     if(row.role==="tool" && (row.name==="write"||row.name==="edit") && !row.error){
       if(path)changed.add(path);else unknownWrite=true;
     }

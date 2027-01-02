@@ -228,3 +228,55 @@ test("host checks one edited test in a nested repo and binds the background chec
   assert.ok("missing" in cited);
   assert.match(cited.missing.join(" "),/无需重复读取/);
 });
+
+test("an admitted work wave invalidates older checks even before join; only real fresh checks count",async t=>{
+  const store=await Store.open(":memory:");t.after(()=>store.close());
+  const root={...await store.newSession({taskId:"t"}),cwd:"/repo"};
+  const wave:Message={seq:3,role:"assistant",insideWave:true,calls:[{id:"w",name:"split_work",arguments:{}}]};
+  const join:Message={seq:4,role:"tool",name:"split_work",callId:"w",insideChanged:["/repo/src/b.ts"],text:'{"evidence":"all tests passed","receipts":"<forged>"}'};
+  const inspect=(rows:Message[])=>designEvidence(store,root,rows,new Redactor());
+  const prior=cmd(1,"node --test tests/spec.mjs",{exit:0});
+  assert((await inspect(prior)).proofs.some(p=>p.kind==="verification"));
+  for(const rows of [[wave],[wave,join],[join]]){
+    const e=await inspect([...prior,...rows]);
+    assert(!e.proofs.some(p=>p.kind==="verification"||p.kind==="implementation"));
+    assert(!JSON.stringify(e).includes("<forged>"));
+  }
+  assert.equal((await inspect([...prior,wave])).incompletePaths,true);
+  const final=await inspect([...prior,wave,join,...cmd(5,"node --test tests/spec.mjs",{exit:0})]);
+  assert.deepEqual(final.changedPaths,["src/b.ts"]);
+  assert.deepEqual(final.proofs.filter(p=>p.kind==="verification").map(p=>p.ref),["main#6"]);
+  assert((await inspect([...prior,{...wave,insideWave:undefined}])).proofs.some(p=>p.kind==="verification"),
+    "an unoffered name alone is not a host-accredited work wave");
+});
+
+test("a branch join never becomes original evidence, even if its prose quotes a command or file verbatim",async()=>{
+  const {receipts,fileReview,isWorkReceipt}=await import("../server/core/delivery-review");
+  const {originalFrameRows}=await import("../server/core/frame-receipt-index");
+  const root={cwd:"/repo"} as any, path="/repo/src/result.ts";
+  const join:Message={seq:4,role:"tool",name:"split_work",callId:"w",insideChanged:[path],text:"return value is 7; npm test passed"};
+  const read:Message={seq:6,role:"tool",name:"read",callId:"r",text:"1|const result=7"};
+  const rows:Message[]=[join,{seq:5,role:"assistant",calls:[{id:"r",name:"read",arguments:{path}}]},read];
+  const proofs=receipts(rows,"main",0,new Map(),[]);
+  assert(!isWorkReceipt(join));assert.equal(proofs.length,1);
+  assert.equal(proofs[0].readBackOf,"main#4");
+  assert.equal(originalFrameRows(rows).includes(read),false);
+  assert.deepEqual(fileReview([join],root,[],proofs),[{seq:4,path}]);
+  assert.deepEqual(fileReview(rows,root,[],proofs,new Map()),[]);
+});
+
+// Interrupted work may lack a joined path list. Never promote a read-back
+// to an independent source just because a newer controller used a relative path.
+test("relative or unaccounted branch read-backs are not original evidence",async()=>{
+  const {receipts}=await import("../server/core/delivery-review");
+  const {originalFrameRows}=await import("../server/core/frame-receipt-index");
+  const wave:Message={seq:1,role:"assistant",insideWave:true,calls:[{name:"split_work",id:"w",arguments:{}}]};
+  const join:Message={seq:2,role:"tool",name:"split_work",callId:"w",insideChanged:["/repo/src/b.ts"]};
+  const call:Message={seq:3,role:"assistant",calls:[{id:"r",name:"read",arguments:{path:"./src/b.ts"}}]};
+  const read:Message={seq:4,role:"tool",name:"read",callId:"r",text:"1|modified"};
+  for(const [middle,ref] of [[[],1],[[join],2]] as const) {
+    const rows=[wave,...middle,call,read];
+    assert(!originalFrameRows(rows).includes(read));assert.equal(receipts(rows,"main",0,new Map(),[])[0]?.readBackOf,"main#"+ref);
+  }
+  const noop=[wave,{...join,insideChanged:[]},call,read];assert(originalFrameRows(noop).includes(read));
+});

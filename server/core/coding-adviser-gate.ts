@@ -476,6 +476,23 @@ export class CodingAdviserGate {
   }
   readonly overlap: PlannerReadOverlap;
   private earlyPlan?: PlanningWindow; // in-memory reads are never replayed after a restart
+  /** Metadata comes only from the host's all-or-none file preflight, never
+   * from a model-supplied _independent flag. A finished read is not permission
+   * to write until its result has actually reached the controller. */
+  hasInsidePlan(task: Task) {
+    return this.root.codingDesignV2 && this.state?.plan === codingAdviserScope(task) &&
+      this.state.design && !isResearchDesign(this.state.design) && this.isCurrentCodingTask(task);
+  }
+  insideWindow(task: Task, paths: readonly string[], pending: boolean) {
+    if (!this.hasInsidePlan(task) || !paths.length) return false;
+    if (!pending) return true;
+    const early=this.earlyPlan, scope=codingAdviserScope(task);
+    if (!early || early.scope!==scope || !this.overlap.live(early)) return false;
+    // Treat every declared path, including optional opening reads, as a
+    // potential write for conflict purposes. Never bless split_work itself.
+    const footprint=paths.map(path=>({id:"",name:"edit",arguments:{path}}));
+    return !!this.overlap.window(scope,footprint)?.reads.every(read=>early.reads.includes(read));
+  }
   private preparedConsult = new WeakMap<Call, ReturnType<typeof plannerContext>>();
   private lastPreflight?: string;
   /** The classification already used by this gate. Do not reload state, run
@@ -664,6 +681,7 @@ export class CodingAdviserGate {
     const uiCallIds = new Set(rows.flatMap(r => r.role === "assistant"
       ? (r.calls || []).filter(isUiPolishCall).map(c => c.id) : []));
     const observationKey = digest([scope, this.root.ownerId, this.root.cwd, this.root.localAgent, this.root.clientId, rows.filter(r =>
+      r.insideWave || r.insideChanged ||
       (r.phaseWork && r.phaseWork.phase.name === "code_agent") || r.backgroundJobs?.length ||
       (r.role === "tool" && !uiCallIds.has(r.callId || "") && r.phaseWork?.phase.name !== "ui_polish_agent" &&
         ["read", "write", "edit", "bash", "bash_poll", "mcp", "code_agent", "delegate"].includes(r.name || ""))).map(r => [r.seq, r.commandReceipt, r.backgroundJobs])]);
