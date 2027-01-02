@@ -372,7 +372,7 @@ test("native verifier entry pairs only the legacy refusal metadata, never its pr
   const store=await Store.open(":memory:");t.after(()=>store.close());
   for(const hidden of [false,true]){
     const root=await store.newSession({taskId:"t",employeeId:"dev",codingDesignV2:true,asyncCoordinator:true,cwd:tmpdir()});
-    const task={id:"t",workSession:root.id,status:"running",workKind:"coding",text:"Update the handler",cwd:tmpdir(),
+    const task={id:"t",workSession:root.id,status:"running",workKind:"coding",profile:"coding",text:"Update the handler",cwd:tmpdir(),
       createdAt:1,owner:{name:"tester",token:""}} as import("../server/core/employee").Task;
     t.mock.method(store,"employeeTask",async()=>({employee:"dev",task}));
     let verified=0;
