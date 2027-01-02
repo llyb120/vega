@@ -500,3 +500,28 @@ test("restart closes an unfinished background query once without replaying it", 
     assert.equal(rows[0].error,true);
   } finally {await store.close();}
 });
+
+test("planning sees in-flight reads only, not an unconsumed receipt or expert work", async ()=>{
+  const store=await Store.open(":memory:"),session=await store.newSession({...parent});
+  const c=new AsyncCoordinator(session,2,async()=>({outcome:{value:{status:"completed"}}}),assert.fail,passthrough);
+  let finish!:()=>void;
+  try {
+    const r:Call={id:"read",name:"read",arguments:{path:"source.ts"}};
+    const done=new Promise<void>(resolve=>{finish=resolve;});
+    c.trackRead(r,done,async()=>({value:{ok:true}}));
+    assert.deepEqual(c.onlyRunningReads,[r]);
+    c.seq=3; c.accept(request("stage"));
+    assert.equal(c.onlyRunningReads,undefined);
+    c.launch();
+    assert.equal(c.onlyRunningReads,undefined);
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    assert.equal(c.onlyRunningReads,undefined);
+    await c.flush(store,()=>{});
+    assert.deepEqual(c.onlyRunningReads,[r]);
+    finish();
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    assert.equal(c.busy,true);assert.equal(c.onlyRunningReads,undefined);assert(c.readUnreturned(r));
+    await c.flush(store,()=>{});
+    assert.equal(c.busy,false);assert.equal(c.onlyRunningReads,undefined);assert(!c.readUnreturned(r));
+  } finally {finish?.(); await c.close();await store.close();}
+});

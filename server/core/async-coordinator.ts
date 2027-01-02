@@ -98,14 +98,21 @@ export class AsyncCoordinator {
   // Share the permit budget with the next model turn while earlier reads finish.
   readonly toolSlots = new AbortableSlotQueue(8);
   readonly pendingReads = new Set<Call>();
+  private readonly unreturned = new WeakSet<Call>();
+  readUnreturned(call: Call) { return this.unreturned.has(call); }
   get signal() { return this.control.signal; }
   private observations: (() => Promise<Outcome | void>)[] = [];
 
   trackRead(call: Call, done: Promise<void>, commit: () => Promise<Outcome>) {
     const id = "read-" + (++this.serial);
     this.pendingReads.add(call);
+    this.unreturned.add(call);
     const job = done.then(() => {
-      if (!this.control.signal.aborted) this.observations.push(commit);
+      if (!this.control.signal.aborted) this.observations.push(async () => {
+        const receipt = await commit();
+        this.unreturned.delete(call);
+        return receipt;
+      });
     }).catch(e => { this.fatal = e; }).finally(() => {
       this.pendingReads.delete(call);
       this.running.delete(id);
@@ -157,6 +164,14 @@ export class AsyncCoordinator {
   }
 
   get busy() { return !!(this.requests.length || this.advice.length || this.staged.size || this.running.size || this.ready.length || this.observations.length || this.fatal); }
+  // A ready result (including an interrupted read recovered on restart) must
+  // be delivered, never mistaken for a still-running independent read.
+  get onlyRunningReads(): readonly Call[] | undefined {
+    if (!this.pendingReads.size || this.control.signal.aborted || this.pendingReads.size !== this.running.size ||
+        this.requests.length || this.advice.length || this.staged.size || this.ready.length ||
+        this.observations.length || this.fatal || this.unanswered.length) return;
+    return [...this.pendingReads];
+  }
   get assignments() {
     return [...this.bindings.values()].filter(w => w.phase.name !== "code_agent" && (this.pending(w.id) || w.questionId))
       .map(w => ({ workId: w.id, scope: w.scope, scene: w.phase.name,

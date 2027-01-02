@@ -1907,3 +1907,154 @@ test("startup upgrades dormant advice in bounded pages without rewriting message
     assert.deepEqual(await store.messages(root.id),original);
   } finally { await store.close(); await rm(dir,{recursive:true,force:true}); }
 });
+
+for (const mode of ["consult", "automatic", "unmarked", "ready"] as const)
+test("worker plans only over an independent in-flight file read: " + mode, {timeout:20000}, async ctx => {
+  const { Tools } = await import("../server/core/tools");
+  const dir=await mkdtemp(join(tmpdir(),"vega-plan-reads-")), store=await Store.open(":memory:");
+  const engine=await Engine.create(store,new Catalog(store,new Subscriptions(store,"")),new Chrome(store,new ChromeBridge(),""));
+  engine.employee.closed=true;
+  const source=join(dir,"sample.ts"), contract=join(dir,"cases.json"), separate=join(dir,"other.ts");
+  let finish!:()=>void, fallback: ReturnType<typeof setTimeout> | undefined;
+  const pending=new Promise<void>(r=>{finish=r;}), order:string[]=[];
+  let releaseInput!:()=>void, coordinator: (typeof Tools.prototype)["coordinator"];
+  const inputPending=new Promise<void>(r=>{releaseInput=r;});
+  const read=Tools.prototype.read;
+  ctx.mock.method(Tools.prototype,"read",async function(this:typeof Tools.prototype, a:any, ...rest:any[]) {
+    assert(!Object.hasOwn(a,"_planUse"));
+    if (mode==="ready" && a.path===contract) { coordinator=this.coordinator; await inputPending; }
+    if (a.path===separate) { order.push("waiting"); fallback=setTimeout(finish,8000); await pending; order.push("returned"); }
+    return read.call(this,a,...rest);
+  });
+  const before=CodingAdviserGate.prototype.before;
+  ctx.mock.method(CodingAdviserGate.prototype,"before",async function(this:CodingAdviserGate,...args:Parameters<typeof before>) {
+    const result=await before.apply(this,args);
+    if ((mode==="unmarked" && result?.value.code==="coding_plan_pending") ||
+        result?.value.code==="coding_verify_pending" && args[1].some(c=>c.name==="task_complete")) finish();
+    return result;
+  });
+  try {
+    await Promise.all([writeFile(source,"export const value = 1;\n"),writeFile(contract,'{"expected":2}\n'),
+      writeFile(separate,"export const quotation = 'separate';\n")]);
+    await store.put("models.dev",{at:Date.now(),data:{}});
+    await store.put("config",{model:"p/model",scenes:{coding:["p/model"],lightweight:["p/model"],planner:["p/model"],verifier:["p/model"]},
+      provider:{p:{api:"openai-completions",baseURL:"https://unused.test",models:{model:{modalities:{input:["text"]},limit:{context:128000,output:8192}}}}}});
+    await store.run("INSERT INTO web_users VALUES(?,?,?,?,?,?,?)","owner","owner","unused","admin",0,Date.now(),0);
+    const emp=await engine.employee.for((await engine.employee.create({name:"测试",cwd:dir},"owner")).id);
+    await emp.updateProfile(p=>{p.experimentalAlignment=false;});
+    await emp.control({action:"settings",useNewScheduler:true},undefined,true,undefined,{source:"ui_control",actorId:"owner"});
+    const {value:{id}}=await emp.execute("",{action:"add",kind:"todo",text:"按用例修改 value。另一个独立交付项是引用 other.ts 的原文。",workKind:"coding",cwd:dir});
+    let turn=0;
+    const send=(...calls:Call[])=>({role:"assistant" as const,calls});
+    const edit=()=>call("write",{path:source,content:"export const value = 2;\n"});
+    const planner=()=>call("consult",{role:"planner",question:"根据真实的实现和用例规划本次修改。"});
+    const final=()=>call("task_complete",{summary:"value 已更新为 2。",evidence:"依据已回读的源码和用例。"});
+    engine.providers.chat=async (_m,_sys,rows,defs,_sig,_emit,_key,_cache,_defer,_scope,scene)=>{
+      if(scene==="planner") {
+        order.push("planner");
+        if(mode==="ready") assert(rows.some(r=>r.text?.includes("expected")), "planner must see the returned contract input");
+        assert(!defs.find(d=>d.name==="read")?.parameters.properties._planUse);
+        return {role:"assistant",text:"将 sample.ts 的 value 改成用例要求的 2，随后回读源码核对。独立引文须取得原文才能交付。"};
+      }
+      if (mode==="unmarked" && turn>=2) {
+        if (!rows.some(r=>r.asyncObservation)) return {role:"assistant",text:"等待实际查询回执。"};
+        if (!rows.some(r=>r.codingAdvice?.status==="planned")) return send(planner());
+        if (!rows.some(r=>r.role==="tool" && r.name==="write" && !r.error)) return send(edit());
+        return send(call("task_ask_user",{question:"还需要扩展测试范围吗？",kind:"choice",options:[{label:"否",value:"no"}]}));
+      }
+      if (mode==="ready" && turn===2) {
+        // A host read completed during inference, not before it. Only a
+        // genuine late receipt on the next turn can satisfy the contract.
+        assert(rows.some(r=>r.text?.includes('{"expected":2}')));
+        order.push("input delivered");
+        turn++; return send(planner());
+      }
+      ++turn;
+      switch (mode==="ready" && turn>3 ? turn-1 : turn) {
+        case 1:
+          assert.deepEqual(defs.find(d=>d.name==="read")?.parameters.properties._planUse.enum,["separate_result"]);
+          return send(...[source,contract,separate].map((path,i)=>({name:"read",id:"r"+i,arguments:{path,
+            ...(i===2 && mode!=="unmarked" && {_planUse:"separate_result",target:"cloud",_after:[]})}})));
+        case 2:
+          if (mode==="ready") {
+            assert(coordinator?.pendingReads.size===2);
+            releaseInput();
+            while ([...coordinator.pendingReads].some(c=>c.id==="r1")) await new Promise<void>(r=>setImmediate(r));
+            assert.equal(coordinator.onlyRunningReads,undefined);
+            order.push("input ready");
+          }
+          return send(mode==="automatic" ? edit() : planner());
+        case 3: return send(mode==="unmarked" ? planner() : edit());
+        case 4:
+          if ((await readFile(source,"utf8")).includes("= 2")) order.push("wrote");
+          return send(call("bash",{command:"printf broken > other.ts"}));
+        case 5: return send(call("write",{path:separate,content:"broken"}));
+        case 6: return send(call("consult",{role:"verifier",question:"核对实现"}));
+        case 7: return send(final());
+      }
+      return send(call("task_ask_user",{question:"还需要扩展测试范围吗？",kind:"choice",options:[{label:"否",value:"no"}]}));
+    };
+    await emp.update(s=>{emp.task(s,id).status="running";});
+    emp.busy.set(id,{session:"",computer:false});
+    await emp.run(emp.task(await emp.state(),id));
+    const rows=(await store.messages((await emp.findTask(id))!.workSession)).filter(r=>r.role==="tool");
+    const codes=rows.map(r=>r.text||"").join(" ");
+    assert.equal(rows.filter(r=>r.asyncObservation && r.name==="read" && r.text?.includes("quotation")).length,1,codes);
+    const plans=rows.filter(r=>r.codingAdvice?.status==="planned");
+    assert.equal(plans.length,1,codes);
+    assert.equal(plans[0].text?.includes("独立 edit/write 先同批发"),mode!=="unmarked",codes);
+    if (mode==="unmarked") {
+      assert.match(codes,/coding_plan_pending/);
+      assert(order.indexOf("returned")<order.indexOf("planner"),String(order));
+    } else {
+      assert.deepEqual(order,["waiting",...(mode==="ready" ? ["input ready","input delivered"] : []),"planner","wrote","returned"],codes);
+      if(mode==="ready"){
+        const before=rows.find(r=>r.name==="consult" && r.text?.includes("coding_plan_pending"));
+        const receipts=rows.filter(r=>r.asyncObservation && r.callId==="r1");
+        const after=rows.find(r=>r.codingAdvice?.status==="planned");
+        assert.equal(receipts.length,1);
+        assert(before && after && before.seq! < receipts[0].seq! && receipts[0].seq! < after.seq!,codes);
+      }
+      for (const name of ["bash","write"])
+        assert(rows.some(r=>r.name===name && r.text?.includes("coding_plan_pending")),codes);
+      for (const name of ["consult","task_complete"])
+        assert(rows.some(r=>r.name===name && r.text?.includes("coding_verify_pending")),codes);
+    }
+    assert.equal(await readFile(source,"utf8"),"export const value = 2;\n");
+    assert.equal(await readFile(separate,"utf8"),"export const quotation = 'separate';\n");
+  } finally { clearTimeout(fallback); releaseInput(); finish(); await engine.close();await store.close();await rm(dir,{recursive:true,force:true}); }
+});
+
+test("planning overlap is pinned to the live frame, complete sibling receipts, and distinct regular read paths", async ()=>{
+  const {PlannerReadOverlap}=await import("../server/core/planner-read-overlap");
+  const ready=new Map([["8:input",true]]);
+  const planner=call("consult",{role:"planner"}), edit=(path:string)=>call("edit",{path});
+  const run=(extra:Record<string,unknown>={}, fast:Record<string,unknown>={}, sideName="read", includeInput=true) => {
+    const a={id:"input",name:"read",arguments:{path:"src/input.ts",...fast}};
+    const side={id:"separate",name:sideName,arguments:{path:"src/info.ts",_planUse:"separate_result",...extra}};
+    let live:Call[]|undefined=[side];
+    const g=new PlannerReadOverlap({cwd:"/project",asyncCoordinator:true,codingDesignV2:true} as any,{running:()=>live,unreturned:r=>!!live?.includes(r)});
+    const ok=g.capture(includeInput ? [a,side] : [side],"scope",8);
+    assert(!Object.hasOwn(side.arguments,"_planUse"));
+    return {g,ok,side,window:()=>g.window("scope",[planner],ready),change:(reads?:Call[])=>{live=reads;}};
+  };
+  const f=run(), w=f.window()!;
+  assert(w); assert.deepEqual(w.files,["src/info.ts"]);
+  assert(!f.g.window("changed",[planner],ready));
+  for(const receipts of [new Map(),new Map([["7:input",true]]),new Map([["8:input",false]])])
+    assert(!f.g.window("scope",[planner],receipts));
+  for(const action of [edit("src/./info.ts"),call("bash",{command:"update"}),call("mcp"),call("consult",{role:"verifier"}),proposal()])
+    assert(!f.g.window("scope",[action],ready));
+  f.g.approve(planner,w);
+  assert(f.g.canPass(planner,f.side));
+  assert(!f.g.canPass({...planner},f.side)); // model cannot copy the host permit
+  f.change([{...f.side}]); assert(!f.g.live(w));
+  f.change(undefined); assert(!f.g.canPass(planner,f.side));
+  for (const extra of [{path:"src/input.ts",offset:50},{path:"../foreign.ts"},{path:"sqlite:blob/id"},
+    {path:"/api/blobs/secret"},{path:"AGENTS.md"},{target:"client"},{_after:[1]}])
+    assert(!run(extra).window(),JSON.stringify(extra));
+  assert(!run({}, {_after:[1]}).window());
+  assert(!run({},{},"mcp").ok);
+  assert(!run({},{},"read",false).window());
+  assert(!run({_planUse:true}).ok);
+});

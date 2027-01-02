@@ -111,7 +111,7 @@ function polarisSections(text: string, root: string, terms: readonly string[], r
 
 // Only pass bounded observations from this frame, never command arguments,
 // history, credentials, a pending job, or a model's proposed action.
-export function plannerContext(task: Task, rows: readonly Readonly<Message>[], redact: Redactor, question = "") {
+export function plannerContext(task: Task, rows: readonly Readonly<Message>[], redact: Redactor, question = "", trackReadReceipts = false) {
   const supplement = String(task.lastSupplement || "");
   const urls = task.text.match(http) || question.match(http) || [], added = supplement.match(http) || [];
   const cwd = task.cwd?.replaceAll("\\","/").replace(/\/$/,"");
@@ -126,7 +126,8 @@ export function plannerContext(task: Task, rows: readonly Readonly<Message>[], r
   // IDs are local to a server boot; match both fields in this task frame.
   const observations = new Set<string>();
   const sourceBatches = new Set<number>();
-  let batch = 0;
+  const readReceipts = new Map<string, boolean>(); // originating batch:call → contains source code
+  let batch = 0, batchSeq = 0;
   const cloneJobs = new Map<string,number>();
   const failedClones = new Set<number | null>();
   const digest = (s:string) => createHash("sha256").update(s).digest("hex");
@@ -138,6 +139,7 @@ export function plannerContext(task: Task, rows: readonly Readonly<Message>[], r
   for (const row of rows) {
     if (row.role === "assistant") {
       batch++;
+      batchSeq = row.seq || 0;
       args.clear();
       if (row.seq && row.calls?.length) turns.set(row.seq,{batch,calls:row.calls});
       for (const c of row.calls || []) args.set(c.id, c);
@@ -259,6 +261,8 @@ export function plannerContext(task: Task, rows: readonly Readonly<Message>[], r
     }
     const code = available && codeSource && !transfer && row.name !== "workspace_probe";
     const direct = code && !!issued && !webSource && (row.name === "read" || row.name === "polaris" || sourceCommand);
+    if (trackReadReceipts && available && !webSource && issued && row.name === "read" && content.trim())
+      readReceipts.set((ref?.batch ?? batchSeq) + ":" + row.callId, direct && sourcePath.test(path));
     const excerpt = direct ? codeExcerpt(safe,4800,terms) : clip(safe,phase ? 5200 : webSource ? 2600 : codeSource ? 2400 : 1200);
     const slot = direct && row.name === "read" && path
       ? digest(JSON.stringify([path,a?.target,a?.clientId,a?.cwd,a?.offset ?? 1,a?.limit,a?.ranges]))
@@ -304,5 +308,5 @@ export function plannerContext(task: Task, rows: readonly Readonly<Message>[], r
   ];
   const failures = [...failedClones].map(exit => (exit === null ? "本帧仓库克隆未取得成功回执" : "本帧仓库克隆失败（退出码 " + exit + "）") + "，不代表已取得源码。").sort();
   for (const failure of failures) observations.add(digest(failure));
-  return {materials, missing, needsRepo, failures, sourceBatches:sourceBatches.size, fingerprint:digest([...observations].sort().join(""))};
+  return {materials, missing, needsRepo, failures, readReceipts, sourceBatches:sourceBatches.size, fingerprint:digest([...observations].sort().join(""))};
 }

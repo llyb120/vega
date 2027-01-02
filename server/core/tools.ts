@@ -1843,6 +1843,10 @@ export class Tools {
       }
       if (hasCodingAdvisers(this.session) && !this.activePhaseRole && !this.session.relayComputer && KIND_TOOLS.has(def.name))
         def.parameters.properties._workKind = WORK_KIND;
+      if (def.name === "read" && hasCodingDesign(this.session) && hasCodingAdvisers(this.session) &&
+          !this.activePhaseRole && !this.session.relayComputer)
+        def.parameters.properties._planUse = { type:"string", enum:["separate_result"],
+          description:"同批读取多个文件时，仅给另一项独立交付的读标 separate_result：其内容不影响当前改动或测试，可在等它时先规划实施。任何可能影响需求、实现、权限或验收条件的读均省略。最终仍须取得和核对其回执。" };
       if (!OMIT_AFTER_TOOLS.has(def.name)) {
         def.parameters.properties._after = {
           type: "array",
@@ -2593,8 +2597,10 @@ export class Tools {
       }
       return { value: appuseResult(result, rest), images };
     }
-    if (call.name === "read")
+    if (call.name === "read") {
+      delete a._planUse; // host scheduling metadata, never a local/remote read option
       return this.read(a);
+    }
     if (call.name === "polaris") {
       if ((await this.polarisStatus(model)) === "disabled") {
         const text = "轻量模型与当前模型相同（或未配置独立轻量模型），Polaris 不可用；请直接检索代码（有 bash 时可用限定范围的 rg / rg --files，读文件用 read）。";
