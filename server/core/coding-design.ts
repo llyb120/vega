@@ -1,5 +1,6 @@
 import { renderModelText } from "./model-protocol.js";
 import { createHash } from "node:crypto";
+import {InsideAdmissions} from "./inside-receipts";
 import type { Message, Session, Store } from "./store";
 import type { Redactor } from "./util";
 import { checkLabel, projectCheck, passiveInspection, shellLocation, scopeKey, type ShellScope } from "./coding-receipt-scope";
@@ -491,7 +492,8 @@ function project(w:EvidenceWork,rows:readonly Readonly<Message>[],root:Session,p
   const side=root.localAgent?"client":"cloud";
   const binding={side,clientId:root.clientId,cwd:root.cwd||"",windows:root.localPlatform==="windows" || /^[A-Za-z]:[\\/]/.test(root.cwd||"")};
   const workspace=scopeKey(binding,binding.cwd);
-  const calls=new Map<string,{name:string;arguments:Record<string,any>}>(), waves=new Set<string>();
+  const calls=new Map<string,{name:string;arguments:Record<string,any>}>();
+  let waves:InsideAdmissions|undefined;
   type Job={id:number; label?:string; checkedEdits?:string[]; scope:ShellScope; generation:number; mutating:boolean};
   const jobs=new Map<string,Job>();
   let generation=0;
@@ -505,20 +507,22 @@ function project(w:EvidenceWork,rows:readonly Readonly<Message>[],root:Session,p
     (valid?w.checks:w.context).push(p);
   };
   for (const r of rows) {
-    if(r.role==="tool" && r.name==="split_work" && r.callId && r.insideChanged)waves.delete(r.callId);
-    if (!r.seq || r.privateResultRef || r.skillReplayHash || r.codingGate || r.historicalRead) continue;
+    if (r.codingGate) { waves?.observe(r); continue; }
+    if (!r.seq || r.privateResultRef || r.skillReplayHash || r.historicalRead) continue;
     if (r.role==="assistant") {
       for (const c of r.calls||[]) {
         calls.set(c.id,c);
+        if(c.name==="split_work")waves??=new InsideAdmissions();
         // The controller may have crashed after a write and before the join.
         // Invalidate previous tests before considering any new result.
         if (r.insideWave && c.name==="split_work") {
-          waves.add(c.id);
           reset(w,prefix+"#"+r.seq); w.lastMutation=Math.max(w.lastMutation,r.at||0); generation++;
         }
       }
+      waves?.observe(r);
       continue;
     }
+    const joined=waves?.observe(r);
     const ref=prefix+"#"+r.seq, c=r.callId ? calls.get(r.callId) : undefined;
     if (isCodeStage(r, c)) {
       // A fresh specialist may have modified the same workspace; never reuse previous
@@ -547,20 +551,21 @@ function project(w:EvidenceWork,rows:readonly Readonly<Message>[],root:Session,p
     }
     // A pre-upgrade / compacted write receipt can lack its original call.
     // It is not evidence of what changed, but still invalidates a cached pass.
-    if (r.role==="tool" && (r.name==="write" || r.name==="edit" || (r.name==="split_work" && r.insideChanged)) && c?.name!==r.name) {
+    if (r.role==="tool" && ((r.name==="write" || r.name==="edit") && c?.name!==r.name ||
+        r.name==="split_work" && r.insideChanged && !joined)) {
       reset(w,ref);
       w.incompletePaths = true;
       generation++;
       continue;
     }
-    if (r.role!=="tool" || !c || c.name!==r.name) continue;
-    if(c.name==="split_work" && r.insideChanged){
+    if(joined && r.insideChanged){
       // Bounded host metadata gives the verifier locations, not a pass, raw
       // lane content, or implementation proof. Only new checks can certify it.
       for(const p of r.insideChanged||[]){const path=codePath(p,root.cwd);if(path)w.changedPaths.add(path);}
       if(r.error)w.incompletePaths=true;
       continue;
     }
+    if (r.role!=="tool" || !c || c.name!==r.name) continue;
     const a=c.arguments,tool=c.name,raw=r.text||"";
     if (sourceTools.has(tool)) {
       const path=codePath(a.path,root.cwd), write=tool!=="read";
@@ -669,7 +674,7 @@ function project(w:EvidenceWork,rows:readonly Readonly<Message>[],root:Session,p
     }
     if (tool==="mcp") { w.lastMutation=Math.max(w.lastMutation,r.at||0); reset(w,ref);generation++; }
   }
-  if(waves.size)w.incompletePaths=true;
+  if(waves?.first!==undefined)w.incompletePaths=true;
 }
 function hasUiWorkspaceMutation(rows: readonly Readonly<Message>[], stage: Session): boolean {
   const side = stage.localAgent ? "client" : "cloud";

@@ -1,6 +1,9 @@
 import {test,type TestContext} from "node:test";
 import assert from "node:assert/strict";
 import {join} from "node:path";
+import {DatabaseSync} from "node:sqlite";
+import {designEvidence} from "../server/core/coding-design";
+import {Redactor} from "../server/core/util";
 import {tmpdir} from "node:os";
 import {link,mkdtemp,readFile,realpath,rm,symlink,writeFile} from "node:fs/promises";
 import {start} from "./fixtures/dm-route-crash";
@@ -246,7 +249,7 @@ test("overlapping mutations cannot pass preflight or close a lane",async t=>{
   assert(r.value.branches.every((b:any)=>b.reason.includes("同一文件")));
 });
 
-for(const mode of ["independent","ready","required","alias","midwave","steer","lock","capacity","owner"] as const)
+for(const mode of ["independent","ready","required","alias","midwave","steer","lock","capacity","owner","refused"] as const)
 test("owner DM → Employee.run: local branches obey the original read/plan window: "+mode,{timeout:20000},async t=>{
   if(mode==="alias" && process.platform==="win32"){t.skip("file symlink fixture");return}
   const {Tools}=await import("../server/core/tools");
@@ -259,6 +262,26 @@ test("owner DM → Employee.run: local branches obey the original read/plan wind
   if(mode==="alias")await symlink(files[1],side);else await writeFile(side,"export const quote = 'independent';\n");
   const f=await start(db);t.after(()=>f.stop());
   const {engine,store}=f;
+  let laneOpeningReads=0;
+  if(mode==="independent"){
+    const reader=new DatabaseSync(db,{readOnly:true}), createLane=Tools.prototype.insideFileTools;
+    t.after(()=>reader.close());
+    t.mock.method(Tools.prototype,"insideFileTools",function(this:typeof Tools.prototype){
+      const lane=createLane.call(this), read=lane.read.bind(lane);
+      lane.read=async(...args)=>{
+        const row=reader.prepare("SELECT data FROM messages WHERE session=? AND seq=?").get(lane.session.id,lane.runtimeCallSeq!);
+        assert.equal(JSON.parse(String(row?.data)).insideWave,true,"another connection must see admission before even the opening read");
+        laneOpeningReads++; return read(...args);
+      };
+      return lane;
+    });
+  }
+  if(mode==="refused"){
+    // A nested node:test without clearing this marker exits 0 without executing.
+    const ctx=process.env.NODE_TEST_CONTEXT;delete process.env.NODE_TEST_CONTEXT;
+    t.after(()=>{if(ctx!==undefined)process.env.NODE_TEST_CONTEXT=ctx;});
+    await writeFile(join(cwd,"tiny.test.mjs"),"import test from 'node:test'; import assert from 'node:assert/strict'; test('actual-check-fired',()=>assert.equal(2+2,4));");
+  }
   const prev=process.env.VEGA_MATTER_COROUTINES;process.env.VEGA_MATTER_COROUTINES="inside";
   t.after(()=>{if(prev===undefined)delete process.env.VEGA_MATTER_COROUTINES;else process.env.VEGA_MATTER_COROUTINES=prev});
   const cfg={...(mode==="capacity"&&{scheduler:{globalSlots:1,perEmployeeSlots:1}}),model:"p/m",scenes:{lightweight:["p/m"],coding:["p/m"],planner:["p/m"],verifier:["p/m"]},
@@ -318,7 +341,7 @@ test("owner DM → Employee.run: local branches obey the original read/plan wind
     if(++controller>14)throw Error("unexpected loop");
     if(controller===1){
       if(defs.some(d=>d.name==="split_work"))problems.push("split offered before plan");
-      return {role:"assistant",calls:[...files,side].map((path,i)=>({id:"r"+i,name:"read",arguments:{path,...(path===side&&mode!=="required"&&{_planUse:"separate_result"})}}))};
+      return {role:"assistant",calls:(mode==="refused"?files:[...files,side]).map((path,i)=>({id:"r"+i,name:"read",arguments:{path,...(path===side&&mode!=="required"&&{_planUse:"separate_result"})}}))};
     }
     const joins=rows.filter(r=>r.role==="tool"&&r.name==="split_work");
     const complete=joins.some(r=>!r.error);
@@ -328,6 +351,16 @@ test("owner DM → Employee.run: local branches obey the original read/plan wind
     }
     if(!askedPlan || mode==="required" && !rows.some(r=>r.codingAdvice?.status==="planned")){
       askedPlan=true;return plan();
+    }
+    if(mode==="refused"){
+      if(!rows.some(r=>r.role==="tool" && r.name==="bash" && !r.error))return action("bash",{command:"node --test tiny.test.mjs"});
+      if(!joins.length){
+        if(!defs.some(d=>d.name==="split_work"))problems.push("split not offered");
+        // The provider's host-looking metadata and real, reused call ID do not
+        // authorize a split whose two branches overlap.
+        return {...action("split_work",{branches:[{lines:[1]},{lines:[1]}]}),insideWave:true,insideChanged:[files[0]],insideWaveSeq:1};
+      }
+      return action("task_ask_user",{question:"还需核对吗？",kind:"choice",options:[{label:"否",value:"no"}]});
     }
     if(!complete && !splitCount++){
       if(mode==="ready"){release();while(coord?.pendingReads.size)await new Promise(r=>setImmediate(r));}
@@ -358,6 +391,20 @@ test("owner DM → Employee.run: local branches obey the original read/plan wind
   const committed=(await store.messages((await emp.findTask(id))!.workSession));
   const summary=JSON.stringify({order,denied,problems,tools:committed.filter(r=>r.role==="tool").map(r=>[r.name,r.text?.slice(0,200)])});
   assert.deepEqual(problems,[],summary);
+  if(mode==="refused"){
+    const proposal=committed.find(r=>r.calls?.some(c=>c.name==="split_work")), refusal=committed.find(r=>r.name==="split_work");
+    const check=committed.find(r=>r.name==="bash" && r.commandReceipt?.exit===0);
+    assert(check?.text?.includes("actual-check-fired"),summary);assert(proposal?.seq && refusal?.error,summary);
+    for(const r of [proposal,refusal]){
+      assert.equal(r.insideWave,undefined);assert.equal(r.insideChanged,undefined);assert.equal(r.insideWaveSeq,undefined);
+    }
+    assert.equal(keys.size,0);assert.deepEqual(await Promise.all(files.map(p=>readFile(p,"utf8"))),original);
+    const session=await store.session((await emp.findTask(id))!.workSession);
+    const evidence=(rows:Message[])=>designEvidence(store,session,rows,new Redactor());
+    const before=await evidence(committed.filter(r=>r.seq!<proposal.seq!)), after=await evidence(committed);
+    assert(before.proofs.some(p=>p.kind==="verification" && p.ref==="main#"+check!.seq));
+    assert.deepEqual(after,before,"refusal must preserve the exact host check and revision");return;
+  }
   if(mode==="owner"){
     assert.deepEqual(await Promise.all(files.map(p=>readFile(p,"utf8"))),original);
     assert(!committed.some(m=>m.name==="split_work"&&!m.error),summary);return;
@@ -379,6 +426,8 @@ test("owner DM → Employee.run: local branches obey the original read/plan wind
   assert.deepEqual(await Promise.all(files.map(p=>readFile(p,"utf8"))),original.map(s=>s.replace("="," = ")));
   if(mode==="capacity"){assert.equal(peak,2,summary);return}
   if(mode==="independent"){
+    assert.equal(laneOpeningReads,2,summary);
+    assert(committed.some(r=>r.insideWave && r.seq===joined[0].insideWaveSeq),summary);
     assert(joined[0].text?.includes("本轮不发工具"),summary);
     assert(order.indexOf("joined")<order.indexOf("side ready"),summary);
     assert.deepEqual(denied,["verify"]);

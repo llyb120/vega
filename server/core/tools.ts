@@ -475,6 +475,7 @@ export type Outcome = {
   adaptiveObservation?: AdaptiveObservation;
   acpRejected?: Message["acpRejected"];
   insideChanged?: string[];
+  insideWaveSeq?: number;
   shellEvidence?: Pick<NonNullable<Message["commandReceipt"]>,"scope"|"git">;
   codingAdvice?: Message["codingAdvice"];
   codingGate?: true;

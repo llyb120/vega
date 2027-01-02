@@ -1,3 +1,4 @@
+import {InsideAdmissions} from "./inside-receipts";
 import {posix} from "node:path";
 import type { Message } from "./store";
 import { isSuccessfulObservation } from "./agent-phase";
@@ -30,16 +31,13 @@ export function indexedReceipt(m:Readonly<Message>) {
 export function insideReadbacks(rows:readonly Readonly<Message>[]) {
   const result=new Map<Readonly<Message>,number>();
   if(!rows.some(m=>m.insideWave || m.insideChanged))return result;
-  const calls=new Map<string,Record<string,unknown>>(),open=new Map<string,number>(),changed=new Map<string,number>();
+  const calls=new Map<string,Record<string,unknown>>(),open=new InsideAdmissions(),changed=new Map<string,number>();
   const canon=(path:string)=>posix.normalize(path.replace(/\\/g,"/")).normalize("NFC").toLowerCase();
   for(const row of rows){
-    for(const c of row.calls||[]){
-      if(row.role==="assistant" && row.insideWave && c.name==="split_work")open.set(c.id,row.seq||0);
-      calls.set(c.id,c.arguments);
-    }
+    open.observe(row);
+    for(const c of row.calls||[])calls.set(c.id,c.arguments);
     if(row.role!=="tool" || !row.seq)continue;
     if(row.name==="split_work" && row.insideChanged){
-      if(row.callId)open.delete(row.callId);
       for(const p of row.insideChanged)changed.set(canon(p),row.seq);
     }
     if(row.name!=="read")continue;
@@ -48,7 +46,7 @@ export function insideReadbacks(rows:readonly Readonly<Message>[]) {
     const path=typeof args?.path==="string"?canon(args.path):"";
     const relative=path && !/^(?:[a-z]:)?\//.test(path);
     const known=changed.get(path) ?? (relative?[...changed].find(([p])=>p.endsWith("/"+path))?.[1]:undefined);
-    const boundary=known ?? open.values().next().value ??
+    const boundary=known ?? open.first ??
       ((!path || relative && path.startsWith(".."))?changed.values().next().value:undefined);
     if(boundary!==undefined)result.set(row,boundary);
   }

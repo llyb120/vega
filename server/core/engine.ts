@@ -4853,13 +4853,15 @@ export class Engine {
         }
         dmAcknowledgement = "";
         // Strip provider metadata before both persistence and the live event.
-        if (reply.sticker || reply.bubbleParts || reply.hostDeliveryTailV1 || (!rsiNatural&&reply.rsiNaturalChoice)) {
+        if (reply.sticker || reply.bubbleParts || reply.hostDeliveryTailV1 || (!rsiNatural&&reply.rsiNaturalChoice) ||
+            "insideWave" in reply || "insideChanged" in reply || "insideWaveSeq" in reply) {
           const clean: Message = { ...reply };
           delete clean.sticker; delete clean.bubbleParts; delete clean.hostDeliveryTailV1; if(!rsiNatural)delete clean.rsiNaturalChoice;
+          delete clean.insideWave; delete clean.insideChanged; delete clean.insideWaveSeq;
           reply = clean;
         }
         const { finishReason: _rawFinishReason, diagnostics: _rawDiagnostics,
-          deliveryReviewEnabled: _ignoredReviewPolicy, deliveryReviewMode: _ignoredReviewMode, insideWave:_ignoredWave, insideChanged:_ignoredPaths, experimentalCausalChain: _ignoredCausalChain, ...replyWithoutDiag } = reply;
+          deliveryReviewEnabled: _ignoredReviewPolicy, deliveryReviewMode: _ignoredReviewMode, experimentalCausalChain: _ignoredCausalChain, ...replyWithoutDiag } = reply;
         const dmReplyToSeq = isEmployeeDm && dmTurnUserSeq > 0 ? dmTurnUserSeq : undefined;
         const dmTopicTaskId = isEmployeeDm
           ? (dmCreatedIds.size ? (dmCreatedIds.size === 1 ? [...dmCreatedIds][0] : undefined) : dmTurnTopicTaskId ?? (dmTurnTaskIds.size === 1 ? [...dmTurnTaskIds][0] : undefined))
@@ -4898,7 +4900,6 @@ export class Engine {
             ...(replyDiagnostics ? { diagnostics: replyDiagnostics } : {}),
             agentPhase: state.phase,
             ...(reply.calls?.length ? { toolScene: session!.scene, protocolExecution: executionScope } : { protocolExecution: undefined }),
-            ...(within && offered.has(splitTool.name) && reply.calls?.length===1 && reply.calls[0].name===splitTool.name && {insideWave:true as const}),
             ...(dmReplyToSeq ? { replyToSeq: dmReplyToSeq } : {}),
             ...(dmTopicTaskId ? { topicTaskId: dmTopicTaskId } : {}),
           });
@@ -5026,20 +5027,21 @@ export class Engine {
             inside=await prepareInside(split.arguments,{cwd:session.cwd,goal:assigned.text,definitions:roundDefs})
               .catch(()=>undefined);
           if(!inside){
-            for(const c of calls)await this.outcome(key,c,{...invalidInside(),insideChanged:[]},emit,redact,true,undefined,session);
+            for(const c of calls)await this.outcome(key,c,invalidInside(),emit,redact,true,undefined,session);
             continue;
           }
         }
         const footprint=inside?.flatMap(p=>p.paths);
-        const windowOpen=async()=>{
+        const windowOpen=async(reads=coordinator?.onlyRunningReads)=>{
           if(!assigned||!footprint||!codingGate)return false;
-          const reads=coordinator?.onlyRunningReads;
           if(reads && !await separateInsideFiles(session!.cwd,reads.map(c=>c.arguments.path),footprint))return false;
           return codingGate.insideWindow(assigned,footprint,pending());
         };
-        if(inside && !await windowOpen()){
-          await this.outcome(key,split!,{codingGate:true,insideChanged:[],error:true,value:{executed:false,code:"coding_plan_pending",
-            reason:"分支范围与待处理工作不能证明独立；先取得实际回执再继续。"}},emit,redact,true,undefined,session);
+        const closedWindow=():Outcome=>({codingGate:true,error:true,value:{executed:false,code:"coding_plan_pending",
+          reason:"分支范围与待处理工作不能证明独立；先取得实际回执再继续。"}});
+        const checkedReads=inside?coordinator?.onlyRunningReads:undefined;
+        if(inside && !await windowOpen(checkedReads)){
+          await this.outcome(key,split!,closedWindow(),emit,redact,true,undefined,session);
           continue;
         }
         if (codingGate && assigned) {
@@ -5078,7 +5080,7 @@ export class Engine {
           } else if (gate) {
             for (const [i, call] of calls.entries()) {
               const row = i ? { ...gate, codingAdvice: undefined, value: { executed: false, code: gate.value.code, reason: "整批未执行，见第一条回执。" } } : gate;
-              await this.outcome(key, call, call===split?{...row,insideChanged:[]}:row, emit, redact, true, undefined, session);
+              await this.outcome(key, call, row, emit, redact, true, undefined, session);
             }
             cachedAssigned = undefined;
             if (gate.pause) { await handlePause(session, [gate]); return; }
@@ -5223,7 +5225,6 @@ export class Engine {
           // including a mixed batch, permanently closes the retry window.
           mayHaveActed ||= calls.some(c => c.name !== "employee_status" && c.name !== "employee_task_inspect");
           if(inside && within && assigned && split){
-            splitWaves++;
             const root=tools, target=session, task=assigned, gate=codingGate!, sig=control.signal;
             const wave=key+"/work/"+crypto.randomUUID();
             const lanes=inside.map(()=>root.insideFileTools()), changed=new Set<string>();
@@ -5236,8 +5237,26 @@ export class Engine {
             };
             // Serialize stateful gate decisions, not independent file I/O or
             // inference. All branches use the original shared tool slot queue.
-            let admission=Promise.resolve();
+            let admission=Promise.resolve(), admitted=false;
             try{
+              // A proposal is not a workspace mutation. Commit the exact author
+              // after the final admission checks and before any lane can run.
+              admitted=await this.store.transaction(async()=>{
+                if(!await current())throw new StaleMatterTurn();
+                // Filesystem scope was checked outside the global writer. Under
+                // it, recheck the same pending read identities and the live gate.
+                const reads=coordinator?.onlyRunningReads;
+                if(reads?.length!==checkedReads?.length || reads?.some((r,i)=>r!==checkedReads?.[i]) ||
+                    !gate.insideWindow(task,footprint!,pending()))return false;
+                sig.throwIfAborted();
+                await this.store.markInsideWave(key,savedReply,split.id);
+                return true;
+              });
+              if(!admitted){
+                await this.outcome(key,split,closedWindow(),emit,redact,true,undefined,session);
+                continue;
+              }
+              splitWaves++;
               const result=await runInside(inside,{
                 cwd:target.cwd,goal:task.text,definitions:roundDefs.filter(d=>offered.has(d.name)),signal:sig,current,
                 fatal:isTokenBudgetTrippedError,canContinue:windowOpen,
@@ -5273,14 +5292,14 @@ export class Engine {
                   return receipts.map(r=>r.secret||r.privateResultRef?r:{...r,...(mustRejoin&&r.error&&{codingGate:true}),text:redact.text(r.text??JSON.stringify(r.value)??"")});
                 },
               });
-              result.insideChanged=[...changed];
+              result.insideChanged=[...changed]; result.insideWaveSeq=savedReply.seq;
               if(result.value.branches && pending())result.value.next+=" 独立读取将自动交回；命令、验证和交付须等实际回执。若无其他独立工作，本轮不发工具，宿主会在回执就绪时唤醒。";
               deferredByPlan??=new Map();deferredByPlan.set(split,result);
             }catch(err){
               // A steering correction is not a provider failure. Close this
               // call without replaying writes, then let the parent consume it.
               if(!(err instanceof StaleMatterTurn) || !state.steer.length || sig.aborted)throw err;
-              deferredByPlan??=new Map();deferredByPlan.set(split,{error:true,insideChanged:[...changed],
+              deferredByPlan??=new Map();deferredByPlan.set(split,{error:true,...(admitted && {insideChanged:[...changed],insideWaveSeq:savedReply.seq}),
                 value:{partial:true,reason:"事项已调整；停止旧分支。请核对已发生的改动，不要重放。"}});
               cachedAssigned=undefined;
             }finally{
@@ -6967,7 +6986,7 @@ export class Engine {
       }),
       ...((session?.taskId || session?.phaseRole) && call.name === "bash" && !o.error && !o.codingGate && !o.historicalRead &&
           !o.value?.running && !o.value?.killed && Number.isSafeInteger(o.value?.exitCode) && { protocolCommandExit:o.value.exitCode }),
-      ...(call.name===splitTool.name && o.insideChanged && {insideChanged:o.insideChanged}),
+      ...(call.name===splitTool.name && o.insideChanged && {insideChanged:o.insideChanged,insideWaveSeq:o.insideWaveSeq}),
       ...(o.codingGate && { codingGate: true }),
       ...(o.asyncPending && { asyncPending: o.asyncPending }),
       ...(o.codingAdvice && { codingAdvice: planArchive ? {...o.codingAdvice, planArchive} : o.codingAdvice }),

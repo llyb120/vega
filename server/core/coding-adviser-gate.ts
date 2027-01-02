@@ -1,3 +1,4 @@
+import {legacyInsideRefusal} from "./inside-receipts";
 import { upgradeStoredAdvice } from "./coding-adviser-history";
 import { reviewAnswer } from "./review-input";
 import { PLAN_REQUEST, isResearchDesign, designNotice, reconNotice, PlannerFormatError, plannerAdvice, designEvidence, reviewDesign, verifierRunProofs, ReviewFormatError, type DesignEvidence, type Design, type DesignReview, type ReviewRepair, type PlannerReconNeeded, type Proof } from "./coding-design";
@@ -677,7 +678,7 @@ export class CodingAdviserGate {
   private async runDesignVerifier(task: Task, s: GateState, scope: string, signal: AbortSignal, question?: string): Promise<{ review: DesignReview; called: boolean; evidence: DesignEvidence; meta: AdvisorResult } | Outcome> {
     const rows = (await this.store.sharedMessages(this.root.id)).rows.filter(r =>
       (r.seq || 0) > Math.max(task.cycleBoundarySeq || 0, this.root.checkpointSeq || 0) &&
-      !r.privateResultRef && !r.skillReplayHash && !r.codingGate && !r.historicalRead);
+      !r.privateResultRef && !r.skillReplayHash && !r.historicalRead && (!r.codingGate || legacyInsideRefusal(r)));
     const uiCallIds = new Set(rows.flatMap(r => r.role === "assistant"
       ? (r.calls || []).filter(isUiPolishCall).map(c => c.id) : []));
     const observationKey = digest([scope, this.root.ownerId, this.root.cwd, this.root.localAgent, this.root.clientId, rows.filter(r =>
